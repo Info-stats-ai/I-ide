@@ -126,7 +126,7 @@ impl Component for CollabNotification {
                             "a_very_long_username_that_might_overflow is sharing a project in Zed:",
                         ))
                         .child(
-                            Label::new("zed-cloud, zed, edit-prediction-bench, zed.dev")
+                            Label::new("zed-cloud, zed, edit-prediction-bench, i-ide.dev")
                                 .color(Color::Muted),
                         ),
                     )

@@ -553,7 +553,7 @@ pub fn language_model(model: &cloud_llm_client::LanguageModel) -> LanguageModel 
             LanguageModelName::from(model.display_name.clone()),
             PROVIDER_ID,
             PROVIDER_NAME,
-            format!("zed.dev/{}", model.id),
+            format!("i-ide.dev/{}", model.id),
             model.max_token_count as u64,
         )
     }

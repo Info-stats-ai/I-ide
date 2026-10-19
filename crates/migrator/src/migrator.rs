@@ -1098,7 +1098,7 @@ mod tests {
         "default_width": 640,
         "default_height": 320,
         "default_model": {
-            "provider": "zed.dev",
+            "provider": "i-ide.dev",
             "model": "claude-sonnet-4"
         }
     }
@@ -1120,7 +1120,7 @@ mod tests {
         "default_width": 640,
         "default_height": 320,
         "default_model": {
-            "provider": "zed.dev",
+            "provider": "i-ide.dev",
             "model": "claude-sonnet-4"
         }
     }

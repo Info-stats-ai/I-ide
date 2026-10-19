@@ -91,7 +91,7 @@ impl Component for ButtonLink {
             .child(
                 example_group(vec![single_example(
                     "Simple",
-                    ButtonLink::new("zed.dev", "https://zed.dev").into_any_element(),
+                    ButtonLink::new("i-ide.dev", "https://i-ide.dev").into_any_element(),
                 )])
                 .vertical(),
             )

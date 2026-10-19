@@ -747,7 +747,7 @@ impl JsonSchema for LanguageModelProviderSetting {
                         "vercel_ai_gateway",
                         "x_ai",
                         "x_ai_subscribed",
-                        "zed.dev"
+                        "i-ide.dev"
                     ]
                 },
                 {

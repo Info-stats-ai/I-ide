@@ -1352,7 +1352,7 @@ mod tests {
         init_test(cx, |_| {});
 
         let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
-        cx.set_state("https://zed.dev/ˇreleases");
+        cx.set_state("https://i-ide.dev/ˇreleases");
         let old_snapshot = cx.update_editor(|editor, window, cx| editor.snapshot(window, cx));
         let link_start = MultiBufferOffset(17).to_display_point(&old_snapshot.display_snapshot);
         let link_end = MultiBufferOffset(22).to_display_point(&old_snapshot.display_snapshot);
@@ -3324,25 +3324,25 @@ mod tests {
         .await;
 
         cx.set_state(indoc! {"
-            Let's test a [complex](https://zed.dev/channel/had-(oops)) caseˇ.
+            Let's test a [complex](https://i-ide.dev/channel/had-(oops)) caseˇ.
         "});
 
         let screen_coord = cx.pixel_position(indoc! {"
-            Let's test a [complex](https://zed.dev/channel/had-(ˇoops)) case.
+            Let's test a [complex](https://i-ide.dev/channel/had-(ˇoops)) case.
             "});
 
         cx.simulate_mouse_move(screen_coord, None, Modifiers::secondary_key());
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
             indoc! {"
-            Let's test a [complex](«https://zed.dev/channel/had-(oops)ˇ») case.
+            Let's test a [complex](«https://i-ide.dev/channel/had-(oops)ˇ») case.
         "},
         );
 
         cx.simulate_click(screen_coord, Modifiers::secondary_key());
         assert_eq!(
             cx.opened_url(),
-            Some("https://zed.dev/channel/had-(oops)".into())
+            Some("https://i-ide.dev/channel/had-(oops)".into())
         );
     }
 
@@ -3436,7 +3436,7 @@ mod tests {
         };
         let delay = std::time::Duration::from_secs(1);
         let mut opened = Vec::new();
-        for marked in ["hˇttps://zed.dev/", "fˇile2.rs"] {
+        for marked in ["hˇttps://i-ide.dev/", "fˇile2.rs"] {
             let mut cx = EditorLspTestContext::new_rust(capabilities.clone(), cx).await;
             let fs =
                 cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
@@ -3495,7 +3495,7 @@ mod tests {
         }
         assert_eq!(
             opened,
-            ["https://zed.dev/", path!("/root/dir/file2.rs")].map(|target| Some(target.to_owned()))
+            ["https://i-ide.dev/", path!("/root/dir/file2.rs")].map(|target| Some(target.to_owned()))
         );
     }
 
@@ -3528,26 +3528,26 @@ mod tests {
 
         // No link
         cx.set_state(indoc! {"
-            Let's test a [complex](https://zed.dev/channel/) caseˇ.
+            Let's test a [complex](https://i-ide.dev/channel/) caseˇ.
         "});
         assert_no_highlight!(cx);
 
         // No modifier
         let screen_coord = cx.pixel_position(indoc! {"
-            Let's test a [complex](https://zed.dev/channel/ˇ) case.
+            Let's test a [complex](https://i-ide.dev/channel/ˇ) case.
             "});
         cx.simulate_mouse_move(screen_coord, None, Modifiers::none());
         assert_no_highlight!(cx);
 
         // Modifier active
         let screen_coord = cx.pixel_position(indoc! {"
-            Let's test a [complex](https://zed.dev/channeˇl/) case.
+            Let's test a [complex](https://i-ide.dev/channeˇl/) case.
             "});
         cx.simulate_mouse_move(screen_coord, None, Modifiers::secondary_key());
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
             indoc! {"
-            Let's test a [complex](«https://zed.dev/channel/ˇ») case.
+            Let's test a [complex](«https://i-ide.dev/channel/ˇ») case.
         "},
         );
     }
@@ -3563,19 +3563,19 @@ mod tests {
         )
         .await;
 
-        cx.set_state(indoc! {"https://zed.dev/releases is a cool ˇwebpage."});
+        cx.set_state(indoc! {"https://i-ide.dev/releases is a cool ˇwebpage."});
 
         let screen_coord =
-            cx.pixel_position(indoc! {"https://zed.dev/relˇeases is a cool webpage."});
+            cx.pixel_position(indoc! {"https://i-ide.dev/relˇeases is a cool webpage."});
 
         cx.simulate_mouse_move(screen_coord, None, Modifiers::secondary_key());
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
-            indoc! {"«https://zed.dev/releasesˇ» is a cool webpage."},
+            indoc! {"«https://i-ide.dev/releasesˇ» is a cool webpage."},
         );
 
         cx.simulate_click(screen_coord, Modifiers::secondary_key());
-        assert_eq!(cx.opened_url(), Some("https://zed.dev/releases".into()));
+        assert_eq!(cx.opened_url(), Some("https://i-ide.dev/releases".into()));
     }
 
     #[gpui::test]
@@ -3589,19 +3589,19 @@ mod tests {
         )
         .await;
 
-        cx.set_state(indoc! {"A cool ˇwebpage is https://zed.dev/releases"});
+        cx.set_state(indoc! {"A cool ˇwebpage is https://i-ide.dev/releases"});
 
         let screen_coord =
-            cx.pixel_position(indoc! {"A cool webpage is https://zed.dev/releˇases"});
+            cx.pixel_position(indoc! {"A cool webpage is https://i-ide.dev/releˇases"});
 
         cx.simulate_mouse_move(screen_coord, None, Modifiers::secondary_key());
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
-            indoc! {"A cool webpage is «https://zed.dev/releasesˇ»"},
+            indoc! {"A cool webpage is «https://i-ide.dev/releasesˇ»"},
         );
 
         cx.simulate_click(screen_coord, Modifiers::secondary_key());
-        assert_eq!(cx.opened_url(), Some("https://zed.dev/releases".into()));
+        assert_eq!(cx.opened_url(), Some("https://i-ide.dev/releases".into()));
     }
 
     #[test]

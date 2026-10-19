@@ -4292,9 +4292,9 @@ fn parse_upstream_track(upstream_track: &str) -> Result<UpstreamTracking> {
 fn checkpoint_author_envs() -> HashMap<String, String> {
     HashMap::from_iter([
         ("GIT_AUTHOR_NAME".to_string(), "Zed".to_string()),
-        ("GIT_AUTHOR_EMAIL".to_string(), "hi@zed.dev".to_string()),
+        ("GIT_AUTHOR_EMAIL".to_string(), "hi@i-ide.dev".to_string()),
         ("GIT_COMMITTER_NAME".to_string(), "Zed".to_string()),
-        ("GIT_COMMITTER_EMAIL".to_string(), "hi@zed.dev".to_string()),
+        ("GIT_COMMITTER_EMAIL".to_string(), "hi@i-ide.dev".to_string()),
     ])
 }
 
@@ -4360,9 +4360,9 @@ mod tests {
             .env("GIT_CONFIG_GLOBAL", "")
             .env("GIT_CONFIG_SYSTEM", "")
             .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@zed.dev")
+            .env("GIT_AUTHOR_EMAIL", "test@i-ide.dev")
             .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@zed.dev")
+            .env("GIT_COMMITTER_EMAIL", "test@i-ide.dev")
             .output()
             .expect("failed to run git command");
         assert!(

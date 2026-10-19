@@ -2,7 +2,7 @@
 //!
 //! These URLs will adapt to the configured server URL in order to construct
 //! links appropriate for the environment (e.g., by linking to a local copy of
-//! zed.dev in development).
+//! i-ide.dev in development).
 
 use gpui::App;
 use release_channel::ReleaseChannel;
@@ -29,12 +29,12 @@ fn docs_url(cx: &App) -> String {
     }
 }
 
-/// Returns the URL to the account page on zed.dev.
+/// Returns the URL to the account page on i-ide.dev.
 pub fn account_url(cx: &App) -> String {
     format!("{server_url}/account", server_url = server_url(cx))
 }
 
-/// Returns the URL to the start trial page on zed.dev.
+/// Returns the URL to the start trial page on i-ide.dev.
 pub fn start_trial_url(cx: &App) -> String {
     format!(
         "{server_url}/account/start-trial",
@@ -42,7 +42,7 @@ pub fn start_trial_url(cx: &App) -> String {
     )
 }
 
-/// Returns the URL to the upgrade page on zed.dev.
+/// Returns the URL to the upgrade page on i-ide.dev.
 pub fn upgrade_to_zed_pro_url(cx: &App) -> String {
     format!("{server_url}/account/upgrade", server_url = server_url(cx))
 }
@@ -75,9 +75,9 @@ pub fn skills_docs(cx: &App) -> String {
 /// example, `Some("installing-bubblewrap")`); pass `None` to link to the top of
 /// the page.
 ///
-/// Unlike the account/app links above, this targets `zed.dev/docs` (via
+/// Unlike the account/app links above, this targets `i-ide.dev/docs` (via
 /// [`release_channel::docs_url`]) rather than the configured `server_url`: the
-/// docs are a static site hosted on `zed.dev`, so pointing at a local dev
+/// docs are a static site hosted on `i-ide.dev`, so pointing at a local dev
 /// `server_url` would 404.
 pub fn sandboxing_docs(section: Option<&str>, cx: &App) -> String {
     let base = release_channel::docs_url("ai/sandboxing", cx);
