@@ -1242,7 +1242,7 @@ impl EditPredictionButton {
 
                 if zed_cloud_has_no_active_subscription {
                     menu = menu
-                        .header("Zed AI")
+                        .header("I AI")
                         .item(
                             ContextMenuEntry::new(
                                 "This organization has no active subscription",
@@ -1263,7 +1263,7 @@ impl EditPredictionButton {
                     menu = menu
                         .custom_entry(
                             |_window, _cx| {
-                                Label::new("Zed's edit predictions not included in the Free plan.")
+                                Label::new("I's edit predictions not included in the Free plan.")
                                     .size(LabelSize::Small)
                                     .color(Color::Muted)
                                     .into_any_element()
@@ -1339,7 +1339,7 @@ impl EditPredictionButton {
                             },
                             |_window, cx| cx.open_url(&zed_urls::account_url(cx)),
                         )
-                        .entry("Upgrade to Zed Pro or contact us.", None, |_window, cx| {
+                        .entry("Upgrade to I Pro or contact us.", None, |_window, cx| {
                             telemetry::event!(
                                 "Edit Prediction Menu Action",
                                 action = "upsell_clicked",

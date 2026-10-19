@@ -619,7 +619,7 @@ fn test_languages(
                         let query_source = fs::read_to_string(&file_path)?;
                         let _query = Query::new(grammar, &query_source)?;
                     } else if file_name.ends_with(".scm") {
-                        bail!("query {file_name} is not supported by Zed and should be removed")
+                        bail!("query {file_name} is not supported by I and should be removed")
                     } else if !context.is_known_resource(&file_path) {
                         bail!(
                             "'{file_name}' is not a supported file in a language directory and should be removed"
@@ -751,7 +751,7 @@ mod tests {
             schema_version: SchemaVersion::ZERO,
             description: Some("A test extension".to_string()),
             repository: Some("https://github.com/zed-industries/zed".to_string()),
-            authors: vec!["Zed".to_string()],
+            authors: vec!["I".to_string()],
             lib: Default::default(),
             themes: Vec::new(),
             icon_themes: Vec::new(),

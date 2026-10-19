@@ -2240,7 +2240,7 @@ impl ThreadView {
                 ThreadError::ZedPaymentRequired => (
                     "payment_required",
                     None,
-                    "You reached your free usage limit. Upgrade to Zed Pro for more prompts."
+                    "You reached your free usage limit. Upgrade to I Pro for more prompts."
                         .into(),
                 ),
                 ThreadError::Refusal => {
@@ -7557,7 +7557,7 @@ impl ThreadView {
                 (self.is_subagent() && self.is_thread_feedback_enabled(cx)).then(|| {
                     let feedback = self.thread_feedback.feedback;
                     let tooltip_meta =
-                        "Rating the thread sends all of your current conversation to the Zed team.";
+                        "Rating the thread sends all of your current conversation to the I team.";
 
                     h_flex()
                         .child(
@@ -12053,7 +12053,7 @@ impl ThreadView {
 
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
-            "You reached your free usage limit. Upgrade to Zed Pro for more prompts.";
+            "You reached your free usage limit. Upgrade to I Pro for more prompts.";
 
         Callout::new()
             .severity(Severity::Error)
