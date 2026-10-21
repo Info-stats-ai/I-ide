@@ -1,0 +1,1102 @@
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use editor::Editor;
+use futures::{StreamExt, channel::mpsc};
+use gpui::{
+    App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, IntoElement, Render, SharedString, Subscription, Task, WeakEntity, Window,
+    actions, div,
+};
+use gpui_tokio::Tokio;
+use menu::Confirm;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use ui::{Color, Icon, IconName, Label, LabelCommon, h_flex, prelude::*, v_flex};
+use url::Url;
+use util::ResultExt;
+use uuid::Uuid;
+use workspace::{
+    Workspace,
+    dock::{DockPosition, Panel, PanelEvent},
+};
+
+const BLUEPRINT_MAX_HEIGHT: gpui::Pixels = gpui::px(200.);
+const BLUEPRINT_LOGIN_WIDTH: gpui::Pixels = gpui::px(260.);
+
+actions!(blueprint_panel, [ToggleFocus]);
+
+const BLUEPRINT_PANEL_KEY: &str = "BlueprintPanel";
+const BLUEPRINT_WS_BASE_URL: &str = "wss://blueprintserver-production.up.railway.app/ws";
+const BLUEPRINT_HTTP_BASE_URL: &str = "https://blueprintserver-production.up.railway.app";
+
+pub fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
+            workspace.toggle_panel_focus::<BlueprintPanel>(window, cx);
+        });
+    })
+    .detach();
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BlueprintMessage {
+    FileOpen { sender: String, path: String },
+    Chat { sender: String, text: String },
+    FileSave { path: String, content: String },
+}
+
+/// Server-originated messages the client never sends itself, so they aren't
+/// part of `BlueprintMessage`. `Snapshot` only names the fields this panel
+/// cares about; serde ignores the rest (contracts/intents).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ServerNotice {
+    BlueprintUpdate { content: String },
+    Snapshot {
+        #[serde(default)]
+        blueprint: String,
+        #[serde(default)]
+        peers: Vec<String>,
+    },
+    PeerJoined { user_id: String },
+    PeerLeft { user_id: String },
+}
+
+/// The sender id the server uses for AI agent chat replies.
+const AGENT_SENDER_ID: &str = "agent";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+#[derive(Clone)]
+enum AuthState {
+    LoggedOut,
+    LoggingIn,
+    Registering,
+    LoggedIn { token: String, user_id: String },
+}
+
+enum FeedOrigin {
+    System,
+    Incoming,
+}
+
+struct FeedEntry {
+    origin: FeedOrigin,
+    text: SharedString,
+}
+
+struct ChatEntry {
+    sender: String,
+    text: SharedString,
+}
+
+pub struct BlueprintPanel {
+    focus_handle: FocusHandle,
+    workspace: WeakEntity<Workspace>,
+    agent_id: String,
+    auth: AuthState,
+    auth_error: Option<SharedString>,
+    email_editor: Entity<Editor>,
+    password_editor: Entity<Editor>,
+    join_session_editor: Entity<Editor>,
+    chat_input_editor: Entity<Editor>,
+    feed: Vec<FeedEntry>,
+    chat_messages: Vec<ChatEntry>,
+    blueprint: SharedString,
+    connection: ConnectionState,
+    outgoing: Option<mpsc::UnboundedSender<String>>,
+    connection_task: Option<Task<()>>,
+    auth_task: Option<Task<()>>,
+    session_task: Option<Task<()>>,
+    last_broadcast_path: Option<String>,
+    _workspace_subscription: Subscription,
+}
+
+impl BlueprintPanel {
+    pub async fn load(
+        workspace: WeakEntity<Workspace>,
+        mut cx: AsyncWindowContext,
+    ) -> anyhow::Result<Entity<Self>> {
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            Self::new(workspace, window, cx)
+        })
+    }
+
+    fn new(
+        _workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
+        let workspace_entity = cx.entity();
+        cx.new(|cx| {
+            let focus_handle = cx.focus_handle();
+
+            let email_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Email…", window, cx);
+                editor
+            });
+
+            let password_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Password…", window, cx);
+                editor.set_masked(true, cx);
+                editor
+            });
+
+            let join_session_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Session ID…", window, cx);
+                editor
+            });
+
+            let chat_input_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Message the team…", window, cx);
+                editor
+            });
+
+            let workspace_subscription = cx.subscribe_in(
+                &workspace_entity,
+                window,
+                |panel: &mut Self, workspace, event, _window, cx| {
+                    if let workspace::Event::ActiveItemChanged = event {
+                        let project_path = workspace
+                            .read(cx)
+                            .active_item(cx)
+                            .and_then(|item| item.project_path(cx));
+                        if let Some(project_path) = project_path {
+                            let path = project_path.path.as_unix_str().to_string();
+                            // Some workspace actions fire ActiveItemChanged more than
+                            // once for what is logically a single focus change; skip
+                            // re-broadcasting the same path back to back.
+                            if panel.last_broadcast_path.as_deref() != Some(path.as_str()) {
+                                panel.last_broadcast_path = Some(path.clone());
+                                panel.broadcast_file_open(path, cx);
+                            }
+                        }
+                    }
+                },
+            );
+
+            Self {
+                focus_handle,
+                workspace: workspace_entity.downgrade(),
+                agent_id: Uuid::new_v4().to_string(),
+                auth: AuthState::LoggedOut,
+                auth_error: None,
+                email_editor,
+                password_editor,
+                join_session_editor,
+                chat_input_editor,
+                feed: Vec::new(),
+                chat_messages: Vec::new(),
+                blueprint: "".into(),
+                connection: ConnectionState::Disconnected,
+                outgoing: None,
+                connection_task: None,
+                auth_task: None,
+                session_task: None,
+                last_broadcast_path: None,
+                _workspace_subscription: workspace_subscription,
+            }
+        })
+    }
+
+    fn push_feed_entry(&mut self, origin: FeedOrigin, text: SharedString, cx: &mut Context<Self>) {
+        self.feed.push(FeedEntry { origin, text });
+        cx.notify();
+    }
+
+    fn push_system_message(&mut self, text: SharedString, cx: &mut Context<Self>) {
+        self.push_feed_entry(FeedOrigin::System, text, cx);
+    }
+
+    fn push_chat_entry(&mut self, sender: String, text: SharedString, cx: &mut Context<Self>) {
+        self.chat_messages.push(ChatEntry { sender, text });
+        cx.notify();
+    }
+
+    fn login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auth_task.is_some() {
+            return;
+        }
+        let email = self.email_editor.read(cx).text(cx).trim().to_string();
+        let password = self.password_editor.read(cx).text(cx);
+        if email.is_empty() || password.is_empty() {
+            self.auth_error = Some("Enter an email and password to log in.".into());
+            cx.notify();
+            return;
+        }
+
+        self.auth = AuthState::LoggingIn;
+        self.auth_error = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = request_token(cx, "/auth/login", email, password).await;
+            this.update_in(cx, |panel, window, cx| {
+                panel.auth_task = None;
+                match result {
+                    Ok(AuthResult { token, user_id }) => {
+                        panel.auth = AuthState::LoggedIn { token, user_id };
+                        panel
+                            .password_editor
+                            .update(cx, |editor, cx| editor.clear(window, cx));
+                        panel.push_system_message("Logged in.".into(), cx);
+                    }
+                    Err(error) => {
+                        panel.auth = AuthState::LoggedOut;
+                        panel.auth_error = Some(format!("Login failed: {error}").into());
+                        cx.notify();
+                    }
+                }
+            })
+            .log_err();
+        });
+        self.auth_task = Some(task);
+    }
+
+    fn register(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auth_task.is_some() {
+            return;
+        }
+        let email = self.email_editor.read(cx).text(cx).trim().to_string();
+        let password = self.password_editor.read(cx).text(cx);
+        if email.is_empty() || password.is_empty() {
+            self.auth_error = Some("Enter an email and password to register.".into());
+            cx.notify();
+            return;
+        }
+
+        self.auth = AuthState::Registering;
+        self.auth_error = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = request_token(cx, "/auth/register", email, password).await;
+            this.update_in(cx, |panel, window, cx| {
+                panel.auth_task = None;
+                match result {
+                    Ok(AuthResult { token, user_id }) => {
+                        panel.auth = AuthState::LoggedIn { token, user_id };
+                        panel
+                            .password_editor
+                            .update(cx, |editor, cx| editor.clear(window, cx));
+                        panel.push_system_message("Registered and logged in.".into(), cx);
+                    }
+                    Err(error) => {
+                        panel.auth = AuthState::LoggedOut;
+                        panel.auth_error = Some(format!("Registration failed: {error}").into());
+                        cx.notify();
+                    }
+                }
+            })
+            .log_err();
+        });
+        self.auth_task = Some(task);
+    }
+
+    fn log_out(&mut self, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Disconnected {
+            self.disconnect(cx);
+        }
+        self.auth = AuthState::LoggedOut;
+        self.auth_error = None;
+        self.push_system_message("Logged out.".into(), cx);
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.connection_task.take();
+        self.outgoing.take();
+        self.connection = ConnectionState::Disconnected;
+        self.push_system_message("Disconnected.".into(), cx);
+    }
+
+    fn create_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
+            return;
+        }
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            self.push_system_message("Log in before creating a session.".into(), cx);
+            return;
+        };
+
+        self.push_system_message("Creating session…".into(), cx);
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = create_and_join_session(&this, cx, token.clone()).await;
+            match result {
+                Ok(session_id) => {
+                    this.update_in(cx, |panel, window, cx| {
+                        panel.session_task = None;
+                        panel.push_system_message(
+                            format!("Joined session {session_id}.").into(),
+                            cx,
+                        );
+                        panel.open_websocket(session_id, token, window, cx);
+                    })
+                    .log_err();
+                }
+                Err(error) => {
+                    this.update_in(cx, |panel, _window, cx| {
+                        panel.session_task = None;
+                        panel.push_system_message(
+                            format!("Failed to create session: {error}").into(),
+                            cx,
+                        );
+                    })
+                    .log_err();
+                }
+            }
+        });
+        self.session_task = Some(task);
+    }
+
+    fn join_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
+            return;
+        }
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            self.push_system_message("Log in before joining a session.".into(), cx);
+            return;
+        };
+        let session_id = self.join_session_editor.read(cx).text(cx).trim().to_string();
+        if session_id.is_empty() {
+            self.push_system_message("Enter a session ID to join.".into(), cx);
+            return;
+        }
+
+        self.push_system_message(format!("Joining session {session_id}…").into(), cx);
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = join_session_request(cx, token.clone(), &session_id).await;
+            match result {
+                Ok(()) => {
+                    this.update_in(cx, |panel, window, cx| {
+                        panel.session_task = None;
+                        panel.push_system_message(
+                            format!("Joined session {session_id}.").into(),
+                            cx,
+                        );
+                        panel.open_websocket(session_id, token, window, cx);
+                    })
+                    .log_err();
+                }
+                Err(error) => {
+                    this.update_in(cx, |panel, _window, cx| {
+                        panel.session_task = None;
+                        panel.push_system_message(
+                            format!("Failed to join session: {error}").into(),
+                            cx,
+                        );
+                    })
+                    .log_err();
+                }
+            }
+        });
+        self.session_task = Some(task);
+    }
+
+    fn open_websocket(
+        &mut self,
+        session_id: String,
+        token: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection != ConnectionState::Disconnected {
+            return;
+        }
+
+        self.connection = ConnectionState::Connecting;
+        self.push_system_message(format!("Connecting to session {session_id}…").into(), cx);
+
+        let agent_id = self.agent_id.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            // The outgoing channel is created here, inside the task, rather than
+            // in `open_websocket` before spawning it. That way `self.outgoing`
+            // is set in the exact same `update_in` call that flips `self.connection`
+            // to `Connected` (below, inside `run_blueprint_connection`) — the two
+            // can never disagree about whether sending is actually possible.
+            let (outgoing_tx, outgoing_rx) = mpsc::unbounded();
+            let result = run_blueprint_connection(
+                session_id.clone(),
+                token,
+                agent_id,
+                outgoing_tx,
+                outgoing_rx,
+                &this,
+                cx,
+            )
+            .await;
+            this.update_in(cx, |panel, _window, cx| {
+                panel.connection = ConnectionState::Disconnected;
+                panel.outgoing = None;
+                match result {
+                    Ok(()) => panel.push_system_message("Connection closed.".into(), cx),
+                    Err(error) => {
+                        panel.push_system_message(format!("Connection error: {error}").into(), cx)
+                    }
+                }
+            })
+            .log_err();
+        });
+        self.connection_task = Some(task);
+    }
+
+    fn broadcast_file_open(&mut self, path: String, cx: &mut Context<Self>) {
+        let sender = self.agent_id.clone();
+        self.send_wire_message(BlueprintMessage::FileOpen { sender, path }, cx);
+    }
+
+    // The sent message isn't appended to the chat list here: the server echoes
+    // every chat message back to the sender, and rendering it twice would
+    // duplicate it in the UI.
+    fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat_input_editor.read(cx).text(cx).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
+            self.push_system_message("Log in before chatting.".into(), cx);
+            return;
+        };
+        let sender = user_id.clone();
+        self.send_wire_message(BlueprintMessage::Chat { sender, text }, cx);
+        self.chat_input_editor.update(cx, |editor, cx| editor.clear(window, cx));
+    }
+
+    /// Sends the active buffer's path and full text as a `file_save` message
+    /// so the server's watcher can check it against the blueprint.
+    // TODO(Phase 4.4): hook this into Zed's real buffer-save event instead of
+    // a manual button.
+    fn sync_active_file(&mut self, cx: &mut Context<Self>) {
+        let file_info = self.workspace.read_with(cx, |workspace, cx| {
+            let project_path = workspace.active_item(cx)?.project_path(cx)?;
+            let editor = workspace.active_item_as::<Editor>(cx)?;
+            let content = editor.read(cx).text(cx);
+            Some((project_path.path.as_unix_str().to_string(), content))
+        });
+
+        let Ok(Some((path, content))) = file_info else {
+            self.push_system_message("No active file to sync.".into(), cx);
+            return;
+        };
+
+        self.push_system_message(format!("Syncing {path}…").into(), cx);
+        self.send_wire_message(BlueprintMessage::FileSave { path, content }, cx);
+    }
+
+    /// Auto-syncs the active file and then sends "@agent blueprint" as a chat
+    /// message, so the server generates the blueprint from fresh file context
+    /// plus the recent conversation in one click. Both messages go out over
+    /// the same socket, and the server's per-socket loop awaits each message
+    /// before reading the next, so the file_save is stored before the chat
+    /// trigger is processed.
+    fn request_blueprint_generation(&mut self, cx: &mut Context<Self>) {
+        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
+            self.push_system_message("Log in before requesting a blueprint.".into(), cx);
+            return;
+        };
+        let sender = user_id.clone();
+        self.sync_active_file(cx);
+        self.send_wire_message(
+            BlueprintMessage::Chat { sender, text: "@agent blueprint".to_string() },
+            cx,
+        );
+    }
+
+    fn send_wire_message(&mut self, message: BlueprintMessage, cx: &mut Context<Self>) {
+        let Some(outgoing) = self.outgoing.as_ref() else {
+            self.push_system_message("Not connected to a session.".into(), cx);
+            return;
+        };
+        let payload = match serde_json::to_string(&message) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.push_system_message(format!("Failed to encode message: {error}").into(), cx);
+                return;
+            }
+        };
+        if let Err(error) = outgoing.unbounded_send(payload) {
+            self.push_system_message(format!("Failed to send message: {error}").into(), cx);
+        }
+    }
+
+    fn handle_incoming_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Ok(notice) = serde_json::from_str::<ServerNotice>(&text) {
+            match notice {
+                ServerNotice::BlueprintUpdate { content } => {
+                    self.blueprint = content.into();
+                    cx.notify();
+                    // The server also posts a short "Blueprint updated." chat
+                    // message, so nothing else needs to go in the feed here.
+                }
+                ServerNotice::Snapshot { blueprint, peers } => {
+                    self.blueprint = blueprint.into();
+                    let count = peers.len().max(1);
+                    let noun = if count == 1 { "peer" } else { "peers" };
+                    self.push_feed_entry(
+                        FeedOrigin::System,
+                        format!("Connected — {count} {noun} in session.").into(),
+                        cx,
+                    );
+                }
+                ServerNotice::PeerJoined { user_id } => {
+                    let display_text = format!("{} joined the session.", short_sender(&user_id));
+                    self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                }
+                ServerNotice::PeerLeft { user_id } => {
+                    let display_text = format!("{} left the session.", short_sender(&user_id));
+                    self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                }
+            }
+            return;
+        }
+
+        match serde_json::from_str::<BlueprintMessage>(&text) {
+            Ok(BlueprintMessage::FileOpen { sender, path }) => {
+                let display_text = format!("{} opened {}", short_sender(&sender), path);
+                self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+            }
+            Ok(BlueprintMessage::Chat { sender, text }) => {
+                self.push_chat_entry(sender, text.into(), cx);
+            }
+            // The client only ever sends file_save; the server never broadcasts it back.
+            Ok(BlueprintMessage::FileSave { .. }) => {}
+            // Any other/unrecognized message type is ignored rather than dumped
+            // into the feed as raw JSON.
+            Err(_) => {}
+        }
+    }
+
+    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.email_editor.focus_handle(cx).is_focused(window)
+            || self.password_editor.focus_handle(cx).is_focused(window)
+        {
+            self.login(window, cx);
+        } else if self.join_session_editor.focus_handle(cx).is_focused(window) {
+            self.join_session(window, cx);
+        } else if self.chat_input_editor.focus_handle(cx).is_focused(window) {
+            self.send_chat(window, cx);
+        }
+    }
+
+    fn render_feed_entry(entry: &FeedEntry) -> impl IntoElement {
+        let color = match entry.origin {
+            FeedOrigin::System => Color::Muted,
+            FeedOrigin::Incoming => Color::Default,
+        };
+        div()
+            .w_full()
+            .child(Label::new(entry.text.clone()).color(color))
+    }
+
+    fn render_chat_entry(entry: &ChatEntry) -> impl IntoElement {
+        let label = chat_label(&entry.sender);
+        div().w_full().child(Label::new(format!("[{label}]: {}", entry.text)))
+    }
+
+    /// The panel's dedicated sign-in screen. This is the only thing the panel
+    /// renders while logged out — no session/blueprint/chat UI is reachable
+    /// until authentication succeeds.
+    /// The panel's dedicated sign-in screen: this is ALL the panel renders
+    /// while logged out — no feed, no blueprint section, no chat.
+    fn render_login_view(&self, cx: &Context<Self>) -> impl IntoElement {
+        let pending = matches!(self.auth, AuthState::LoggingIn | AuthState::Registering);
+        let login_label = match self.auth {
+            AuthState::LoggingIn => "Logging in…",
+            _ => "Log in",
+        };
+        let register_label = match self.auth {
+            AuthState::Registering => "Registering…",
+            _ => "Register",
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .p(gpui::px(24.))
+            .child(
+                div()
+                    .text_size(gpui::px(28.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(Label::new("I")),
+            )
+            .child(
+                div().text_size(gpui::px(13.)).child(
+                    Label::new("Sign in to collaborate with your team").color(Color::Muted),
+                ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .w(BLUEPRINT_LOGIN_WIDTH)
+                    .child(div().w_full().child(self.email_editor.clone()))
+                    .child(div().w_full().child(self.password_editor.clone()))
+                    .when_some(self.auth_error.as_ref(), |this, error| {
+                        this.child(Label::new(error.clone()).color(Color::Error))
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("blueprint_login", login_label)
+                                    .disabled(pending)
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.login(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("blueprint_register", register_label)
+                                    .disabled(pending)
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.register(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_session_area(&self, cx: &Context<Self>) -> impl IntoElement {
+        match self.connection {
+            ConnectionState::Disconnected => {
+                let pending = self.session_task.is_some();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("blueprint_create_session", "Create Session")
+                            .start_icon(Icon::new(IconName::Plus))
+                            .disabled(pending)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.create_session(window, cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(self.join_session_editor.clone()))
+                            .child(
+                                Button::new("blueprint_join_session", "Join Session")
+                                    .disabled(pending)
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.join_session(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("blueprint_logout", "Log Out")
+                            .disabled(pending)
+                            .on_click(cx.listener(|panel, _, _window, cx| {
+                                panel.log_out(cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
+            ConnectionState::Connecting => Button::new("blueprint_connecting", "Connecting…")
+                .start_icon(Icon::new(IconName::LoadCircle))
+                .disabled(true)
+                .into_any_element(),
+            ConnectionState::Connected => Button::new("blueprint_disconnect", "Disconnect")
+                .start_icon(Icon::new(IconName::Close))
+                .on_click(cx.listener(|panel, _, _window, cx| {
+                    panel.disconnect(cx);
+                }))
+                .into_any_element(),
+        }
+    }
+
+    /// Everything shown once the user is authenticated: session controls,
+    /// the blueprint section, the status feed, and chat. No auth fields live
+    /// here — those only ever appear in `render_login_view`.
+    fn render_session_view(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .child(
+                v_flex()
+                    .p_2()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(self.render_session_area(cx)),
+            )
+            .child(self.render_blueprint_section(cx))
+            .child(self.render_feed())
+            .child(div().h(gpui::px(1.)).w_full().bg(cx.theme().colors().border))
+            .child(self.render_chat_list())
+            .child(self.render_chat_composer(cx))
+    }
+
+    fn render_blueprint_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("blueprint_doc")
+            .gap_2()
+            .p_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Label::new("Blueprint").color(Color::Muted))
+                    .child(
+                        Button::new("blueprint_generate", "Generate Blueprint").on_click(
+                            cx.listener(|panel, _, _window, cx| {
+                                panel.request_blueprint_generation(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        Button::new("blueprint_sync_file", "Sync file").on_click(cx.listener(
+                            |panel, _, _window, cx| {
+                                panel.sync_active_file(cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("blueprint_doc_body")
+                    .max_h(BLUEPRINT_MAX_HEIGHT)
+                    .overflow_y_scroll()
+                    .when(self.blueprint.is_empty(), |this| {
+                        this.child(Label::new("No blueprint yet.").color(Color::Muted))
+                    })
+                    .when(!self.blueprint.is_empty(), |this| {
+                        this.child(Label::new(self.blueprint.clone()))
+                    }),
+            )
+    }
+
+    fn render_feed(&self) -> impl IntoElement {
+        v_flex()
+            .id("blueprint_feed")
+            .flex_1()
+            .min_h(gpui::px(0.))
+            .overflow_y_scroll()
+            .gap_1()
+            .p_2()
+            .when(self.feed.is_empty(), |this| {
+                this.child(
+                    Label::new("No activity yet. Create or join a session to get started.")
+                        .color(Color::Muted),
+                )
+            })
+            .children(self.feed.iter().map(Self::render_feed_entry))
+    }
+
+    // Visually separate from the status feed above: its own scroll region and
+    // its own composer, so chat doesn't mix with connection/session status lines.
+    fn render_chat_list(&self) -> impl IntoElement {
+        v_flex()
+            .id("blueprint_chat")
+            .flex_1()
+            .min_h(gpui::px(0.))
+            .overflow_y_scroll()
+            .gap_1()
+            .p_2()
+            .when(self.chat_messages.is_empty(), |this| {
+                this.child(Label::new("No chat messages yet.").color(Color::Muted))
+            })
+            .children(self.chat_messages.iter().map(Self::render_chat_entry))
+    }
+
+    fn render_chat_composer(&self, cx: &Context<Self>) -> impl IntoElement {
+        h_flex()
+            .flex_shrink_0()
+            .p_2()
+            .gap_2()
+            .border_t_1()
+            .border_color(cx.theme().colors().border)
+            .child(div().flex_1().child(self.chat_input_editor.clone()))
+            .child(
+                Button::new("blueprint_chat_send", "Send")
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.send_chat(window, cx);
+                    })),
+            )
+    }
+
+}
+
+fn short_sender(sender: &str) -> &str {
+    sender.split_once('-').map(|(prefix, _)| prefix).unwrap_or(sender)
+}
+
+// `.chars().take(8)` instead of byte-slicing: sender ids are server-generated
+// and expected to be ASCII, but this avoids ever panicking on a UTF-8 boundary.
+fn chat_label(sender: &str) -> String {
+    if sender == AGENT_SENDER_ID {
+        AGENT_SENDER_ID.to_string()
+    } else {
+        sender.chars().take(8).collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+async fn blueprint_request<Response>(
+    cx: &mut AsyncWindowContext,
+    path: String,
+    bearer_token: Option<String>,
+    body: Option<serde_json::Value>,
+) -> anyhow::Result<Response>
+where
+    Response: serde::de::DeserializeOwned + Send + 'static,
+{
+    Tokio::spawn_result(cx, async move {
+        let client = reqwest::Client::new();
+        let mut request = client.post(format!("{BLUEPRINT_HTTP_BASE_URL}{path}"));
+        if let Some(token) = bearer_token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(response.json::<Response>().await?)
+        } else {
+            let message = match response.json::<ErrorResponse>().await {
+                Ok(error) => error.error,
+                Err(_) => status.to_string(),
+            };
+            Err(anyhow::anyhow!(message))
+        }
+    })
+    .await
+}
+
+struct AuthResult {
+    token: String,
+    user_id: String,
+}
+
+async fn request_token(
+    cx: &mut AsyncWindowContext,
+    path: &'static str,
+    email: String,
+    password: String,
+) -> anyhow::Result<AuthResult> {
+    #[derive(Deserialize)]
+    struct AuthResponse {
+        token: String,
+        user_id: String,
+    }
+
+    let body = serde_json::json!({ "email": email, "password": password });
+    let response: AuthResponse = blueprint_request(cx, path.to_string(), None, Some(body)).await?;
+    Ok(AuthResult { token: response.token, user_id: response.user_id })
+}
+
+// The backend requires a non-empty `name` on session creation; the UI doesn't
+// expose a name field, so a fixed placeholder is sent (the session is identified
+// by its server-generated id everywhere else).
+async fn create_and_join_session(
+    this: &WeakEntity<BlueprintPanel>,
+    cx: &mut AsyncWindowContext,
+    token: String,
+) -> anyhow::Result<String> {
+    #[derive(Deserialize)]
+    struct SessionInfo {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct CreateSessionResponse {
+        session: SessionInfo,
+    }
+
+    let body = serde_json::json!({ "name": "New Session" });
+    let response: CreateSessionResponse =
+        blueprint_request(cx, "/sessions".to_string(), Some(token.clone()), Some(body)).await?;
+    let session_id = response.session.id;
+
+    this.update_in(cx, |panel, _window, cx| {
+        panel.push_system_message(format!("Session {session_id} created. Joining…").into(), cx);
+    })?;
+
+    join_session_request(cx, token, &session_id).await?;
+
+    Ok(session_id)
+}
+
+async fn join_session_request(
+    cx: &mut AsyncWindowContext,
+    token: String,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct JoinResponse {
+        ok: bool,
+    }
+
+    let path = format!("/sessions/{session_id}/join");
+    let response: JoinResponse = blueprint_request(cx, path, Some(token), None).await?;
+    if !response.ok {
+        anyhow::bail!("server reported the join request failed");
+    }
+    Ok(())
+}
+
+async fn run_blueprint_connection(
+    session_id: String,
+    token: String,
+    agent_id: String,
+    outgoing_tx: mpsc::UnboundedSender<String>,
+    mut outgoing_rx: mpsc::UnboundedReceiver<String>,
+    this: &WeakEntity<BlueprintPanel>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let mut parsed_url =
+        Url::parse(BLUEPRINT_WS_BASE_URL).context("parsing blueprint websocket url")?;
+    parsed_url
+        .query_pairs_mut()
+        .append_pair("session_id", &session_id)
+        .append_pair("token", &token);
+
+    let request = parsed_url.as_str().into_client_request()?;
+
+    let host = parsed_url
+        .host_str()
+        .context("missing host in blueprint websocket url")?
+        .to_string();
+    let port = parsed_url
+        .port_or_known_default()
+        .context("missing port in blueprint websocket url")?;
+
+    let tcp_stream = Tokio::spawn_result(cx, async move {
+        Ok(TcpStream::connect((host.as_str(), port)).await?)
+    })
+    .await?;
+
+    let (ws_stream, _response) = async_tungstenite::tokio::client_async_tls_with_connector_and_config(
+        request,
+        tcp_stream,
+        Some(Arc::new(http_client_tls::tls_config()).into()),
+        None,
+    )
+    .await?;
+
+    this.update_in(cx, |panel, _window, cx| {
+        panel.connection = ConnectionState::Connected;
+        panel.outgoing = Some(outgoing_tx);
+        panel.push_system_message(format!("Connected to session {session_id}.").into(), cx);
+    })?;
+
+    let (mut write, mut read) = ws_stream.split();
+    let _ = agent_id;
+
+    loop {
+        futures::select_biased! {
+            incoming = read.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        this.update_in(cx, |panel, _window, cx| {
+                            panel.handle_incoming_text(text.to_string(), cx);
+                        })?;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(anyhow::anyhow!(error)),
+                    None => break,
+                }
+            }
+            outgoing = outgoing_rx.next() => {
+                match outgoing {
+                    Some(payload) => write.send(Message::Text(payload.into())).await?,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+impl Focusable for BlueprintPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<PanelEvent> for BlueprintPanel {}
+
+impl Render for BlueprintPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = if matches!(self.auth, AuthState::LoggedIn { .. }) {
+            self.render_session_view(cx).into_any_element()
+        } else {
+            self.render_login_view(cx).into_any_element()
+        };
+
+        v_flex()
+            .key_context("BlueprintPanel")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::confirm))
+            .size_full()
+            .bg(cx.theme().colors().panel_background)
+            .child(content)
+    }
+}
+
+impl Panel for BlueprintPanel {
+    fn persistent_name() -> &'static str {
+        BLUEPRINT_PANEL_KEY
+    }
+
+    fn panel_key() -> &'static str {
+        BLUEPRINT_PANEL_KEY
+    }
+
+    fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+        DockPosition::Left
+    }
+
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        position == DockPosition::Left
+    }
+
+    fn set_position(
+        &mut self,
+        _position: DockPosition,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    fn default_size(&self, _window: &Window, _cx: &App) -> gpui::Pixels {
+        gpui::px(320.)
+    }
+
+    fn icon(&self, _window: &Window, _cx: &App) -> Option<IconName> {
+        Some(IconName::Share)
+    }
+
+    fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+        Some("Blueprint")
+    }
+
+    fn toggle_action(&self) -> Box<dyn gpui::Action> {
+        Box::new(ToggleFocus)
+    }
+
+    fn activation_priority(&self) -> u32 {
+        100
+    }
+}

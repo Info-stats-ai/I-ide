@@ -2340,6 +2340,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "blueprint_panel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-tungstenite",
+ "editor",
+ "futures 0.3.34",
+ "gpui",
+ "gpui_tokio",
+ "http_client_tls",
+ "log",
+ "menu",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ui",
+ "url",
+ "util",
+ "uuid",
+ "workspace",
+ "zed-reqwest",
+]
+
+[[package]]
 name = "bmrng"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8490,6 +8514,7 @@ dependencies = [
  "audio",
  "auto_update",
  "auto_update_ui",
+ "blueprint_panel",
  "breadcrumbs",
  "call",
  "call_hierarchy",

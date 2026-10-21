@@ -22,6 +22,7 @@ members = [
     "crates/bedrock",
     "crates/bench_metrics",
     "crates/benchmarks",
+    "crates/blueprint_panel",
     "crates/breadcrumbs",
     "crates/buffer_diff",
     "crates/call",
@@ -300,6 +301,7 @@ auto_update = { path = "crates/auto_update" }
 auto_update_ui = { path = "crates/auto_update_ui" }
 aws_http_client = { path = "crates/aws_http_client" }
 bedrock = { path = "crates/bedrock" }
+blueprint_panel = { path = "crates/blueprint_panel" }
 breadcrumbs = { path = "crates/breadcrumbs" }
 buffer_diff = { path = "crates/buffer_diff" }
 call = { path = "crates/call" }
