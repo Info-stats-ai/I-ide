@@ -169,6 +169,33 @@ pub enum ReduceMotionMode {
     Off,
 }
 
+/// Determines whether "I" runs as a clean, solo editor (collaboration features
+/// dormant) or as a full multi-user session (login, peers, shared blueprint).
+///
+/// Default: single
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CollabMode {
+    /// Solo editor, terminal, and agent — no collaboration UI
+    #[default]
+    Single,
+    /// Login, shared session, peers, shared blueprint and chat
+    Multi,
+}
+
 #[with_fallible_options]
 #[derive(Debug, PartialEq, Default, Clone, Serialize, JsonSchema, MergeFrom)]
 pub struct SettingsContent {
@@ -251,6 +278,12 @@ pub struct SettingsContent {
     ///
     /// Default: false
     pub helix_mode: Option<bool>,
+
+    /// Whether "I" runs single-user (a clean solo editor, collaboration
+    /// dormant) or multi-user (login, peers, shared blueprint).
+    ///
+    /// Default: single
+    pub collab_mode: Option<CollabMode>,
 
     /// Determines when the mouse cursor should be hidden in response to
     /// keyboard input. Applies globally across all input surfaces (editors,
@@ -405,7 +438,7 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        call_hierarchy, command_palette, file_finder, git_panel, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        call_hierarchy, collab_mode, command_palette, file_finder, git_panel, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,

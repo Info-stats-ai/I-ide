@@ -2354,6 +2354,7 @@ dependencies = [
  "menu",
  "serde",
  "serde_json",
+ "settings",
  "tokio",
  "ui",
  "url",

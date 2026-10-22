@@ -12,6 +12,7 @@ use gpui::{
 use gpui_tokio::Tokio;
 use menu::Confirm;
 use serde::{Deserialize, Serialize};
+use settings::Settings as _;
 use tokio::net::TcpStream;
 use ui::{Color, Icon, IconName, Label, LabelCommon, h_flex, prelude::*, v_flex};
 use url::Url;
@@ -25,16 +26,70 @@ use workspace::{
 const BLUEPRINT_MAX_HEIGHT: gpui::Pixels = gpui::px(200.);
 const BLUEPRINT_LOGIN_WIDTH: gpui::Pixels = gpui::px(260.);
 
-actions!(blueprint_panel, [ToggleFocus]);
+actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode]);
 
 const BLUEPRINT_PANEL_KEY: &str = "BlueprintPanel";
 const BLUEPRINT_WS_BASE_URL: &str = "wss://blueprintserver-production.up.railway.app/ws";
 const BLUEPRINT_HTTP_BASE_URL: &str = "https://blueprintserver-production.up.railway.app";
 
+// TEMPORARY: lets local/dev runs point at a non-Railway server without
+// touching the Railway default other builds rely on.
+fn blueprint_ws_base_url() -> String {
+    std::env::var("BLUEPRINT_SERVER_URL").unwrap_or_else(|_| BLUEPRINT_WS_BASE_URL.to_string())
+}
+
+// TEMPORARY: same override pattern as blueprint_ws_base_url, for the HTTP
+// auth/session endpoints.
+fn blueprint_http_base_url() -> String {
+    std::env::var("BLUEPRINT_HTTP_URL").unwrap_or_else(|_| BLUEPRINT_HTTP_BASE_URL.to_string())
+}
+
+/// Whether "I" currently runs single-user (collaboration dormant) or
+/// multi-user (login, peers, shared blueprint).
+#[derive(Copy, Clone, Debug, settings::RegisterSetting)]
+pub struct CollabModeSetting(pub settings::CollabMode);
+
+impl settings::Settings for CollabModeSetting {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self(content.collab_mode.unwrap_or_default())
+    }
+}
+
+impl CollabModeSetting {
+    pub fn is_multi_user(cx: &App) -> bool {
+        matches!(Self::get_global(cx).0, settings::CollabMode::Multi)
+    }
+}
+
+struct CollabModeToggled;
+
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<BlueprintPanel>(window, cx);
+        });
+        workspace.register_action(|workspace, _: &ToggleCollabMode, _window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            let currently_multi_user = CollabModeSetting::is_multi_user(cx);
+            settings::update_settings_file(fs, cx, move |settings, _| {
+                settings.collab_mode = Some(if currently_multi_user {
+                    settings::CollabMode::Single
+                } else {
+                    settings::CollabMode::Multi
+                });
+            });
+            let message = if currently_multi_user {
+                "Switched to single-user mode. Restart \"I\" to apply."
+            } else {
+                "Switched to multi-user mode. Restart \"I\" to apply."
+            };
+            workspace.show_toast(
+                workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<CollabModeToggled>(),
+                    message,
+                ),
+                cx,
+            );
         });
     })
     .detach();
@@ -861,7 +916,8 @@ where
 {
     Tokio::spawn_result(cx, async move {
         let client = reqwest::Client::new();
-        let mut request = client.post(format!("{BLUEPRINT_HTTP_BASE_URL}{path}"));
+        let base_url = blueprint_http_base_url();
+        let mut request = client.post(format!("{base_url}{path}"));
         if let Some(token) = bearer_token {
             request = request.bearer_auth(token);
         }
@@ -965,7 +1021,7 @@ async fn run_blueprint_connection(
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
     let mut parsed_url =
-        Url::parse(BLUEPRINT_WS_BASE_URL).context("parsing blueprint websocket url")?;
+        Url::parse(&blueprint_ws_base_url()).context("parsing blueprint websocket url")?;
     parsed_url
         .query_pairs_mut()
         .append_pair("session_id", &session_id)

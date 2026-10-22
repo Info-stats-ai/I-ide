@@ -145,6 +145,9 @@
   // Whether to enable helix mode and key bindings.
   // Enabling this mode will automatically enable vim mode.
   "helix_mode": false,
+  // Whether "I" runs single-user (clean solo editor, no collaboration UI)
+  // or multi-user (login, peers, shared blueprint). Can be "single" or "multi".
+  "collab_mode": "single",
   // Whether to show the informational hover box when moving the mouse
   // over symbols in the editor.
   "hover_popover_enabled": true,
