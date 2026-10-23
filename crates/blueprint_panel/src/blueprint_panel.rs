@@ -960,10 +960,15 @@ impl BlueprintPanel {
                     .gap_2()
                     .w(BLUEPRINT_LOGIN_WIDTH)
                     .child(
-                        h_flex()
+                        // Stacked, not side-by-side: `BLUEPRINT_LOGIN_WIDTH`
+                        // is 260px, narrower than "Sign in with GitHub" and
+                        // "Sign in with Google" would fit two-across with
+                        // any padding to spare.
+                        v_flex()
                             .gap_2()
                             .child(
                                 Button::new("blueprint_login_github", "Sign in with GitHub")
+                                    .full_width()
                                     .disabled(pending)
                                     .on_click(cx.listener(|panel, _, window, cx| {
                                         panel.login_with_provider("github", window, cx);
@@ -971,6 +976,7 @@ impl BlueprintPanel {
                             )
                             .child(
                                 Button::new("blueprint_login_google", "Sign in with Google")
+                                    .full_width()
                                     .disabled(pending)
                                     .on_click(cx.listener(|panel, _, window, cx| {
                                         panel.login_with_provider("google", window, cx);
@@ -1116,39 +1122,51 @@ impl BlueprintPanel {
             .border_b_1()
             .border_color(cx.theme().colors().border)
             .when(!self.presence.is_empty(), |this| {
-                let text = self
-                    .presence
-                    .iter()
+                // Sorted by user_id — `HashMap` iteration order isn't
+                // stable across renders, which would otherwise make the
+                // list visibly reshuffle itself on every unrelated re-render.
+                let mut entries: Vec<_> = self.presence.iter().collect();
+                entries.sort_by_key(|(user_id, _)| user_id.as_str());
+                let text = entries
+                    .into_iter()
                     .map(|(user_id, path)| format!("{} → {path}", short_sender(user_id)))
                     .collect::<Vec<_>>()
                     .join("  ·  ");
-                this.child(Label::new(text).color(Color::Muted))
+                // `truncate()`, not wrapping — this is a one-line presence
+                // strip, and at the panel's default 320px width (see
+                // `default_size`) a handful of peers already fills it; an
+                // ellipsis degrades far better than overflow once there are
+                // more than that. `w_full()` + `min_w(0)` because a flex
+                // child otherwise floors its width at its content's size
+                // (the same reason the session-id row above wraps its
+                // truncated label the same way) — without it, `truncate()`
+                // would have nothing narrower than the text to truncate
+                // against.
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w(gpui::px(0.))
+                        .child(Label::new(text).truncate().color(Color::Muted)),
+                )
             })
             .child(
+                // `flex_wrap` because the panel's default width (320px, see
+                // `default_size`) is too narrow for all four of these on one
+                // line — short labels, since even wrapped, "Divergences
+                // caught: N" alone is close to a third of that width.
                 h_flex()
                     .gap_3()
+                    .flex_wrap()
+                    .child(Label::new(format!("Merges: {}", self.metrics.merges_applied)).color(Color::Muted))
                     .child(
-                        Label::new(format!("Merges: {}", self.metrics.merges_applied))
+                        Label::new(format!("Divergences: {}", self.metrics.divergences_caught))
                             .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(format!(
-                            "Divergences caught: {}",
-                            self.metrics.divergences_caught
-                        ))
-                        .color(Color::Muted),
                     )
                     .child(
                         Label::new(format!("Lane warnings: {}", self.metrics.lane_warnings))
                             .color(Color::Muted),
                     )
-                    .child(
-                        Label::new(format!(
-                            "Est. cost: ${:.4}",
-                            self.metrics.estimated_cost_usd
-                        ))
-                        .color(Color::Muted),
-                    ),
+                    .child(Label::new(format!("Cost: ${:.4}", self.metrics.estimated_cost_usd)).color(Color::Muted)),
             )
     }
 
@@ -1333,12 +1351,33 @@ async fn request_token(
 /// just against this server's `/auth/{provider}` instead of Zed's own
 /// `/native_app_signin`.
 ///
-/// Simplification versus that pattern: the token transits the loopback HTTP
-/// response in plaintext rather than asymmetrically encrypted end to end
-/// the way Zed's own flow does. Acceptable for now — the port is ephemeral
-/// and used for exactly one request — but a real fix would exchange a
-/// keypair through the initial redirect the same way `client.rs` does,
-/// rather than trusting loopback isolation alone.
+/// Known gap versus that pattern, not just "plaintext transit": this
+/// accepts whatever request lands on the bound port first, with nothing
+/// proving it actually came from blueprint-server's redirect rather than
+/// another local process that noticed the freshly-opened port and raced to
+/// connect first with a forged `?token=...&user_id=...` — a local
+/// impersonation risk, not a network one (blueprint-server's own CSRF
+/// `state` check already stops a remote attacker from driving the OAuth
+/// exchange itself).
+///
+/// Zed's own flow (`client.rs`) closes exactly this gap with an asymmetric
+/// keypair (`rpc::auth::keypair`): the client sends only the public key in
+/// the initial redirect, the server encrypts the real secret with it, and a
+/// local attacker racing the connection can't produce anything that
+/// decrypts to something valid. Checked whether that same mechanism drops
+/// in here and it doesn't, cleanly: `rpc::auth`'s RSA-2048/OAEP-SHA256 has a
+/// ~190-byte plaintext ceiling, and Zed's own flow stays under it by only
+/// ever encrypting a short `random_token()` (64 chars) — never a JWT. This
+/// server's actual JWT (`sub` + `exp`, HS256) lands close to that ceiling
+/// today (~170 chars) but isn't guaranteed to stay under it (one more
+/// claim added later and `encrypt_string` starts failing silently-ish, as a
+/// login error with no obvious cause). Encrypting it anyway, right at that
+/// margin, would trade a known, documented gap for an unknown, latent one —
+/// worse, not better. A real fix needs either hybrid encryption (RSA-wrap a
+/// random AES key, encrypt the JWT with that) or switching this server to
+/// issue a short opaque session token instead of a JWT for this path
+/// specifically. Not attempted tonight for exactly that reason — it's a
+/// coordinated protocol change on both ends, not a safe one-file patch.
 async fn authenticate_with_browser(
     cx: &mut AsyncWindowContext,
     provider: &'static str,
