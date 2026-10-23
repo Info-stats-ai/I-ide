@@ -11,8 +11,8 @@ use editor::Editor;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, Render, SharedString, Subscription, Task, WeakEntity, Window,
-    actions, div,
+    Focusable, IntoElement, Render, SharedString, Subscription, Task, WeakEntity, Window, actions,
+    div,
 };
 use gpui_tokio::Tokio;
 use menu::Confirm;
@@ -114,27 +114,87 @@ enum BlueprintMessage {
     BufferOp { path: String, op: WireOperation },
 }
 
+/// Mirrors `blueprint-server`'s `ws::SessionMetrics` — the running totals
+/// behind the "conflicts avoided" overlay (Phase 6). Field names must match
+/// the server's exactly; it derives plain `Serialize` with no rename rule.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionMetrics {
+    pub merges_applied: u64,
+    pub divergences_caught: u64,
+    pub lane_warnings: u64,
+    pub llm_calls: u64,
+    pub estimated_cost_usd: f64,
+}
+
 /// Server-originated messages the client never sends itself, so they aren't
 /// part of `BlueprintMessage`. `Snapshot` only names the fields this panel
-/// cares about; serde ignores the rest (contracts/intents).
+/// cares about; serde ignores the rest (contracts/intents/files — files
+/// stay server-side truth and are never used to silently overwrite an
+/// already-open editor buffer on reconnect).
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServerNotice {
-    BlueprintUpdate { content: String },
+    BlueprintUpdate {
+        content: String,
+    },
     Snapshot {
         #[serde(default)]
         blueprint: String,
         #[serde(default)]
         peers: Vec<String>,
+        // Phase 7 resume: the chat log and presence as they stood right
+        // before this connection, so a reconnecting client doesn't start
+        // from a blank feed/chat/presence list.
+        #[serde(default)]
+        chat_history: Vec<ChatHistoryEntry>,
+        // A short deterministic digest of what happened while this user was
+        // disconnected (see `ws::Hub::catch_up_digest` server-side) — absent
+        // (or `None`) on a first-ever join, since there's nothing to catch
+        // up on.
+        #[serde(default)]
+        catch_up: Option<String>,
+        #[serde(default)]
+        presence: HashMap<String, String>,
+        #[serde(default)]
+        metrics: SessionMetrics,
     },
-    PeerJoined { user_id: String },
-    PeerLeft { user_id: String },
+    PeerJoined {
+        user_id: String,
+    },
+    PeerLeft {
+        user_id: String,
+    },
     // Reply to a `BufferJoin` request: the replica id this client should
     // merge under, and the buffer's current text to seed a local copy from.
-    BufferJoined { path: String, replica_id: u16, text: String },
+    BufferJoined {
+        path: String,
+        replica_id: u16,
+        text: String,
+    },
     // A peer's merge operation, relayed to everyone in the session
     // (including the sender, who skips re-applying its own echo).
-    BufferOp { path: String, sender: String, op: WireOperation },
+    BufferOp {
+        path: String,
+        sender: String,
+        op: WireOperation,
+    },
+    // Phase 6's live "conflicts avoided" counters, pushed on every change.
+    MetricsUpdate {
+        metrics: SessionMetrics,
+    },
+    // Phase 6's work-lane advisory: `editor` just saved `path`, which the
+    // blueprint's "## Work Split" section assigns to `owner` instead.
+    LaneWarning {
+        path: String,
+        editor: String,
+        owner: String,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ChatHistoryEntry {
+    sender: String,
+    text: String,
 }
 
 /// The sender id the server uses for AI agent chat replies.
@@ -197,6 +257,11 @@ pub struct BlueprintPanel {
     // here hasn't been joined yet, so `sync_active_file` falls back to a
     // plain whole-file save for it rather than blocking on the round trip.
     collab_buffers: HashMap<String, text::Buffer>,
+    // Phase 4 presence: user_id -> the path they last opened, for the
+    // "who's working on what" list.
+    presence: HashMap<String, String>,
+    // Phase 6's live "conflicts avoided" counters.
+    metrics: SessionMetrics,
     _workspace_subscription: Subscription,
 }
 
@@ -289,6 +354,8 @@ impl BlueprintPanel {
                 last_broadcast_path: None,
                 collab_replica_id: None,
                 collab_buffers: HashMap::new(),
+                presence: HashMap::new(),
+                metrics: SessionMetrics::default(),
                 _workspace_subscription: workspace_subscription,
             }
         })
@@ -408,6 +475,8 @@ impl BlueprintPanel {
         // dropped off.
         self.collab_replica_id = None;
         self.collab_buffers.clear();
+        self.presence.clear();
+        self.metrics = SessionMetrics::default();
         self.push_system_message("Disconnected.".into(), cx);
     }
 
@@ -460,7 +529,12 @@ impl BlueprintPanel {
             self.push_system_message("Log in before joining a session.".into(), cx);
             return;
         };
-        let session_id = self.join_session_editor.read(cx).text(cx).trim().to_string();
+        let session_id = self
+            .join_session_editor
+            .read(cx)
+            .text(cx)
+            .trim()
+            .to_string();
         if session_id.is_empty() {
             self.push_system_message("Enter a session ID to join.".into(), cx);
             return;
@@ -535,6 +609,8 @@ impl BlueprintPanel {
                 panel.current_session_id = None;
                 panel.collab_replica_id = None;
                 panel.collab_buffers.clear();
+                panel.presence.clear();
+                panel.metrics = SessionMetrics::default();
                 panel.outgoing = None;
                 match result {
                     Ok(()) => panel.push_system_message("Connection closed.".into(), cx),
@@ -567,7 +643,8 @@ impl BlueprintPanel {
         };
         let sender = user_id.clone();
         self.send_wire_message(BlueprintMessage::Chat { sender, text }, cx);
-        self.chat_input_editor.update(cx, |editor, cx| editor.clear(window, cx));
+        self.chat_input_editor
+            .update(cx, |editor, cx| editor.clear(window, cx));
     }
 
     /// Sends the active buffer's path and full text as a `file_save` message
@@ -627,7 +704,10 @@ impl BlueprintPanel {
         let sender = user_id.clone();
         self.sync_active_file(cx);
         self.send_wire_message(
-            BlueprintMessage::Chat { sender, text: "@agent blueprint".to_string() },
+            BlueprintMessage::Chat {
+                sender,
+                text: "@agent blueprint".to_string(),
+            },
             cx,
         );
     }
@@ -658,7 +738,14 @@ impl BlueprintPanel {
                     // The server also posts a short "Blueprint updated." chat
                     // message, so nothing else needs to go in the feed here.
                 }
-                ServerNotice::Snapshot { blueprint, peers } => {
+                ServerNotice::Snapshot {
+                    blueprint,
+                    peers,
+                    chat_history,
+                    catch_up,
+                    presence,
+                    metrics,
+                } => {
                     self.blueprint = blueprint.into();
                     let count = peers.len().max(1);
                     let noun = if count == 1 { "peer" } else { "peers" };
@@ -667,36 +754,74 @@ impl BlueprintPanel {
                         format!("Connected — {count} {noun} in session.").into(),
                         cx,
                     );
+                    // Phase 7 resume: restore the chat log and presence as
+                    // they stood server-side, so a reconnect doesn't start
+                    // from a blank feed.
+                    self.chat_messages = chat_history
+                        .into_iter()
+                        .map(|entry| ChatEntry {
+                            sender: entry.sender,
+                            text: entry.text.into(),
+                        })
+                        .collect();
+                    self.presence = presence;
+                    self.metrics = metrics;
+                    if let Some(digest) = catch_up {
+                        self.push_system_message(digest.into(), cx);
+                    }
                 }
                 ServerNotice::PeerJoined { user_id } => {
                     let display_text = format!("{} joined the session.", short_sender(&user_id));
                     self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
                 }
                 ServerNotice::PeerLeft { user_id } => {
+                    self.presence.remove(&user_id);
                     let display_text = format!("{} left the session.", short_sender(&user_id));
                     self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
                 }
-                ServerNotice::BufferJoined { path, replica_id, text } => {
+                ServerNotice::MetricsUpdate { metrics } => {
+                    self.metrics = metrics;
+                    cx.notify();
+                }
+                ServerNotice::LaneWarning {
+                    path,
+                    editor,
+                    owner,
+                } => {
+                    let display_text = format!(
+                        "{} just edited {path}, which the blueprint assigns to {}.",
+                        short_sender(&editor),
+                        short_sender(&owner),
+                    );
+                    self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                }
+                ServerNotice::BufferJoined {
+                    path,
+                    replica_id,
+                    text,
+                } => {
                     let replica_id = ReplicaId::new(replica_id);
                     self.collab_replica_id.get_or_insert(replica_id);
                     match text::BufferId::new(1) {
                         Ok(buffer_id) => {
-                            self.collab_buffers
-                                .insert(path.clone(), text::Buffer::new(replica_id, buffer_id, text));
+                            self.collab_buffers.insert(
+                                path.clone(),
+                                text::Buffer::new(replica_id, buffer_id, text),
+                            );
                             self.push_system_message(
                                 format!("Now merging live changes to {path}.").into(),
                                 cx,
                             );
                         }
                         Err(error) => self.push_system_message(
-                            format!("Failed to start collaborative editing on {path}: {error}").into(),
+                            format!("Failed to start collaborative editing on {path}: {error}")
+                                .into(),
                             cx,
                         ),
                     }
                 }
                 ServerNotice::BufferOp { path, sender, op } => {
-                    let is_own_echo =
-                        matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if *user_id == sender);
+                    let is_own_echo = matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if *user_id == sender);
                     if is_own_echo {
                         // Already applied locally before sending it.
                         return;
@@ -715,6 +840,7 @@ impl BlueprintPanel {
         match serde_json::from_str::<BlueprintMessage>(&text) {
             Ok(BlueprintMessage::FileOpen { sender, path }) => {
                 let display_text = format!("{} opened {}", short_sender(&sender), path);
+                self.presence.insert(sender, path);
                 self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
             }
             Ok(BlueprintMessage::Chat { sender, text }) => {
@@ -757,7 +883,9 @@ impl BlueprintPanel {
 
     fn render_chat_entry(entry: &ChatEntry) -> impl IntoElement {
         let label = chat_label(&entry.sender);
-        div().w_full().child(Label::new(format!("[{label}]: {}", entry.text)))
+        div()
+            .w_full()
+            .child(Label::new(format!("[{label}]: {}", entry.text)))
     }
 
     /// The panel's dedicated sign-in screen. This is the only thing the panel
@@ -791,9 +919,9 @@ impl BlueprintPanel {
                     .child(Label::new("I")),
             )
             .child(
-                div().text_size(gpui::px(13.)).child(
-                    Label::new("Sign in to collaborate with your team").color(Color::Muted),
-                ),
+                div()
+                    .text_size(gpui::px(13.))
+                    .child(Label::new("Sign in to collaborate with your team").color(Color::Muted)),
             )
             .child(
                 v_flex()
@@ -864,35 +992,37 @@ impl BlueprintPanel {
                 .start_icon(Icon::new(IconName::LoadCircle))
                 .disabled(true)
                 .into_any_element(),
-            ConnectionState::Connected => v_flex()
-                .gap_2()
-                .when_some(self.current_session_id.clone(), |this, session_id| {
-                    this.child(
-                        v_flex()
-                            .gap_1()
-                            .child(Label::new("Session:").color(Color::Muted))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(gpui::px(0.))
-                                            .child(Label::new(session_id.clone()).truncate_middle()),
-                                    )
-                                    .child(CopyButton::new("blueprint_copy_session_id", session_id)),
-                            ),
+            ConnectionState::Connected => {
+                v_flex()
+                    .gap_2()
+                    .when_some(self.current_session_id.clone(), |this, session_id| {
+                        this.child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("Session:").color(Color::Muted))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(div().flex_1().min_w(gpui::px(0.)).child(
+                                            Label::new(session_id.clone()).truncate_middle(),
+                                        ))
+                                        .child(CopyButton::new(
+                                            "blueprint_copy_session_id",
+                                            session_id,
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        Button::new("blueprint_disconnect", "Disconnect")
+                            .start_icon(Icon::new(IconName::Close))
+                            .on_click(cx.listener(|panel, _, _window, cx| {
+                                panel.disconnect(cx);
+                            })),
                     )
-                })
-                .child(
-                    Button::new("blueprint_disconnect", "Disconnect")
-                        .start_icon(Icon::new(IconName::Close))
-                        .on_click(cx.listener(|panel, _, _window, cx| {
-                            panel.disconnect(cx);
-                        })),
-                )
-                .into_any_element(),
+                    .into_any_element()
+            }
         }
     }
 
@@ -910,11 +1040,65 @@ impl BlueprintPanel {
                     .border_color(cx.theme().colors().border)
                     .child(self.render_session_area(cx)),
             )
+            .child(self.render_presence_and_metrics(cx))
             .child(self.render_blueprint_section(cx))
             .child(self.render_feed())
-            .child(div().h(gpui::px(1.)).w_full().bg(cx.theme().colors().border))
+            .child(
+                div()
+                    .h(gpui::px(1.))
+                    .w_full()
+                    .bg(cx.theme().colors().border),
+            )
             .child(self.render_chat_list())
             .child(self.render_chat_composer(cx))
+    }
+
+    /// Phase 4 presence ("who's working on what") and Phase 6's "conflicts
+    /// avoided" overlay — the differentiator the demo is built around, so
+    /// this renders unconditionally whenever connected rather than being
+    /// tucked behind a toggle, even though both start at zero/empty.
+    fn render_presence_and_metrics(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("blueprint_presence_metrics")
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .when(!self.presence.is_empty(), |this| {
+                let text = self
+                    .presence
+                    .iter()
+                    .map(|(user_id, path)| format!("{} → {path}", short_sender(user_id)))
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                this.child(Label::new(text).color(Color::Muted))
+            })
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        Label::new(format!("Merges: {}", self.metrics.merges_applied))
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "Divergences caught: {}",
+                            self.metrics.divergences_caught
+                        ))
+                        .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(format!("Lane warnings: {}", self.metrics.lane_warnings))
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "Est. cost: ${:.4}",
+                            self.metrics.estimated_cost_usd
+                        ))
+                        .color(Color::Muted),
+                    ),
+            )
     }
 
     fn render_blueprint_section(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -999,17 +1183,20 @@ impl BlueprintPanel {
             .border_color(cx.theme().colors().border)
             .child(div().flex_1().child(self.chat_input_editor.clone()))
             .child(
-                Button::new("blueprint_chat_send", "Send")
-                    .on_click(cx.listener(|panel, _, window, cx| {
+                Button::new("blueprint_chat_send", "Send").on_click(cx.listener(
+                    |panel, _, window, cx| {
                         panel.send_chat(window, cx);
-                    })),
+                    },
+                )),
             )
     }
-
 }
 
 fn short_sender(sender: &str) -> &str {
-    sender.split_once('-').map(|(prefix, _)| prefix).unwrap_or(sender)
+    sender
+        .split_once('-')
+        .map(|(prefix, _)| prefix)
+        .unwrap_or(sender)
 }
 
 // `.chars().take(8)` instead of byte-slicing: sender ids are server-generated
@@ -1081,7 +1268,10 @@ async fn request_token(
 
     let body = serde_json::json!({ "email": email, "password": password });
     let response: AuthResponse = blueprint_request(cx, path.to_string(), None, Some(body)).await?;
-    Ok(AuthResult { token: response.token, user_id: response.user_id })
+    Ok(AuthResult {
+        token: response.token,
+        user_id: response.user_id,
+    })
 }
 
 // The backend requires a non-empty `name` on session creation; the UI doesn't
@@ -1164,13 +1354,14 @@ async fn run_blueprint_connection(
     })
     .await?;
 
-    let (ws_stream, _response) = async_tungstenite::tokio::client_async_tls_with_connector_and_config(
-        request,
-        tcp_stream,
-        Some(Arc::new(http_client_tls::tls_config()).into()),
-        None,
-    )
-    .await?;
+    let (ws_stream, _response) =
+        async_tungstenite::tokio::client_async_tls_with_connector_and_config(
+            request,
+            tcp_stream,
+            Some(Arc::new(http_client_tls::tls_config()).into()),
+            None,
+        )
+        .await?;
 
     this.update_in(cx, |panel, _window, cx| {
         panel.connection = ConnectionState::Connected;

@@ -17,13 +17,19 @@ pub struct WireLamport {
 
 impl From<clock::Lamport> for WireLamport {
     fn from(timestamp: clock::Lamport) -> Self {
-        Self { value: timestamp.value, replica_id: timestamp.replica_id.as_u16() }
+        Self {
+            value: timestamp.value,
+            replica_id: timestamp.replica_id.as_u16(),
+        }
     }
 }
 
 impl From<WireLamport> for clock::Lamport {
     fn from(wire: WireLamport) -> Self {
-        clock::Lamport { value: wire.value, replica_id: clock::ReplicaId::new(wire.replica_id) }
+        clock::Lamport {
+            value: wire.value,
+            replica_id: clock::ReplicaId::new(wire.replica_id),
+        }
     }
 }
 
@@ -79,7 +85,11 @@ impl From<&Operation> for WireOperation {
             Operation::Edit(edit) => WireOperation::Edit(WireEditOperation {
                 timestamp: edit.timestamp.into(),
                 version: (&edit.version).into(),
-                ranges: edit.ranges.iter().map(|range| (range.start.0, range.end.0)).collect(),
+                ranges: edit
+                    .ranges
+                    .iter()
+                    .map(|range| (range.start.0, range.end.0))
+                    .collect(),
                 new_text: edit.new_text.iter().map(|text| text.to_string()).collect(),
             }),
             Operation::Undo(undo) => WireOperation::Undo(WireUndoOperation {
@@ -104,14 +114,21 @@ impl From<WireOperation> for Operation {
                 ranges: edit
                     .ranges
                     .into_iter()
-                    .map(|(start, end)| Range { start: text::FullOffset(start), end: text::FullOffset(end) })
+                    .map(|(start, end)| Range {
+                        start: text::FullOffset(start),
+                        end: text::FullOffset(end),
+                    })
                     .collect(),
                 new_text: edit.new_text.into_iter().map(|text| text.into()).collect(),
             }),
             WireOperation::Undo(undo) => Operation::Undo(UndoOperation {
                 timestamp: undo.timestamp.into(),
                 version: undo.version.into(),
-                counts: undo.counts.into_iter().map(|(timestamp, count)| (timestamp.into(), count)).collect(),
+                counts: undo
+                    .counts
+                    .into_iter()
+                    .map(|(timestamp, count)| (timestamp.into(), count))
+                    .collect(),
             }),
         }
     }
@@ -138,7 +155,10 @@ pub fn edits_for_diff(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
         match change.tag() {
             ChangeTag::Equal => {
                 if has_pending {
-                    edits.push((pending_start..pending_start + pending_delete_len, std::mem::take(&mut pending_insert)));
+                    edits.push((
+                        pending_start..pending_start + pending_delete_len,
+                        std::mem::take(&mut pending_insert),
+                    ));
                     has_pending = false;
                     pending_delete_len = 0;
                 }
@@ -162,7 +182,10 @@ pub fn edits_for_diff(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
         }
     }
     if has_pending {
-        edits.push((pending_start..pending_start + pending_delete_len, pending_insert));
+        edits.push((
+            pending_start..pending_start + pending_delete_len,
+            pending_insert,
+        ));
     }
     edits
 }
