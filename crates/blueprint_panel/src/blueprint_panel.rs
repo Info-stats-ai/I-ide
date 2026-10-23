@@ -455,6 +455,38 @@ impl BlueprintPanel {
         self.auth_task = Some(task);
     }
 
+    /// Phase 8 desktop-loopback OAuth: opens the user's real browser to
+    /// blueprint-server's `/auth/{provider}` and waits on a local one-shot
+    /// listener for the resulting redirect (see `authenticate_with_browser`).
+    fn login_with_provider(&mut self, provider: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auth_task.is_some() {
+            return;
+        }
+        self.auth = AuthState::LoggingIn;
+        self.auth_error = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = authenticate_with_browser(cx, provider).await;
+            this.update_in(cx, |panel, _window, cx| {
+                panel.auth_task = None;
+                match result {
+                    Ok(AuthResult { token, user_id }) => {
+                        panel.auth = AuthState::LoggedIn { token, user_id };
+                        panel.push_system_message("Logged in.".into(), cx);
+                    }
+                    Err(error) => {
+                        panel.auth = AuthState::LoggedOut;
+                        panel.auth_error = Some(format!("Sign-in failed: {error}").into());
+                        cx.notify();
+                    }
+                }
+            })
+            .log_err();
+        });
+        self.auth_task = Some(task);
+    }
+
     fn log_out(&mut self, cx: &mut Context<Self>) {
         if self.connection != ConnectionState::Disconnected {
             self.disconnect(cx);
@@ -927,6 +959,25 @@ impl BlueprintPanel {
                 v_flex()
                     .gap_2()
                     .w(BLUEPRINT_LOGIN_WIDTH)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("blueprint_login_github", "Sign in with GitHub")
+                                    .disabled(pending)
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.login_with_provider("github", window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("blueprint_login_google", "Sign in with Google")
+                                    .disabled(pending)
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.login_with_provider("google", window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(Label::new("or use email/password").color(Color::Muted))
                     .child(div().w_full().child(self.email_editor.clone()))
                     .child(div().w_full().child(self.password_editor.clone()))
                     .when_some(self.auth_error.as_ref(), |this, error| {
@@ -1272,6 +1323,84 @@ async fn request_token(
         token: response.token,
         user_id: response.user_id,
     })
+}
+
+/// Opens the user's real browser to blueprint-server's
+/// `/auth/{provider}?redirect_port=PORT` and waits on a one-shot local HTTP
+/// listener bound to `PORT` for the resulting redirect — the same
+/// desktop-loopback OAuth pattern `client::Client::authenticate_with_browser`
+/// already uses for Zed's own collab sign-in (`crates/client/src/client.rs`),
+/// just against this server's `/auth/{provider}` instead of Zed's own
+/// `/native_app_signin`.
+///
+/// Simplification versus that pattern: the token transits the loopback HTTP
+/// response in plaintext rather than asymmetrically encrypted end to end
+/// the way Zed's own flow does. Acceptable for now — the port is ephemeral
+/// and used for exactly one request — but a real fix would exchange a
+/// keypair through the initial redirect the same way `client.rs` does,
+/// rather than trusting loopback isolation alone.
+async fn authenticate_with_browser(
+    cx: &mut AsyncWindowContext,
+    provider: &'static str,
+) -> anyhow::Result<AuthResult> {
+    let server = tiny_http::Server::http("127.0.0.1:0")
+        .map_err(|error| anyhow::anyhow!("failed to bind oauth callback port: {error}"))?;
+    let port = server
+        .server_addr()
+        .to_ip()
+        .context("oauth callback server not bound to a tcp address")?
+        .port();
+
+    let base_url = blueprint_http_base_url();
+    let start_url = format!("{base_url}/auth/{provider}?redirect_port={port}");
+    cx.update(|_window, cx| cx.open_url(&start_url))?;
+
+    Tokio::spawn_result(cx, async move { tokio::task::spawn_blocking(move || receive_oauth_callback(server)).await? })
+        .await
+}
+
+/// Blocks waiting for exactly one HTTP request on `server` — the browser's
+/// redirect back from blueprint-server's OAuth callback — parses
+/// `token`/`user_id`/`error` out of its query string, responds with a page
+/// telling the person to close the tab, and returns. Must run inside
+/// `tokio::task::spawn_blocking` rather than directly in an async task,
+/// since `tiny_http::Server::recv_timeout` blocks the calling thread.
+fn receive_oauth_callback(server: tiny_http::Server) -> anyhow::Result<AuthResult> {
+    // ~10 minutes at 1s/poll — generous for a human to switch to their
+    // browser and complete a login, not a hard protocol requirement.
+    for _ in 0..600 {
+        let Some(request) = server.recv_timeout(std::time::Duration::from_secs(1))? else {
+            continue;
+        };
+        let target = format!("http://localhost{}", request.url());
+        let parsed = Url::parse(&target).context("failed to parse oauth callback url")?;
+
+        let mut token = None;
+        let mut user_id = None;
+        let mut error = None;
+        for (key, value) in parsed.query_pairs() {
+            match key.as_ref() {
+                "token" => token = Some(value.into_owned()),
+                "user_id" => user_id = Some(value.into_owned()),
+                "error" => error = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+
+        let body = "<html><body>Signed in \u{2014} you can close this tab and return to \u{201c}I\u{201d}.</body></html>";
+        let content_type = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+            .map_err(|_| anyhow::anyhow!("invalid content-type header"))?;
+        let response = tiny_http::Response::from_string(body).with_header(content_type);
+        request.respond(response).context("failed to respond to oauth callback")?;
+
+        if let Some(error) = error {
+            anyhow::bail!("sign-in failed: {error}");
+        }
+        let token = token.ok_or_else(|| anyhow::anyhow!("oauth callback had no token"))?;
+        let user_id = user_id.ok_or_else(|| anyhow::anyhow!("oauth callback had no user_id"))?;
+        return Ok(AuthResult { token, user_id });
+    }
+    anyhow::bail!("timed out waiting for the browser sign-in to complete")
 }
 
 // The backend requires a non-empty `name` on session creation; the UI doesn't
