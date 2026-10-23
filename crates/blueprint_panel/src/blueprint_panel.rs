@@ -1,7 +1,12 @@
+mod crdt_wire;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use clock::ReplicaId;
+use crdt_wire::{WireOperation, edits_for_diff};
 use editor::Editor;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
@@ -14,7 +19,7 @@ use menu::Confirm;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use tokio::net::TcpStream;
-use ui::{Color, Icon, IconName, Label, LabelCommon, h_flex, prelude::*, v_flex};
+use ui::{Color, CopyButton, Icon, IconName, Label, LabelCommon, h_flex, prelude::*, v_flex};
 use url::Url;
 use util::ResultExt;
 use uuid::Uuid;
@@ -101,6 +106,12 @@ enum BlueprintMessage {
     FileOpen { sender: String, path: String },
     Chat { sender: String, text: String },
     FileSave { path: String, content: String },
+    // Requests a CRDT replica id and the current merged text for `path`, so
+    // future syncs can send real merge operations instead of overwriting
+    // the whole file. See `BlueprintPanel::join_collab_buffer`.
+    BufferJoin { path: String },
+    // A locally-generated edit operation to merge into the shared buffer.
+    BufferOp { path: String, op: WireOperation },
 }
 
 /// Server-originated messages the client never sends itself, so they aren't
@@ -118,6 +129,12 @@ enum ServerNotice {
     },
     PeerJoined { user_id: String },
     PeerLeft { user_id: String },
+    // Reply to a `BufferJoin` request: the replica id this client should
+    // merge under, and the buffer's current text to seed a local copy from.
+    BufferJoined { path: String, replica_id: u16, text: String },
+    // A peer's merge operation, relayed to everyone in the session
+    // (including the sender, who skips re-applying its own echo).
+    BufferOp { path: String, sender: String, op: WireOperation },
 }
 
 /// The sender id the server uses for AI agent chat replies.
@@ -167,11 +184,19 @@ pub struct BlueprintPanel {
     chat_messages: Vec<ChatEntry>,
     blueprint: SharedString,
     connection: ConnectionState,
+    current_session_id: Option<SharedString>,
     outgoing: Option<mpsc::UnboundedSender<String>>,
     connection_task: Option<Task<()>>,
     auth_task: Option<Task<()>>,
     session_task: Option<Task<()>>,
     last_broadcast_path: Option<String>,
+    // This connection's CRDT identity, assigned by the server on the first
+    // `BufferJoin` response and stable for the rest of the session.
+    collab_replica_id: Option<ReplicaId>,
+    // Per-path local mirror of the shared CRDT buffer. A path with no entry
+    // here hasn't been joined yet, so `sync_active_file` falls back to a
+    // plain whole-file save for it rather than blocking on the round trip.
+    collab_buffers: HashMap<String, text::Buffer>,
     _workspace_subscription: Subscription,
 }
 
@@ -256,11 +281,14 @@ impl BlueprintPanel {
                 chat_messages: Vec::new(),
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
+                current_session_id: None,
                 outgoing: None,
                 connection_task: None,
                 auth_task: None,
                 session_task: None,
                 last_broadcast_path: None,
+                collab_replica_id: None,
+                collab_buffers: HashMap::new(),
                 _workspace_subscription: workspace_subscription,
             }
         })
@@ -373,6 +401,13 @@ impl BlueprintPanel {
         self.connection_task.take();
         self.outgoing.take();
         self.connection = ConnectionState::Disconnected;
+        self.current_session_id = None;
+        // A reconnect re-joins fresh: the server keeps this user's replica id
+        // stable, but the local buffers need re-seeding from whatever the
+        // server's merged text is by then, not whatever we had before we
+        // dropped off.
+        self.collab_replica_id = None;
+        self.collab_buffers.clear();
         self.push_system_message("Disconnected.".into(), cx);
     }
 
@@ -393,6 +428,7 @@ impl BlueprintPanel {
                 Ok(session_id) => {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
+                        panel.current_session_id = Some(session_id.clone().into());
                         panel.push_system_message(
                             format!("Joined session {session_id}.").into(),
                             cx,
@@ -438,6 +474,7 @@ impl BlueprintPanel {
                 Ok(()) => {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
+                        panel.current_session_id = Some(session_id.clone().into());
                         panel.push_system_message(
                             format!("Joined session {session_id}.").into(),
                             cx,
@@ -495,6 +532,9 @@ impl BlueprintPanel {
             .await;
             this.update_in(cx, |panel, _window, cx| {
                 panel.connection = ConnectionState::Disconnected;
+                panel.current_session_id = None;
+                panel.collab_replica_id = None;
+                panel.collab_buffers.clear();
                 panel.outgoing = None;
                 match result {
                     Ok(()) => panel.push_system_message("Connection closed.".into(), cx),
@@ -547,6 +587,28 @@ impl BlueprintPanel {
             return;
         };
 
+        if let Some(buffer) = self.collab_buffers.get_mut(&path) {
+            // Already collaborating on this path: send only what changed as
+            // a real merge operation instead of overwriting the whole file,
+            // so a concurrent edit elsewhere in it survives instead of being
+            // silently clobbered.
+            let edits = edits_for_diff(&buffer.text(), &content);
+            if edits.is_empty() {
+                self.push_system_message(format!("{path} already in sync.").into(), cx);
+                return;
+            }
+            let operation = buffer.edit(edits);
+            let wire_op: WireOperation = (&operation).into();
+            self.push_system_message(format!("Syncing {path}…").into(), cx);
+            self.send_wire_message(BlueprintMessage::BufferOp { path, op: wire_op }, cx);
+            return;
+        }
+
+        // Not joined yet: ask the server for a replica id and the current
+        // merged text so future syncs can use real merge operations, and
+        // fall back to a plain whole-file save this one time so nothing is
+        // lost while that join is in flight.
+        self.send_wire_message(BlueprintMessage::BufferJoin { path: path.clone() }, cx);
         self.push_system_message(format!("Syncing {path}…").into(), cx);
         self.send_wire_message(BlueprintMessage::FileSave { path, content }, cx);
     }
@@ -614,6 +676,38 @@ impl BlueprintPanel {
                     let display_text = format!("{} left the session.", short_sender(&user_id));
                     self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
                 }
+                ServerNotice::BufferJoined { path, replica_id, text } => {
+                    let replica_id = ReplicaId::new(replica_id);
+                    self.collab_replica_id.get_or_insert(replica_id);
+                    match text::BufferId::new(1) {
+                        Ok(buffer_id) => {
+                            self.collab_buffers
+                                .insert(path.clone(), text::Buffer::new(replica_id, buffer_id, text));
+                            self.push_system_message(
+                                format!("Now merging live changes to {path}.").into(),
+                                cx,
+                            );
+                        }
+                        Err(error) => self.push_system_message(
+                            format!("Failed to start collaborative editing on {path}: {error}").into(),
+                            cx,
+                        ),
+                    }
+                }
+                ServerNotice::BufferOp { path, sender, op } => {
+                    let is_own_echo =
+                        matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if *user_id == sender);
+                    if is_own_echo {
+                        // Already applied locally before sending it.
+                        return;
+                    }
+                    if let Some(buffer) = self.collab_buffers.get_mut(&path) {
+                        buffer.apply_ops([text::Operation::from(op)]);
+                        let display_text =
+                            format!("{} merged a change into {}.", short_sender(&sender), path);
+                        self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                    }
+                }
             }
             return;
         }
@@ -626,8 +720,13 @@ impl BlueprintPanel {
             Ok(BlueprintMessage::Chat { sender, text }) => {
                 self.push_chat_entry(sender, text.into(), cx);
             }
-            // The client only ever sends file_save; the server never broadcasts it back.
-            Ok(BlueprintMessage::FileSave { .. }) => {}
+            // The client only ever sends these; the server replies to them with
+            // its own differently-shaped `buffer_joined`/`buffer_op`/file_save
+            // acknowledgements (handled above, as `ServerNotice` variants, or
+            // not at all), never by echoing this exact outbound shape back.
+            Ok(BlueprintMessage::FileSave { .. })
+            | Ok(BlueprintMessage::BufferJoin { .. })
+            | Ok(BlueprintMessage::BufferOp { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
             // into the feed as raw JSON.
             Err(_) => {}
@@ -765,11 +864,34 @@ impl BlueprintPanel {
                 .start_icon(Icon::new(IconName::LoadCircle))
                 .disabled(true)
                 .into_any_element(),
-            ConnectionState::Connected => Button::new("blueprint_disconnect", "Disconnect")
-                .start_icon(Icon::new(IconName::Close))
-                .on_click(cx.listener(|panel, _, _window, cx| {
-                    panel.disconnect(cx);
-                }))
+            ConnectionState::Connected => v_flex()
+                .gap_2()
+                .when_some(self.current_session_id.clone(), |this, session_id| {
+                    this.child(
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new("Session:").color(Color::Muted))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(gpui::px(0.))
+                                            .child(Label::new(session_id.clone()).truncate_middle()),
+                                    )
+                                    .child(CopyButton::new("blueprint_copy_session_id", session_id)),
+                            ),
+                    )
+                })
+                .child(
+                    Button::new("blueprint_disconnect", "Disconnect")
+                        .start_icon(Icon::new(IconName::Close))
+                        .on_click(cx.listener(|panel, _, _window, cx| {
+                            panel.disconnect(cx);
+                        })),
+                )
                 .into_any_element(),
         }
     }

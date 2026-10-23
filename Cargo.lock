@@ -2345,6 +2345,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-tungstenite",
+ "clock",
  "editor",
  "futures 0.3.34",
  "gpui",
@@ -2355,6 +2356,8 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
+ "similar",
+ "text",
  "tokio",
  "ui",
  "url",
