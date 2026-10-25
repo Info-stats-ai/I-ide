@@ -5045,7 +5045,16 @@ pub fn render_item_indicator(item: Box<dyn ItemHandle>, cx: &App) -> Option<Indi
         let indicator_color = match (item.has_conflict(cx), item.is_dirty(cx)) {
             (true, _) => Color::Warning,
             (_, true) => Color::Accent,
-            (false, false) => return None,
+            // Conflict/dirty take priority over a sync dot — a file with
+            // unsaved local edits or an actual on-disk conflict needs that
+            // attention first, regardless of its collab-sync status.
+            (false, false) => {
+                let path = item.project_path(cx)?;
+                match crate::collab_sync_indicator::status_for(cx, path.path.as_unix_str())? {
+                    crate::collab_sync_indicator::CollabSyncState::Synced => Color::Success,
+                    crate::collab_sync_indicator::CollabSyncState::Pending => Color::Info,
+                }
+            }
         };
 
         Some(Indicator::dot().color(indicator_color))

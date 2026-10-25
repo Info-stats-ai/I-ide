@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use clock::ReplicaId;
 use crdt_wire::{WireOperation, edits_for_diff};
-use editor::Editor;
+use editor::{Editor, EditorEvent};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
@@ -15,6 +15,10 @@ use gpui::{
     div,
 };
 use gpui_tokio::Tokio;
+use language_model::{
+    LanguageModel, LanguageModelCostInfo, LanguageModelRegistry, LanguageModelRequest,
+    LanguageModelRequestMessage, Role, TokenUsage,
+};
 use menu::Confirm;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
@@ -25,6 +29,7 @@ use util::ResultExt;
 use uuid::Uuid;
 use workspace::{
     Workspace,
+    collab_sync_indicator::{self, CollabSyncState},
     dock::{DockPosition, Panel, PanelEvent},
 };
 
@@ -36,6 +41,25 @@ const BLUEPRINT_LOGIN_WIDTH: gpui::Pixels = gpui::px(260.);
 // edits to it flow through the same BufferJoin/BufferOp merge path every
 // other collaboratively-edited file already uses.
 const REFERENCE_FILE_RELATIVE_PATH: &str = ".i-ide/reference.md";
+
+// Mirrors blueprint-server's own BLUEPRINT_SYSTEM_PROMPT_TEMPLATE (agent.rs)
+// — same six sections, same exact headings — since the server's
+// `parse_work_split` still parses "## Work Split" out of whatever ends up
+// live, regardless of whether a client generated it (this path) or the
+// server's shared-key fallback did (the owner-only "@agent blueprint" path).
+const REFERENCE_SYSTEM_PROMPT_TEMPLATE: &str = "\
+From the conversation and the active file's contents below, produce a structured reference.md for this team. \
+Use exactly these six '##' sections, in this order, every time, with these exact headings:\n\n\
+## Architecture\nA short paragraph on the overall design and how the pieces fit together.\n\n\
+## File Structure\nA bullet per relevant file, one line each: `path`: its role.\n\n\
+## Work Split\nAssign work to participants: {participants}. \
+One bullet per owner, in the form `- participant_id: path1, path2, ...`. If a file's owner isn't clear from the \
+conversation, assign it to whichever participant most recently touched it.\n\n\
+## Contracts\nEach key module/function as a bullet `- `symbol_name`: one line of intended behavior`. Keep every symbol the team names in backticks.\n\n\
+## Roadmap\nUp to 5 bullets: what's next, in priority order.\n\n\
+## Guardrails\nUp to 5 bullets: constraints or invariants the team must not violate.\n\n\
+Under 600 words total.\n\n\
+Current participants: {participants}";
 
 actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode]);
 
@@ -79,6 +103,15 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<BlueprintPanel>(window, cx);
         });
+        // The generic "interactive mode" entry point — see
+        // `workspace::ToggleCollabSession`'s doc comment. Any UI (the
+        // agent panel's composer, a keybinding, the command palette) can
+        // dispatch this without knowing blueprint_panel exists.
+        workspace.register_action(
+            |workspace, _: &workspace::ToggleCollabSession, window, cx| {
+                workspace.toggle_panel_focus::<BlueprintPanel>(window, cx);
+            },
+        );
         workspace.register_action(|workspace, _: &ToggleCollabMode, _window, cx| {
             let fs = workspace.app_state().fs.clone();
             let currently_multi_user = CollabModeSetting::is_multi_user(cx);
@@ -195,6 +228,31 @@ enum ServerNotice {
         editor: String,
         owner: String,
     },
+    // A plan (a reference proposal or a triage report) is awaiting the
+    // session owner's review. Only `data`'s fields this panel actually
+    // uses are named — the rest (files, created_at, ...) are ignored, the
+    // same partial-deserialize pattern `Snapshot` already uses.
+    PlanSubmitted {
+        data: PendingPlan,
+    },
+    PlanApproved {
+        plan_id: String,
+    },
+    PlanRejected {
+        plan_id: String,
+    },
+}
+
+/// The one plan currently awaiting this owner's review — a single slot,
+/// not a list: this panel surfaces "something needs your attention now,"
+/// not a full plan-management UI. A newer `PlanSubmitted` simply replaces
+/// whatever was here, same as how a new blueprint supersedes the old one.
+#[derive(Debug, Clone, Deserialize)]
+struct PendingPlan {
+    id: String,
+    content: String,
+    kind: String,
+    author_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -236,6 +294,25 @@ struct ChatEntry {
     text: SharedString,
 }
 
+/// A file open in a tab that's joined the shared CRDT buffer, auto-synced on
+/// every edit. `buffer` is the safe mirror (constructed from the
+/// server-assigned replica id) that `edits_for_diff` diffs the editor's live
+/// text against — see `crdt_wire`'s doc comment for why this stays a
+/// separate mirror rather than applying remote ops to the real editor
+/// buffer directly: that would risk colliding with Zed's own internal
+/// replica-id scheme for a normally-single-user buffer.
+struct TrackedFile {
+    buffer: text::Buffer,
+    editor: Entity<Editor>,
+    last_synced_at: Option<std::time::Instant>,
+    // Replacing this cancels any still-pending debounce timer for this
+    // path (a `Task` is dropped, and dropping cancels it) — each new edit
+    // during the debounce window restarts the wait instead of piling up
+    // redundant syncs.
+    sync_task: Option<Task<()>>,
+    _edited_subscription: Subscription,
+}
+
 pub struct BlueprintPanel {
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
@@ -251,23 +328,46 @@ pub struct BlueprintPanel {
     blueprint: SharedString,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
+    // True only for whoever created the current session (the `create_session`
+    // caller) — never set by `join_session`. This is the client-side half of
+    // the server's owner-authority model: it decides whether
+    // `generate_reference` can self-approve its own plan or must submit one
+    // for the owner to approve instead.
+    is_owner: bool,
     outgoing: Option<mpsc::UnboundedSender<String>>,
     connection_task: Option<Task<()>>,
     auth_task: Option<Task<()>>,
     session_task: Option<Task<()>>,
+    generate_reference_task: Option<Task<()>>,
     last_broadcast_path: Option<String>,
     // This connection's CRDT identity, assigned by the server on the first
     // `BufferJoin` response and stable for the rest of the session.
     collab_replica_id: Option<ReplicaId>,
-    // Per-path local mirror of the shared CRDT buffer. A path with no entry
-    // here hasn't been joined yet, so `sync_active_file` falls back to a
-    // plain whole-file save for it rather than blocking on the round trip.
-    collab_buffers: HashMap<String, text::Buffer>,
+    // Every file currently open in *any* tab (not just the active one) that
+    // has completed its `BufferJoin` round trip — auto-synced on every edit
+    // instead of needing a manual click. See `track_file_for_sync`.
+    tracked_files: HashMap<String, TrackedFile>,
+    // The editor handle for a path whose `BufferJoin` request is still in
+    // flight, so `ServerNotice::BufferJoined` can promote it into
+    // `tracked_files` once the response carrying the replica id arrives.
+    pending_editor_for_join: HashMap<String, Entity<Editor>>,
     // Phase 4 presence: user_id -> the path they last opened, for the
     // "who's working on what" list.
     presence: HashMap<String, String>,
     // Phase 6's live "conflicts avoided" counters.
     metrics: SessionMetrics,
+    // Cumulative usage/cost from this client's own BYOK `generate_reference`
+    // calls. Tied to the app session, not the collab session — it's spend
+    // against the user's own key, not the shared session state the rest of
+    // `metrics` resets alongside, so it deliberately isn't cleared on
+    // disconnect/log_out.
+    local_usage_tokens: u64,
+    local_usage_cost_usd: f64,
+    // The one plan currently awaiting *this owner's* review, if any — see
+    // `PendingPlan`'s doc comment. `None` for a non-owner viewer; they
+    // still see a feed message when one is submitted, just no
+    // approve/reject UI, since they have no authority to act on it.
+    pending_plan: Option<PendingPlan>,
     _workspace_subscription: Subscription,
 }
 
@@ -319,21 +419,36 @@ impl BlueprintPanel {
                 &workspace_entity,
                 window,
                 |panel: &mut Self, workspace, event, _window, cx| {
-                    if let workspace::Event::ActiveItemChanged = event {
-                        let project_path = workspace
-                            .read(cx)
-                            .active_item(cx)
-                            .and_then(|item| item.project_path(cx));
-                        if let Some(project_path) = project_path {
-                            let path = project_path.path.as_unix_str().to_string();
-                            // Some workspace actions fire ActiveItemChanged more than
-                            // once for what is logically a single focus change; skip
-                            // re-broadcasting the same path back to back.
-                            if panel.last_broadcast_path.as_deref() != Some(path.as_str()) {
-                                panel.last_broadcast_path = Some(path.clone());
-                                panel.broadcast_file_open(path, cx);
+                    match event {
+                        workspace::Event::ActiveItemChanged => {
+                            let project_path = workspace
+                                .read(cx)
+                                .active_item(cx)
+                                .and_then(|item| item.project_path(cx));
+                            if let Some(project_path) = project_path {
+                                let path = project_path.path.as_unix_str().to_string();
+                                // Some workspace actions fire ActiveItemChanged more than
+                                // once for what is logically a single focus change; skip
+                                // re-broadcasting the same path back to back.
+                                if panel.last_broadcast_path.as_deref() != Some(path.as_str()) {
+                                    panel.last_broadcast_path = Some(path.clone());
+                                    panel.broadcast_file_open(path, cx);
+                                }
                             }
                         }
+                        // Fires for a file opened in *any* tab, including a
+                        // background split that never becomes active — this
+                        // is what lets auto-sync cover every open file
+                        // instead of just whichever one has focus.
+                        workspace::Event::ItemAdded { item } => {
+                            if let (Some(project_path), Some(editor)) =
+                                (item.project_path(cx), item.act_as::<Editor>(cx))
+                            {
+                                let path = project_path.path.as_unix_str().to_string();
+                                panel.track_file_for_sync(path, editor, cx);
+                            }
+                        }
+                        _ => {}
                     }
                 },
             );
@@ -353,15 +468,21 @@ impl BlueprintPanel {
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
+                is_owner: false,
                 outgoing: None,
                 connection_task: None,
                 auth_task: None,
                 session_task: None,
+                generate_reference_task: None,
                 last_broadcast_path: None,
                 collab_replica_id: None,
-                collab_buffers: HashMap::new(),
+                tracked_files: HashMap::new(),
+                pending_editor_for_join: HashMap::new(),
                 presence: HashMap::new(),
                 metrics: SessionMetrics::default(),
+                local_usage_tokens: 0,
+                local_usage_cost_usd: 0.0,
+                pending_plan: None,
                 _workspace_subscription: workspace_subscription,
             }
         })
@@ -507,14 +628,18 @@ impl BlueprintPanel {
         self.outgoing.take();
         self.connection = ConnectionState::Disconnected;
         self.current_session_id = None;
+        self.is_owner = false;
         // A reconnect re-joins fresh: the server keeps this user's replica id
         // stable, but the local buffers need re-seeding from whatever the
         // server's merged text is by then, not whatever we had before we
         // dropped off.
         self.collab_replica_id = None;
-        self.collab_buffers.clear();
+        self.clear_sync_indicators(cx);
+        self.tracked_files.clear();
+        self.pending_editor_for_join.clear();
         self.presence.clear();
         self.metrics = SessionMetrics::default();
+        self.pending_plan = None;
         self.push_system_message("Disconnected.".into(), cx);
     }
 
@@ -536,6 +661,11 @@ impl BlueprintPanel {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
                         panel.current_session_id = Some(session_id.clone().into());
+                        // Whoever's `create_session` call this is becomes the
+                        // session owner server-side too (see
+                        // blueprint-server's `create_session` handler) — this
+                        // just mirrors that locally.
+                        panel.is_owner = true;
                         panel.push_system_message(
                             format!("Joined session {session_id}.").into(),
                             cx,
@@ -587,6 +717,9 @@ impl BlueprintPanel {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
                         panel.current_session_id = Some(session_id.clone().into());
+                        // Joining (as opposed to creating) a session never
+                        // grants ownership — see `create_session`.
+                        panel.is_owner = false;
                         panel.push_system_message(
                             format!("Joined session {session_id}.").into(),
                             cx,
@@ -645,10 +778,14 @@ impl BlueprintPanel {
             this.update_in(cx, |panel, _window, cx| {
                 panel.connection = ConnectionState::Disconnected;
                 panel.current_session_id = None;
+                panel.is_owner = false;
                 panel.collab_replica_id = None;
-                panel.collab_buffers.clear();
+                panel.clear_sync_indicators(cx);
+                panel.tracked_files.clear();
+                panel.pending_editor_for_join.clear();
                 panel.presence.clear();
                 panel.metrics = SessionMetrics::default();
+                panel.pending_plan = None;
                 panel.outgoing = None;
                 match result {
                     Ok(()) => panel.push_system_message("Connection closed.".into(), cx),
@@ -685,69 +822,405 @@ impl BlueprintPanel {
             .update(cx, |editor, cx| editor.clear(window, cx));
     }
 
-    /// Sends the active buffer's path and full text as a `file_save` message
-    /// so the server's watcher can check it against the blueprint.
-    // TODO(Phase 4.4): hook this into Zed's real buffer-save event instead of
-    // a manual button.
+    /// Manual "sync now" for whichever file is active. Every open file
+    /// already auto-syncs on edit via `track_file_for_sync` (wired up from
+    /// the workspace subscription in `new`), so this is a safety valve for
+    /// "I want this synced this instant," not the primary mechanism.
     fn sync_active_file(&mut self, cx: &mut Context<Self>) {
         let file_info = self.workspace.read_with(cx, |workspace, cx| {
             let project_path = workspace.active_item(cx)?.project_path(cx)?;
             let editor = workspace.active_item_as::<Editor>(cx)?;
-            let content = editor.read(cx).text(cx);
-            Some((project_path.path.as_unix_str().to_string(), content))
+            Some((project_path.path.as_unix_str().to_string(), editor))
         });
 
-        let Ok(Some((path, content))) = file_info else {
+        let Ok(Some((path, editor))) = file_info else {
             self.push_system_message("No active file to sync.".into(), cx);
             return;
         };
 
-        if let Some(buffer) = self.collab_buffers.get_mut(&path) {
-            // Already collaborating on this path: send only what changed as
-            // a real merge operation instead of overwriting the whole file,
-            // so a concurrent edit elsewhere in it survives instead of being
-            // silently clobbered.
-            let edits = edits_for_diff(&buffer.text(), &content);
-            if edits.is_empty() {
-                self.push_system_message(format!("{path} already in sync.").into(), cx);
-                return;
-            }
-            let operation = buffer.edit(edits);
-            let wire_op: WireOperation = (&operation).into();
+        if self.tracked_files.contains_key(&path) {
             self.push_system_message(format!("Syncing {path}…").into(), cx);
-            self.send_wire_message(BlueprintMessage::BufferOp { path, op: wire_op }, cx);
-            return;
+            self.sync_tracked_file(&path, cx);
+        } else {
+            self.push_system_message(format!("Joining {path}…").into(), cx);
+            self.track_file_for_sync(path, editor, cx);
         }
-
-        // Not joined yet: ask the server for a replica id and the current
-        // merged text so future syncs can use real merge operations, and
-        // fall back to a plain whole-file save this one time so nothing is
-        // lost while that join is in flight.
-        self.send_wire_message(BlueprintMessage::BufferJoin { path: path.clone() }, cx);
-        self.push_system_message(format!("Syncing {path}…").into(), cx);
-        self.send_wire_message(BlueprintMessage::FileSave { path, content }, cx);
     }
 
-    /// Auto-syncs the active file and then sends "@agent blueprint" as a chat
-    /// message, so the server generates the blueprint from fresh file context
-    /// plus the recent conversation in one click. Both messages go out over
-    /// the same socket, and the server's per-socket loop awaits each message
-    /// before reading the next, so the file_save is stored before the chat
-    /// trigger is processed.
-    fn request_blueprint_generation(&mut self, cx: &mut Context<Self>) {
-        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
-            self.push_system_message("Log in before requesting a reference.".into(), cx);
+    /// Starts auto-syncing `path`: requests a CRDT replica id/join from the
+    /// server if one hasn't already been requested, stashing `editor` in
+    /// `pending_editor_for_join` so `ServerNotice::BufferJoined` can finish
+    /// wiring it up once the response carrying the replica id arrives. A
+    /// no-op while disconnected, already tracked, or already mid-join.
+    fn track_file_for_sync(&mut self, path: String, editor: Entity<Editor>, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        if self.tracked_files.contains_key(&path) || self.pending_editor_for_join.contains_key(&path)
+        {
+            return;
+        }
+        self.pending_editor_for_join.insert(path.clone(), editor);
+        collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Pending);
+        self.send_wire_message(BlueprintMessage::BufferJoin { path }, cx);
+    }
+
+    /// Clears every tab's sync-status dot for this panel's own tracked and
+    /// in-flight-join paths. Called right before a disconnect wipes
+    /// `tracked_files`/`pending_editor_for_join`, so a stale dot never
+    /// lingers on a tab claiming to be synced to a session that's gone.
+    fn clear_sync_indicators(&self, cx: &mut Context<Self>) {
+        for path in self
+            .tracked_files
+            .keys()
+            .chain(self.pending_editor_for_join.keys())
+        {
+            collab_sync_indicator::clear_status(cx, path);
+        }
+    }
+
+    /// Catches every file already open before this connection went live.
+    /// The `ItemAdded` subscription wired up in `new` only covers files
+    /// opened *after* that point, so without this, anything opened earlier
+    /// in the workspace session would never auto-sync until someone
+    /// happened to make it active and hit the manual sync button.
+    fn track_all_open_files(&mut self, cx: &mut Context<Self>) {
+        let items = self.workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items(cx)
+                .filter_map(|item| {
+                    let project_path = item.project_path(cx)?;
+                    let editor = item.act_as::<Editor>(cx)?;
+                    Some((project_path.path.as_unix_str().to_string(), editor))
+                })
+                .collect::<Vec<_>>()
+        });
+        let Ok(items) = items else {
             return;
         };
-        let sender = user_id.clone();
-        self.sync_active_file(cx);
+        for (path, editor) in items {
+            self.track_file_for_sync(path, editor, cx);
+        }
+    }
+
+    /// Debounces auto-sync after an edit: each call replaces any
+    /// still-pending timer for `path` — dropping a `Task` cancels it — so a
+    /// burst of keystrokes collapses into one sync after they go quiet
+    /// instead of one wire message per edit.
+    fn schedule_auto_sync(&mut self, path: String, cx: &mut Context<Self>) {
+        const AUTO_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
+        let Some(tracked) = self.tracked_files.get_mut(&path) else {
+            return;
+        };
+        collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Pending);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_SYNC_DEBOUNCE).await;
+            this.update(cx, |panel, cx| {
+                panel.sync_tracked_file(&path, cx);
+            })
+            .log_err();
+        });
+        tracked.sync_task = Some(task);
+    }
+
+    /// Diffs `path`'s current editor text against its CRDT mirror and sends
+    /// only the delta as a merge operation — shared by the automatic
+    /// (debounced) and manual sync paths, so neither can drift from the
+    /// other's behavior.
+    fn sync_tracked_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(tracked) = self.tracked_files.get(path) else {
+            return;
+        };
+        let content = tracked.editor.read(cx).text(cx);
+        let Some(tracked) = self.tracked_files.get_mut(path) else {
+            return;
+        };
+        tracked.sync_task = None;
+        let edits = edits_for_diff(&tracked.buffer.text(), &content);
+        if edits.is_empty() {
+            collab_sync_indicator::set_status(cx, path.to_string(), CollabSyncState::Synced);
+            return;
+        }
+        let operation = tracked.buffer.edit(edits);
+        tracked.last_synced_at = Some(std::time::Instant::now());
+        let wire_op: WireOperation = (&operation).into();
+        collab_sync_indicator::set_status(cx, path.to_string(), CollabSyncState::Synced);
         self.send_wire_message(
-            BlueprintMessage::Chat {
-                sender,
-                text: "@agent blueprint".to_string(),
+            BlueprintMessage::BufferOp {
+                path: path.to_string(),
+                op: wire_op,
             },
             cx,
         );
+    }
+
+    /// Generates the reference doc using the requester's own configured
+    /// model (BYOK) instead of spending the server's shared key, then
+    /// submits it through the server's plan flow — approval is what
+    /// actually makes it live (see blueprint-server's `approve_plan`
+    /// handler). The owner's own request self-approves immediately, since
+    /// they already have that authority; anyone else's is left pending for
+    /// the owner to review. This decouples *compute* (anyone's own key,
+    /// anyone can ask) from *authority* (only the owner's approval commits
+    /// it), so there's no single point of failure requiring the owner to be
+    /// online just to generate one, while still keeping one person in
+    /// charge of what the group commits to.
+    fn generate_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.generate_reference_task.is_some() {
+            return;
+        }
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            self.push_system_message("Log in before requesting a reference.".into(), cx);
+            return;
+        };
+        let Some(session_id) = self.current_session_id.clone().map(|id| id.to_string()) else {
+            self.push_system_message(
+                "Join or create a session before requesting a reference.".into(),
+                cx,
+            );
+            return;
+        };
+
+        let registry = LanguageModelRegistry::read_global(cx);
+        let Some(model) = registry.default_model() else {
+            self.push_system_message(
+                "No AI model configured — set one up in Agent Settings before generating a reference."
+                    .into(),
+                cx,
+            );
+            return;
+        };
+        let provider = match registry.provider_for_model(&model) {
+            Ok(provider) => provider,
+            Err(error) => {
+                self.push_system_message(
+                    format!("Failed to generate reference: {error}").into(),
+                    cx,
+                );
+                return;
+            }
+        };
+
+        self.sync_active_file(cx);
+
+        let mut participants: Vec<String> = self.presence.keys().cloned().collect();
+        if let AuthState::LoggedIn { user_id, .. } = &self.auth {
+            participants.push(user_id.clone());
+        }
+        participants.sort();
+        participants.dedup();
+
+        let chat_context = self
+            .chat_messages
+            .iter()
+            .map(|entry| format!("[{}] {}", entry.sender, entry.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let file_context = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                let project_path = workspace.active_item(cx)?.project_path(cx)?;
+                let editor = workspace.active_item_as::<Editor>(cx)?;
+                Some(format!(
+                    "{}:\n{}",
+                    project_path.path.as_unix_str(),
+                    editor.read(cx).text(cx)
+                ))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "(no file open)".to_string());
+
+        let is_owner = self.is_owner;
+        self.push_system_message("Generating reference…".into(), cx);
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let system = REFERENCE_SYSTEM_PROMPT_TEMPLATE.replace("{participants}", &participants.join(", "));
+            let request = LanguageModelRequest {
+                thread_id: None,
+                prompt_cache_key: None,
+                prompt_id: None,
+                intent: None,
+                messages: vec![
+                    LanguageModelRequestMessage {
+                        role: Role::System,
+                        content: vec![system.into()],
+                        cache: false,
+                        reasoning_details: None,
+                    },
+                    LanguageModelRequestMessage {
+                        role: Role::User,
+                        content: vec![
+                            format!("Recent conversation:\n{chat_context}\n\nActive file:\n{file_context}")
+                                .into(),
+                        ],
+                        cache: false,
+                        reasoning_details: None,
+                    },
+                ],
+                tools: Vec::new(),
+                tool_choice: None,
+                stop: Vec::new(),
+                temperature: None,
+                thinking_allowed: false,
+                thinking_effort: None,
+                speed: None,
+                compact_at_tokens: None,
+                max_output_tokens: None,
+            };
+
+            let stream = provider.stream_completion_text(&model, request, cx).await;
+            let (content, usage) = match stream {
+                Ok(mut stream) => {
+                    let mut text = String::new();
+                    while let Some(chunk) = stream.stream.next().await {
+                        match chunk {
+                            Ok(chunk) => text.push_str(&chunk),
+                            Err(error) => {
+                                Self::finish_generate_reference(
+                                    &this,
+                                    cx,
+                                    format!("Reference generation failed: {error}"),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    // Complete only once the stream has finished (see
+                    // `LanguageModelTextStream::last_token_usage`'s own doc
+                    // comment) — reading it any earlier would race the
+                    // provider still filling it in.
+                    let usage = *stream.last_token_usage.lock();
+                    (text, usage)
+                }
+                Err(error) => {
+                    Self::finish_generate_reference(
+                        &this,
+                        cx,
+                        format!("Reference generation failed: {error}"),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            // Tracked client-side because this call never touches
+            // blueprint-server at all — the whole point of BYOK is that the
+            // server doesn't see this key or its usage, so nowhere else
+            // could track it.
+            this.update_in(cx, |panel, _window, cx| {
+                panel.local_usage_tokens += usage.total_tokens();
+                if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
+                    panel.local_usage_cost_usd += cost;
+                }
+                cx.notify();
+            })
+            .log_err();
+
+            let message = match create_plan_request(cx, token.clone(), &session_id, content).await {
+                Ok(plan_id) if is_owner => match approve_plan_request(cx, token, &plan_id).await {
+                    Ok(()) => "Reference generated and published.".to_string(),
+                    Err(error) => format!("Generated, but failed to publish: {error}"),
+                },
+                Ok(_) => {
+                    "Reference proposal submitted — waiting on the session owner's approval."
+                        .to_string()
+                }
+                Err(error) => format!("Failed to submit reference proposal: {error}"),
+            };
+            Self::finish_generate_reference(&this, cx, message).await;
+        });
+        self.generate_reference_task = Some(task);
+    }
+
+    /// Clears `generate_reference_task` and posts `message` to the feed —
+    /// shared by every exit path of `generate_reference` so the button
+    /// can't get stuck thinking a generation is still in flight.
+    async fn finish_generate_reference(
+        this: &WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+        message: String,
+    ) {
+        this.update_in(cx, |panel, _window, cx| {
+            panel.generate_reference_task = None;
+            panel.push_system_message(message.into(), cx);
+        })
+        .log_err();
+    }
+
+    /// Triggers a server-side triage review via chat — owner-only,
+    /// enforced server-side in ws.rs the same way the legacy "@agent
+    /// blueprint" chat trigger is. Deliberately not BYOK like
+    /// `generate_reference`: triage needs every synced file across the
+    /// *whole* session, which only the server's `Hub` already aggregates,
+    /// so it spends the shared key the same way that legacy path does —
+    /// a real asymmetry, not an oversight.
+    fn run_triage(&mut self, cx: &mut Context<Self>) {
+        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
+            self.push_system_message("Log in before requesting triage.".into(), cx);
+            return;
+        };
+        let sender = user_id.clone();
+        self.push_system_message("Requesting triage…".into(), cx);
+        self.send_wire_message(
+            BlueprintMessage::Chat {
+                sender,
+                text: "@agent triage".to_string(),
+            },
+            cx,
+        );
+    }
+
+    /// Approves `self.pending_plan`, publishing it if it's a reference
+    /// proposal (a no-op on the live reference if it's a triage report —
+    /// see `handlers::approve_plan` server-side). Clears the banner
+    /// immediately rather than waiting for the round trip, matching how
+    /// every other button in this panel reports its own outcome via a
+    /// feed message instead of staying in a pending state.
+    fn approve_pending_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.pending_plan.take() else {
+            return;
+        };
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            return;
+        };
+        cx.notify();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = approve_plan_request(cx, token, &plan.id).await;
+            this.update_in(cx, |panel, _window, cx| {
+                let message = match result {
+                    Ok(()) => "Plan approved.".to_string(),
+                    Err(error) => format!("Failed to approve plan: {error}"),
+                };
+                panel.push_system_message(message.into(), cx);
+            })
+            .log_err();
+        });
+        task.detach();
+    }
+
+    /// Dismisses `self.pending_plan` without publishing it.
+    fn dismiss_pending_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.pending_plan.take() else {
+            return;
+        };
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            return;
+        };
+        cx.notify();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = reject_plan_request(cx, token, &plan.id).await;
+            this.update_in(cx, |panel, _window, cx| {
+                let message = match result {
+                    Ok(()) => "Plan dismissed.".to_string(),
+                    Err(error) => format!("Failed to dismiss plan: {error}"),
+                };
+                panel.push_system_message(message.into(), cx);
+            })
+            .log_err();
+        });
+        task.detach();
     }
 
     fn send_wire_message(&mut self, message: BlueprintMessage, cx: &mut Context<Self>) {
@@ -768,13 +1241,24 @@ impl BlueprintPanel {
     }
 
     /// Writes `content` to `REFERENCE_FILE_RELATIVE_PATH` under the
-    /// workspace's first worktree. A no-op when there's no worktree open or
-    /// nothing generated yet — an empty reference doc has no file worth
-    /// creating.
+    /// workspace's first worktree. A no-op when nothing generated yet — an
+    /// empty reference doc has no file worth creating.
     fn write_reference_file(&self, content: String, cx: &mut Context<Self>) {
         if content.is_empty() {
             return;
         }
+        self.write_project_file(REFERENCE_FILE_RELATIVE_PATH.to_string(), content, cx);
+    }
+
+    /// Writes `content` to `relative_path` under the workspace's first
+    /// worktree, creating parent directories as needed. A no-op when
+    /// there's no worktree open. Used both for the reference doc and for
+    /// landing an incoming collaborative merge on disk — see the
+    /// `ServerNotice::BufferOp` handler's doc comment for why a disk write
+    /// (and Zed's own existing external-change reload) is the safe way to
+    /// surface a peer's edit instead of applying it to the live buffer
+    /// directly.
+    fn write_project_file(&self, relative_path: String, content: String, cx: &mut Context<Self>) {
         let found = self.workspace.read_with(cx, |workspace, cx| {
             let fs = workspace.app_state().fs.clone();
             let root = workspace
@@ -790,11 +1274,9 @@ impl BlueprintPanel {
         let Ok(Some((fs, root))) = found else {
             return;
         };
-        let path = root.join(REFERENCE_FILE_RELATIVE_PATH);
+        let path = root.join(relative_path);
         cx.background_spawn(async move {
-            let parent = path
-                .parent()
-                .context("reference file path has no parent")?;
+            let parent = path.parent().context("file path has no parent")?;
             fs.create_dir(parent).await?;
             fs.write(&path, content.as_bytes()).await
         })
@@ -869,6 +1351,37 @@ impl BlueprintPanel {
                     );
                     self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
                 }
+                ServerNotice::PlanSubmitted { data } => {
+                    let kind_label = if data.kind == "triage" {
+                        "triage report"
+                    } else {
+                        "reference proposal"
+                    };
+                    let display_text = if data.author_id == AGENT_SENDER_ID {
+                        format!("Agent posted a {kind_label}.")
+                    } else {
+                        format!("{} submitted a {kind_label}.", short_sender(&data.author_id))
+                    };
+                    self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                    // Only the owner can act on it — a non-owner still
+                    // gets the feed message above, just no approve/reject
+                    // UI, since approving would fail server-side anyway.
+                    if self.is_owner {
+                        self.pending_plan = Some(data);
+                        cx.notify();
+                    }
+                }
+                ServerNotice::PlanApproved { plan_id } | ServerNotice::PlanRejected { plan_id } => {
+                    // Clears the banner if this is the plan it was showing
+                    // — covers the owner acting from elsewhere (another
+                    // device, a direct API call) rather than this panel's
+                    // own Approve/Dismiss buttons, which already clear it
+                    // locally the moment they're clicked.
+                    if self.pending_plan.as_ref().is_some_and(|plan| plan.id == plan_id) {
+                        self.pending_plan = None;
+                        cx.notify();
+                    }
+                }
                 ServerNotice::BufferJoined {
                     path,
                     replica_id,
@@ -876,16 +1389,41 @@ impl BlueprintPanel {
                 } => {
                     let replica_id = ReplicaId::new(replica_id);
                     self.collab_replica_id.get_or_insert(replica_id);
+                    let Some(editor) = self.pending_editor_for_join.remove(&path) else {
+                        // The tab for this path closed (or was never tracked
+                        // through `track_file_for_sync`) while the join was
+                        // in flight — nothing left to wire up.
+                        return;
+                    };
                     match text::BufferId::new(1) {
                         Ok(buffer_id) => {
-                            self.collab_buffers.insert(
+                            let buffer = text::Buffer::new(replica_id, buffer_id, text);
+                            let path_for_edits = path.clone();
+                            let edited_subscription = cx.subscribe(
+                                &editor,
+                                move |panel: &mut Self, _editor, event, cx| {
+                                    if let EditorEvent::BuffersEdited { .. } = event {
+                                        panel.schedule_auto_sync(path_for_edits.clone(), cx);
+                                    }
+                                },
+                            );
+                            self.tracked_files.insert(
                                 path.clone(),
-                                text::Buffer::new(replica_id, buffer_id, text),
+                                TrackedFile {
+                                    buffer,
+                                    editor,
+                                    last_synced_at: None,
+                                    sync_task: None,
+                                    _edited_subscription: edited_subscription,
+                                },
                             );
                             self.push_system_message(
                                 format!("Now merging live changes to {path}.").into(),
                                 cx,
                             );
+                            // Covers any local edits made while the join
+                            // round trip was in flight.
+                            self.sync_tracked_file(&path, cx);
                         }
                         Err(error) => self.push_system_message(
                             format!("Failed to start collaborative editing on {path}: {error}")
@@ -900,8 +1438,20 @@ impl BlueprintPanel {
                         // Already applied locally before sending it.
                         return;
                     }
-                    if let Some(buffer) = self.collab_buffers.get_mut(&path) {
-                        buffer.apply_ops([text::Operation::from(op)]);
+                    if let Some(tracked) = self.tracked_files.get_mut(&path) {
+                        tracked.buffer.apply_ops([text::Operation::from(op)]);
+                        let merged_text = tracked.buffer.text();
+                        tracked.last_synced_at = Some(std::time::Instant::now());
+                        // Deliberately a disk write, not a live merge into
+                        // the open editor buffer: applying a remote op
+                        // straight onto Zed's real buffer risks colliding
+                        // with its own internal replica-id scheme (see
+                        // `TrackedFile`'s doc comment). A disk write lets
+                        // Zed's existing, already-safe external-change
+                        // reload pick it up instead — it already handles
+                        // "don't clobber unsaved local edits" correctly, so
+                        // this doesn't have to.
+                        self.write_project_file(path.clone(), merged_text, cx);
                         let display_text =
                             format!("{} merged a change into {}.", short_sender(&sender), path);
                         self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
@@ -1140,6 +1690,8 @@ impl BlueprintPanel {
                     .child(self.render_session_area(cx)),
             )
             .child(self.render_presence_and_metrics(cx))
+            .children(self.render_pending_plan(cx))
+            .child(self.render_tracked_files(cx))
             .child(self.render_blueprint_section(cx))
             .child(self.render_feed())
             .child(
@@ -1208,8 +1760,129 @@ impl BlueprintPanel {
                         Label::new(format!("Lane warnings: {}", self.metrics.lane_warnings))
                             .color(Color::Muted),
                     )
-                    .child(Label::new(format!("Cost: ${:.4}", self.metrics.estimated_cost_usd)).color(Color::Muted)),
+                    .child(
+                        // Explicitly "Shared key" — this is blueprint-server's
+                        // own spend, not the viewer's. `local_usage_cost_usd`
+                        // below is the other half, and the two must never be
+                        // added together: they're different money, from
+                        // different keys, tracked in different places.
+                        Label::new(format!("Shared key cost: ${:.4}", self.metrics.estimated_cost_usd))
+                            .color(Color::Muted),
+                    ),
             )
+            .when(self.local_usage_tokens > 0, |this| {
+                this.child(
+                    Label::new(format!(
+                        "Your key: {} tokens · ${:.4}",
+                        self.local_usage_tokens, self.local_usage_cost_usd
+                    ))
+                    .color(Color::Muted),
+                )
+            })
+    }
+
+    /// The plan currently awaiting this owner's review, if any — see
+    /// `PendingPlan`'s doc comment for why this is a single slot, not a
+    /// list. `None` renders nothing (via `.children()` on an `Option`),
+    /// including for a non-owner viewer, who has no action to take here.
+    fn render_pending_plan(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let plan = self.pending_plan.as_ref()?;
+        let kind_label = if plan.kind == "triage" {
+            "Triage report"
+        } else {
+            "Reference proposal"
+        };
+        Some(
+            v_flex()
+                .id("blueprint_pending_plan")
+                .gap_2()
+                .p_2()
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .child(
+                    Label::new(format!(
+                        "{kind_label} from {}",
+                        short_sender(&plan.author_id)
+                    ))
+                    .color(Color::Warning),
+                )
+                .child(
+                    div()
+                        .id("blueprint_pending_plan_body")
+                        .max_h(BLUEPRINT_MAX_HEIGHT)
+                        .overflow_y_scroll()
+                        .child(Label::new(plan.content.clone())),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("blueprint_plan_approve", "Approve").on_click(
+                                cx.listener(|panel, _, window, cx| {
+                                    panel.approve_pending_plan(window, cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            Button::new("blueprint_plan_dismiss", "Dismiss").on_click(
+                                cx.listener(|panel, _, window, cx| {
+                                    panel.dismiss_pending_plan(window, cx);
+                                }),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Per-open-file sync status — the panel-side substitute for a
+    /// tab-strip icon. Showing it here, rather than hacking Zed's shared
+    /// tab-rendering code, keeps this contained to blueprint_panel with no
+    /// risk to every other tab in the editor; a real in-tab indicator is a
+    /// separate, larger follow-up if still wanted once this is proven out.
+    fn render_tracked_files(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut paths: Vec<String> = self.tracked_files.keys().cloned().collect();
+        paths.sort();
+
+        v_flex()
+            .id("blueprint_tracked_files")
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(Label::new("Syncing").color(Color::Muted))
+            .when(paths.is_empty(), |this| {
+                this.child(
+                    Label::new("No files syncing yet — open one to start.").color(Color::Muted),
+                )
+            })
+            .children(paths.into_iter().map(|path| {
+                let synced = self
+                    .tracked_files
+                    .get(&path)
+                    .is_some_and(|tracked| tracked.last_synced_at.is_some());
+                let sync_path = path.clone();
+                h_flex()
+                    .id(SharedString::from(format!("blueprint_tracked_{path}")))
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        Label::new(if synced { "✓" } else { "…" })
+                            .color(if synced { Color::Success } else { Color::Muted }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(gpui::px(0.))
+                            .child(Label::new(path.clone()).truncate()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("blueprint_sync_{path}")), "Sync")
+                            .on_click(cx.listener(move |panel, _, _window, cx| {
+                                panel.sync_tracked_file(&sync_path, cx);
+                            })),
+                    )
+            }))
     }
 
     fn render_blueprint_section(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1225,8 +1898,8 @@ impl BlueprintPanel {
                     .child(Label::new("Reference").color(Color::Muted))
                     .child(
                         Button::new("blueprint_generate", "Generate Reference").on_click(
-                            cx.listener(|panel, _, _window, cx| {
-                                panel.request_blueprint_generation(cx);
+                            cx.listener(|panel, _, window, cx| {
+                                panel.generate_reference(window, cx);
                             }),
                         ),
                     )
@@ -1236,7 +1909,18 @@ impl BlueprintPanel {
                                 panel.sync_active_file(cx);
                             },
                         )),
-                    ),
+                    )
+                    .when(self.is_owner, |this| {
+                        // Owner-only in the UI too, not just enforced
+                        // server-side — showing it to a non-owner who'd
+                        // just get rejected on click is worse than not
+                        // showing it at all.
+                        this.child(Button::new("blueprint_triage", "Run Triage").on_click(
+                            cx.listener(|panel, _, _window, cx| {
+                                panel.run_triage(cx);
+                            }),
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -1303,6 +1987,24 @@ impl BlueprintPanel {
     }
 }
 
+/// Estimates the USD cost of `usage` using `model`'s own advertised pricing
+/// (`LanguageModel::cost_info`) rather than a hand-maintained rate table —
+/// this is the same pricing data the model picker UI already shows the
+/// user, so it stays correct as pricing changes without a second place to
+/// update. `None` when the provider doesn't advertise pricing at all.
+fn estimate_local_cost_usd(model: &LanguageModel, usage: &TokenUsage) -> Option<f64> {
+    match model.cost_info.as_ref()? {
+        LanguageModelCostInfo::TokenCost {
+            input_token_cost_per_1m,
+            output_token_cost_per_1m,
+        } => Some(
+            (usage.input_tokens as f64 / 1_000_000.0) * input_token_cost_per_1m
+                + (usage.output_tokens as f64 / 1_000_000.0) * output_token_cost_per_1m,
+        ),
+        LanguageModelCostInfo::RequestCost { cost_per_request } => Some(*cost_per_request),
+    }
+}
+
 fn short_sender(sender: &str) -> &str {
     sender
         .split_once('-')
@@ -1327,6 +2029,7 @@ struct ErrorResponse {
 
 async fn blueprint_request<Response>(
     cx: &mut AsyncWindowContext,
+    method: reqwest::Method,
     path: String,
     bearer_token: Option<String>,
     body: Option<serde_json::Value>,
@@ -1337,7 +2040,7 @@ where
     Tokio::spawn_result(cx, async move {
         let client = reqwest::Client::new();
         let base_url = blueprint_http_base_url();
-        let mut request = client.post(format!("{base_url}{path}"));
+        let mut request = client.request(method, format!("{base_url}{path}"));
         if let Some(token) = bearer_token {
             request = request.bearer_auth(token);
         }
@@ -1378,7 +2081,8 @@ async fn request_token(
     }
 
     let body = serde_json::json!({ "email": email, "password": password });
-    let response: AuthResponse = blueprint_request(cx, path.to_string(), None, Some(body)).await?;
+    let response: AuthResponse =
+        blueprint_request(cx, reqwest::Method::POST, path.to_string(), None, Some(body)).await?;
     Ok(AuthResult {
         token: response.token,
         user_id: response.user_id,
@@ -1502,8 +2206,14 @@ async fn create_and_join_session(
     }
 
     let body = serde_json::json!({ "name": "New Session" });
-    let response: CreateSessionResponse =
-        blueprint_request(cx, "/sessions".to_string(), Some(token.clone()), Some(body)).await?;
+    let response: CreateSessionResponse = blueprint_request(
+        cx,
+        reqwest::Method::POST,
+        "/sessions".to_string(),
+        Some(token.clone()),
+        Some(body),
+    )
+    .await?;
     let session_id = response.session.id;
 
     this.update_in(cx, |panel, _window, cx| {
@@ -1526,10 +2236,71 @@ async fn join_session_request(
     }
 
     let path = format!("/sessions/{session_id}/join");
-    let response: JoinResponse = blueprint_request(cx, path, Some(token), None).await?;
+    let response: JoinResponse =
+        blueprint_request(cx, reqwest::Method::POST, path, Some(token), None).await?;
     if !response.ok {
         anyhow::bail!("server reported the join request failed");
     }
+    Ok(())
+}
+
+/// Submits `content` as a pending plan for `session_id` — the one HTTP path
+/// a non-owner has to propose a new reference doc at all (see
+/// `generate_reference`). Returns the new plan's id, needed by
+/// `approve_plan_request` when the caller is the owner and can self-approve.
+async fn create_plan_request(
+    cx: &mut AsyncWindowContext,
+    token: String,
+    session_id: &str,
+    content: String,
+) -> anyhow::Result<String> {
+    #[derive(Deserialize)]
+    struct PlanInfo {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct PlanResponse {
+        plan: PlanInfo,
+    }
+
+    let body = serde_json::json!({ "session_id": session_id, "content": content });
+    let response: PlanResponse = blueprint_request(
+        cx,
+        reqwest::Method::POST,
+        "/plans".to_string(),
+        Some(token),
+        Some(body),
+    )
+    .await?;
+    Ok(response.plan.id)
+}
+
+/// Approves `plan_id`, which is what actually makes its content the live
+/// reference doc (see blueprint-server's `approve_plan` handler) — fails
+/// server-side with 401 if the caller isn't this session's owner.
+async fn approve_plan_request(
+    cx: &mut AsyncWindowContext,
+    token: String,
+    plan_id: &str,
+) -> anyhow::Result<()> {
+    let path = format!("/plans/{plan_id}/approve");
+    blueprint_request::<serde_json::Value>(cx, reqwest::Method::PUT, path, Some(token), None)
+        .await?;
+    Ok(())
+}
+
+/// Dismisses `plan_id` without publishing it — the server's `reject_plan`
+/// requires a JSON body (unlike `approve_plan`, which takes none), so this
+/// always sends an explicit `{"note": null}` rather than an empty one.
+async fn reject_plan_request(
+    cx: &mut AsyncWindowContext,
+    token: String,
+    plan_id: &str,
+) -> anyhow::Result<()> {
+    let path = format!("/plans/{plan_id}/reject");
+    let body = serde_json::json!({ "note": null });
+    blueprint_request::<serde_json::Value>(cx, reqwest::Method::PUT, path, Some(token), Some(body))
+        .await?;
     Ok(())
 }
 
@@ -1577,6 +2348,7 @@ async fn run_blueprint_connection(
         panel.connection = ConnectionState::Connected;
         panel.outgoing = Some(outgoing_tx);
         panel.push_system_message(format!("Connected to session {session_id}.").into(), cx);
+        panel.track_all_open_files(cx);
     })?;
 
     let (mut write, mut read) = ws_stream.split();

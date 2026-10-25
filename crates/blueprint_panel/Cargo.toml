@@ -21,6 +21,7 @@ futures.workspace = true
 gpui.workspace = true
 gpui_tokio.workspace = true
 http_client_tls.workspace = true
+language_model.workspace = true
 log.workspace = true
 menu.workspace = true
 reqwest = { workspace = true, features = ["json"] }

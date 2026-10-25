@@ -1,4 +1,5 @@
 pub mod active_file_name;
+pub mod collab_sync_indicator;
 pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
@@ -610,6 +611,21 @@ actions!(
         /// Toggles the project symbols search.
         #[action(name = "Toggle")]
         ToggleProjectSymbols
+    ]
+);
+
+actions!(
+    workspace,
+    [
+        /// Toggles a collaborative/interactive session UI panel (if one is
+        /// registered — see `collab_sync_indicator`'s doc comment for why
+        /// `workspace` stays feature-agnostic). A generic action rather than
+        /// a dependency in either direction: whatever UI wants to offer an
+        /// "interactive mode" button dispatches this without depending on
+        /// whatever panel actually implements collaboration, and that panel
+        /// registers a handler for it without `workspace` needing to know
+        /// it exists.
+        ToggleCollabSession
     ]
 );
 

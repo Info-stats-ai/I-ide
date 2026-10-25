@@ -5105,6 +5105,7 @@ impl ThreadView {
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
                                     .children(self.profile_selector.clone())
+                                    .child(self.render_collab_session_toggle(cx))
                                     .map(|this| match self.config_options_view.clone() {
                                         Some(config_view) => this.child(config_view),
                                         None => this
@@ -6354,6 +6355,25 @@ impl ThreadView {
                 message_editor.update(cx, |editor, cx| {
                     editor.insert_skill_crease(&skill, window, cx);
                 });
+            })
+    }
+
+    /// Opens whatever collaborative/interactive session UI is registered
+    /// (e.g. blueprint_panel) via a generic action, deliberately not a
+    /// direct dependency — see `workspace::ToggleCollabSession`'s doc
+    /// comment. This is a different axis entirely from the mode selector
+    /// next to it: that picks how autonomous *this agent* is, this opens a
+    /// separate surface for *other people* to join the conversation. With
+    /// no handler registered for the action (feature not present, or
+    /// single-user mode), clicking this is simply a no-op, same as
+    /// dispatching any other unregistered action.
+    fn render_collab_session_toggle(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        IconButton::new("toggle-collab-session", IconName::Person)
+            .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .tooltip(Tooltip::text("Interactive Session"))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(workspace::ToggleCollabSession.boxed_clone(), cx);
             })
     }
 

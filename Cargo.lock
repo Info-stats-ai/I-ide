@@ -2351,6 +2351,7 @@ dependencies = [
  "gpui",
  "gpui_tokio",
  "http_client_tls",
+ "language_model",
  "log",
  "menu",
  "serde",
