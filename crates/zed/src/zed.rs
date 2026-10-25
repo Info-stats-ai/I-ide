@@ -21,7 +21,6 @@ use anyhow::Context as _;
 pub use app_menus::*;
 use assets::Assets;
 
-use blueprint_panel::BlueprintPanel;
 use breadcrumbs::Breadcrumbs;
 use client::zed_urls;
 use collections::VecDeque;
@@ -777,7 +776,6 @@ fn show_software_emulation_warning_if_needed(
 }
 
 fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<anyhow::Result<()>> {
-    let multi_user_mode = blueprint_panel::CollabModeSetting::is_multi_user(cx);
     cx.spawn_in(window, async move |workspace_handle, cx| {
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
@@ -802,6 +800,16 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             }
         }
 
+        // BlueprintPanel is deliberately not added here. It used to be
+        // gated behind `multi_user_mode`, a `collab_mode` setting read
+        // once at startup — meaning turning it on required a settings
+        // edit *and* an app restart, and once on, its icon sat in the
+        // dock permanently regardless of whether anyone wanted it that
+        // session. It now comes into existence the first time something
+        // actually asks for it (the "Interactive Session" toggle, or this
+        // panel's own ToggleFocus action) — see
+        // `blueprint_panel::open_or_toggle_panel` — not as a static
+        // decision made before the workspace even opens.
         futures::join!(
             add_panel_when_ready(project_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
@@ -809,16 +817,6 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
-            async {
-                if multi_user_mode {
-                    add_panel_when_ready(
-                        BlueprintPanel::load(workspace_handle.clone(), cx.clone()),
-                        workspace_handle.clone(),
-                        cx.clone(),
-                    )
-                    .await;
-                }
-            },
             initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
 

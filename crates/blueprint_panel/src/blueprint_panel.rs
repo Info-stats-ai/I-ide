@@ -98,10 +98,33 @@ impl CollabModeSetting {
 
 struct CollabModeToggled;
 
+/// Focuses the panel if it already exists in some dock; otherwise loads
+/// and adds it first, then focuses it. This — not a setting read once at
+/// startup — is what makes the panel come into existence at all: before
+/// the first call, it isn't registered anywhere, so its icon isn't in the
+/// dock and nothing about the workspace looks any different from stock
+/// Zed. Shared by `ToggleFocus` and the generic
+/// `workspace::ToggleCollabSession` action, so either entry point gets
+/// the same on-demand behavior.
+fn open_or_toggle_panel(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if workspace.panel::<BlueprintPanel>(cx).is_some() {
+        workspace.toggle_panel_focus::<BlueprintPanel>(window, cx);
+        return;
+    }
+    cx.spawn_in(window, async move |this, cx| {
+        let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
+        this.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel, window, cx);
+            workspace.toggle_panel_focus::<BlueprintPanel>(window, cx);
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
-            workspace.toggle_panel_focus::<BlueprintPanel>(window, cx);
+            open_or_toggle_panel(workspace, window, cx);
         });
         // The generic "interactive mode" entry point — see
         // `workspace::ToggleCollabSession`'s doc comment. Any UI (the
@@ -109,7 +132,7 @@ pub fn init(cx: &mut App) {
         // dispatch this without knowing blueprint_panel exists.
         workspace.register_action(
             |workspace, _: &workspace::ToggleCollabSession, window, cx| {
-                workspace.toggle_panel_focus::<BlueprintPanel>(window, cx);
+                open_or_toggle_panel(workspace, window, cx);
             },
         );
         workspace.register_action(|workspace, _: &ToggleCollabMode, _window, cx| {
