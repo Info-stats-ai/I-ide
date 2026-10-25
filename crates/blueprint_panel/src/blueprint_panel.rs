@@ -31,6 +31,12 @@ use workspace::{
 const BLUEPRINT_MAX_HEIGHT: gpui::Pixels = gpui::px(200.);
 const BLUEPRINT_LOGIN_WIDTH: gpui::Pixels = gpui::px(260.);
 
+// Mirrors the shared reference doc to a real file in the project instead of
+// keeping it only in panel state, so it shows up in the file tree and future
+// edits to it flow through the same BufferJoin/BufferOp merge path every
+// other collaboratively-edited file already uses.
+const REFERENCE_FILE_RELATIVE_PATH: &str = ".i-ide/reference.md";
+
 actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode]);
 
 const BLUEPRINT_PANEL_KEY: &str = "BlueprintPanel";
@@ -730,7 +736,7 @@ impl BlueprintPanel {
     /// trigger is processed.
     fn request_blueprint_generation(&mut self, cx: &mut Context<Self>) {
         let AuthState::LoggedIn { user_id, .. } = &self.auth else {
-            self.push_system_message("Log in before requesting a blueprint.".into(), cx);
+            self.push_system_message("Log in before requesting a reference.".into(), cx);
             return;
         };
         let sender = user_id.clone();
@@ -761,13 +767,48 @@ impl BlueprintPanel {
         }
     }
 
+    /// Writes `content` to `REFERENCE_FILE_RELATIVE_PATH` under the
+    /// workspace's first worktree. A no-op when there's no worktree open or
+    /// nothing generated yet — an empty reference doc has no file worth
+    /// creating.
+    fn write_reference_file(&self, content: String, cx: &mut Context<Self>) {
+        if content.is_empty() {
+            return;
+        }
+        let found = self.workspace.read_with(cx, |workspace, cx| {
+            let fs = workspace.app_state().fs.clone();
+            let root = workspace
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()?
+                .read(cx)
+                .abs_path()
+                .to_path_buf();
+            Some((fs, root))
+        });
+        let Ok(Some((fs, root))) = found else {
+            return;
+        };
+        let path = root.join(REFERENCE_FILE_RELATIVE_PATH);
+        cx.background_spawn(async move {
+            let parent = path
+                .parent()
+                .context("reference file path has no parent")?;
+            fs.create_dir(parent).await?;
+            fs.write(&path, content.as_bytes()).await
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn handle_incoming_text(&mut self, text: String, cx: &mut Context<Self>) {
         if let Ok(notice) = serde_json::from_str::<ServerNotice>(&text) {
             match notice {
                 ServerNotice::BlueprintUpdate { content } => {
+                    self.write_reference_file(content.clone(), cx);
                     self.blueprint = content.into();
                     cx.notify();
-                    // The server also posts a short "Blueprint updated." chat
+                    // The server also posts a short "Reference updated." chat
                     // message, so nothing else needs to go in the feed here.
                 }
                 ServerNotice::Snapshot {
@@ -778,6 +819,7 @@ impl BlueprintPanel {
                     presence,
                     metrics,
                 } => {
+                    self.write_reference_file(blueprint.clone(), cx);
                     self.blueprint = blueprint.into();
                     let count = peers.len().max(1);
                     let noun = if count == 1 { "peer" } else { "peers" };
@@ -821,7 +863,7 @@ impl BlueprintPanel {
                     owner,
                 } => {
                     let display_text = format!(
-                        "{} just edited {path}, which the blueprint assigns to {}.",
+                        "{} just edited {path}, which the reference assigns to {}.",
                         short_sender(&editor),
                         short_sender(&owner),
                     );
@@ -1180,9 +1222,9 @@ impl BlueprintPanel {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Label::new("Blueprint").color(Color::Muted))
+                    .child(Label::new("Reference").color(Color::Muted))
                     .child(
-                        Button::new("blueprint_generate", "Generate Blueprint").on_click(
+                        Button::new("blueprint_generate", "Generate Reference").on_click(
                             cx.listener(|panel, _, _window, cx| {
                                 panel.request_blueprint_generation(cx);
                             }),
@@ -1202,7 +1244,7 @@ impl BlueprintPanel {
                     .max_h(BLUEPRINT_MAX_HEIGHT)
                     .overflow_y_scroll()
                     .when(self.blueprint.is_empty(), |this| {
-                        this.child(Label::new("No blueprint yet.").color(Color::Muted))
+                        this.child(Label::new("No reference yet.").color(Color::Muted))
                     })
                     .when(!self.blueprint.is_empty(), |this| {
                         this.child(Label::new(self.blueprint.clone()))
@@ -1626,7 +1668,7 @@ impl Panel for BlueprintPanel {
     }
 
     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-        Some("Blueprint")
+        Some("Reference")
     }
 
     fn toggle_action(&self) -> Box<dyn gpui::Action> {
