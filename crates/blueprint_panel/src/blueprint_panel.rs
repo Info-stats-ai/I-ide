@@ -227,6 +227,14 @@ enum ServerNotice {
         presence: HashMap<String, String>,
         #[serde(default)]
         metrics: SessionMetrics,
+        // Whether this session has a leader with final say over sharing
+        // scope (and who), or everyone has equal authority. Comes from the
+        // session's own server-side record so every peer agrees, not just
+        // whoever created it.
+        #[serde(default = "default_true")]
+        has_leader: bool,
+        #[serde(default)]
+        leader_id: Option<String>,
     },
     PeerJoined {
         user_id: String,
@@ -429,6 +437,16 @@ pub struct BlueprintPanel {
     // `generate_reference` can self-approve its own plan or must submit one
     // for the owner to approve instead.
     is_owner: bool,
+    // Whether this session has a leader with final say over sharing scope,
+    // and if so who — set from the server's own Snapshot (`has_leader`
+    // defaults true so a pre-Snapshot window still behaves like every
+    // session did before this existed), not decided locally, so every peer
+    // agrees. `share_project_files` is the only thing this currently gates.
+    has_leader: bool,
+    leader_id: Option<String>,
+    // The creator's choice, made once, sent on `create_session` — does
+    // nothing after that; a session already created can't change mode.
+    leader_mode_choice: bool,
     outgoing: Option<mpsc::UnboundedSender<String>>,
     connection_task: Option<Task<()>>,
     auth_task: Option<Task<()>>,
@@ -596,6 +614,9 @@ impl BlueprintPanel {
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
                 is_owner: false,
+                has_leader: true,
+                leader_id: None,
+                leader_mode_choice: true,
                 outgoing: None,
                 connection_task: None,
                 auth_task: None,
@@ -808,6 +829,8 @@ impl BlueprintPanel {
         self.presence_activity.clear();
         self.presence_row.clear();
         self.presence_refresh_task = None;
+        self.has_leader = true;
+        self.leader_id = None;
         self.metrics = SessionMetrics::default();
         self.pending_plan = None;
         self.push_system_message("Disconnected.".into(), cx);
@@ -850,11 +873,12 @@ impl BlueprintPanel {
         };
         let name = self.session_name_editor.read(cx).text(cx).trim().to_string();
         let name = if name.is_empty() { "New Session".to_string() } else { name };
+        let has_leader = self.leader_mode_choice;
 
         self.push_system_message("Creating session…".into(), cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = create_and_join_session(&this, cx, token.clone(), name).await;
+            let result = create_and_join_session(&this, cx, token.clone(), name, has_leader).await;
             match result {
                 Ok(session_id) => {
                     this.update_in(cx, |panel, window, cx| {
@@ -865,6 +889,10 @@ impl BlueprintPanel {
                         // blueprint-server's `create_session` handler) — this
                         // just mirrors that locally.
                         panel.is_owner = true;
+                        // Mirrors the server immediately so the creator's
+                        // own UI reflects their choice without waiting on
+                        // the Snapshot that confirms it right after.
+                        panel.has_leader = has_leader;
                         panel.push_system_message(
                             format!("Joined session {session_id}.").into(),
                             cx,
@@ -946,10 +974,11 @@ impl BlueprintPanel {
     /// scope (or the whole worktree if blank) by sending its current on-disk
     /// content as a one-shot `FileSave` — the message `blueprint-server`
     /// already accepts into its `channel.files` map, just never constructed
-    /// client-side before now. Whoever clicks this decides what leaves their
-    /// machine, not the session owner — any connected member can share their
-    /// own subset. `files(false, _)` already skips `.gitignore`d entries, so
-    /// a `target/` or `node_modules/` directory can't flood the session.
+    /// client-side before now. In a leader-led session (`has_leader`), only
+    /// the leader can do this — everyone else gets turned away before
+    /// touching disk. In a flat session, any connected member can.
+    /// `files(false, _)` already skips `.gitignore`d entries, so a
+    /// `target/` or `node_modules/` directory can't flood the session.
     /// Files already in `tracked_files` are skipped: they're kept current by
     /// normal auto-sync already, and re-sending their disk copy here would
     /// race the live CRDT buffer.
@@ -957,6 +986,16 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected {
             self.push_system_message("Connect to a session before sharing files.".into(), cx);
             return;
+        }
+        if self.has_leader {
+            let is_leader = matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if self.leader_id.as_deref() == Some(user_id.as_str()));
+            if !is_leader {
+                self.push_system_message(
+                    "Only the session leader can share files in this session.".into(),
+                    cx,
+                );
+                return;
+            }
         }
         let scope = self
             .share_scope_editor
@@ -1080,6 +1119,8 @@ impl BlueprintPanel {
                 panel.presence_activity.clear();
                 panel.presence_row.clear();
                 panel.presence_refresh_task = None;
+                panel.has_leader = true;
+                panel.leader_id = None;
                 panel.metrics = SessionMetrics::default();
                 panel.pending_plan = None;
                 panel.outgoing = None;
@@ -1811,7 +1852,11 @@ impl BlueprintPanel {
                     catch_up,
                     presence,
                     metrics,
+                    has_leader,
+                    leader_id,
                 } => {
+                    self.has_leader = has_leader;
+                    self.leader_id = leader_id;
                     self.write_reference_file(blueprint.clone(), cx);
                     self.blueprint = blueprint.into();
                     let count = peers.len().max(1);
@@ -2053,6 +2098,31 @@ impl BlueprintPanel {
     }
 
     /// The panel's dedicated sign-in screen. This is the only thing the panel
+    /// ALL the panel renders while I-mode is off — no login, no session,
+    /// no chat reachable at all. This is what makes the I-mode toggle a
+    /// real transformation instead of a setting that only changes a label.
+    fn render_i_mode_off_view(&self, _cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p(gpui::px(24.))
+            .child(
+                div()
+                    .text_size(gpui::px(15.))
+                    .child(Label::new("Solo mode").color(Color::Default)),
+            )
+            .child(
+                div().text_size(gpui::px(13.)).child(
+                    Label::new("Turn on I-mode above to collaborate with your team.")
+                        .color(Color::Muted),
+                ),
+            )
+    }
+
     /// renders while logged out — no session/blueprint/chat UI is reachable
     /// until authentication succeeds.
     /// The panel's dedicated sign-in screen: this is ALL the panel renders
@@ -2149,6 +2219,32 @@ impl BlueprintPanel {
                 v_flex()
                     .gap_2()
                     .child(div().w_full().child(self.session_name_editor.clone()))
+                    .child(
+                        // Chosen once, at creation — a joiner inherits
+                        // whatever the session already is (see the
+                        // Snapshot's has_leader/leader_id), so only the
+                        // creation flow needs this choice at all.
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("blueprint_leader_mode", "This session has a leader (you)")
+                                    .toggle_state(self.leader_mode_choice)
+                                    .disabled(pending)
+                                    .on_click(cx.listener(|panel, _, _window, cx| {
+                                        panel.leader_mode_choice = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("blueprint_flat_mode", "No leader — everyone equal")
+                                    .toggle_state(!self.leader_mode_choice)
+                                    .disabled(pending)
+                                    .on_click(cx.listener(|panel, _, _window, cx| {
+                                        panel.leader_mode_choice = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
                     .child(
                         Button::new("blueprint_create_session", "Create Session")
                             .start_icon(Icon::new(IconName::Plus))
@@ -2270,6 +2366,30 @@ impl BlueprintPanel {
             .border_b_1()
             .border_color(cx.theme().colors().border)
             .child(Label::new("Collaborators").color(Color::Muted))
+            .child(
+                // A per-row "(Leader)" badge isn't reliable here: presence
+                // (below) is keyed by each connection's ephemeral agent_id,
+                // not the stable user_id the server's leader_id actually
+                // names — the two id spaces don't line up. A single correct
+                // status line beats a badge that would sometimes land on
+                // the wrong row.
+                Label::new(if !self.has_leader {
+                    "No leader — everyone has equal access.".to_string()
+                } else {
+                    match (&self.auth, self.leader_id.as_deref()) {
+                        (AuthState::LoggedIn { user_id, .. }, Some(leader_id))
+                            if user_id == leader_id =>
+                        {
+                            "You are the leader — you control file sharing.".to_string()
+                        }
+                        (_, Some(leader_id)) => {
+                            format!("Leader: {}", short_sender(leader_id))
+                        }
+                        (_, None) => "Leader: unknown".to_string(),
+                    }
+                })
+                .color(Color::Muted),
+            )
             .when(self.presence.is_empty(), |this| {
                 this.child(Label::new("No one else here yet.").color(Color::Muted))
             })
@@ -2596,6 +2716,10 @@ fn estimate_local_cost_usd(model: &LanguageModel, usage: &TokenUsage) -> Option<
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn short_sender(sender: &str) -> &str {
     sender
         .split_once('-')
@@ -2844,6 +2968,7 @@ async fn create_and_join_session(
     cx: &mut AsyncWindowContext,
     token: String,
     name: String,
+    has_leader: bool,
 ) -> anyhow::Result<String> {
     #[derive(Deserialize)]
     struct SessionInfo {
@@ -2854,7 +2979,7 @@ async fn create_and_join_session(
         session: SessionInfo,
     }
 
-    let body = serde_json::json!({ "name": name });
+    let body = serde_json::json!({ "name": name, "has_leader": has_leader });
     let response: CreateSessionResponse = blueprint_request(
         cx,
         reqwest::Method::POST,
@@ -3039,12 +3164,20 @@ impl EventEmitter<PanelEvent> for BlueprintPanel {}
 
 impl Render for BlueprintPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if matches!(self.auth, AuthState::LoggedIn { .. }) {
+        let i_mode_on = CollabModeSetting::is_multi_user(cx);
+        // The actual gate: with I-mode off, nothing below this header
+        // renders at all — no login, no session controls, no chat — so
+        // toggling it is a real, visible transformation instead of an
+        // inert setting flip. `self.auth`/`self.connection` etc. still
+        // exist underneath if the user had something in progress, but
+        // there's nothing to interact with until I-mode is back on.
+        let content = if !i_mode_on {
+            self.render_i_mode_off_view(cx).into_any_element()
+        } else if matches!(self.auth, AuthState::LoggedIn { .. }) {
             self.render_session_view(cx).into_any_element()
         } else {
             self.render_login_view(cx).into_any_element()
         };
-        let i_mode_on = CollabModeSetting::is_multi_user(cx);
 
         v_flex()
             .key_context("BlueprintPanel")
