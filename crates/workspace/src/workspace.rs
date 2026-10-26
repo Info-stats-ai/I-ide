@@ -1987,6 +1987,37 @@ impl Workspace {
         let left_dock = Dock::new(DockPosition::Left, modal_layer.clone(), window, cx);
         let bottom_dock = Dock::new(DockPosition::Bottom, modal_layer.clone(), window, cx);
         let right_dock = Dock::new(DockPosition::Right, modal_layer.clone(), window, cx);
+
+        // Bottom (Terminal) and Right (Agent/chat) docks are mutually
+        // exclusive: opening one collapses the other, the way a Cursor-style
+        // IDE keeps the bottom panel and the side chat from fighting for
+        // space. Each observer only acts on the dock it watches *opening* —
+        // never on it closing — so collapsing the other side can't bounce
+        // back and re-trigger this one; `Dock::set_open` is also a no-op
+        // when the state doesn't actually change, so this can't oscillate.
+        cx.observe_in(&bottom_dock, window, {
+            let right_dock = right_dock.clone();
+            move |_workspace, dock, window, cx| {
+                if dock.read(cx).is_open() {
+                    right_dock.update(cx, |right_dock, cx| {
+                        right_dock.set_open(false, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+        cx.observe_in(&right_dock, window, {
+            let bottom_dock = bottom_dock.clone();
+            move |_workspace, dock, window, cx| {
+                if dock.read(cx).is_open() {
+                    bottom_dock.update(cx, |bottom_dock, cx| {
+                        bottom_dock.set_open(false, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+
         let left_dock_buttons = cx.new(|cx| PanelButtons::new(left_dock.clone(), cx));
         let bottom_dock_buttons = cx.new(|cx| PanelButtons::new(bottom_dock.clone(), cx));
         let right_dock_buttons = cx.new(|cx| PanelButtons::new(right_dock.clone(), cx));

@@ -2359,6 +2359,7 @@ dependencies = [
  "settings",
  "similar",
  "text",
+ "theme",
  "tiny_http",
  "tokio",
  "ui",

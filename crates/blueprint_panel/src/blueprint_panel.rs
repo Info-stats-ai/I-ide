@@ -1,18 +1,18 @@
 mod crdt_wire;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use clock::ReplicaId;
 use crdt_wire::{WireOperation, edits_for_diff};
-use editor::{Editor, EditorEvent};
+use editor::{Anchor, Editor, EditorEvent, RowHighlightOptions};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, Render, SharedString, Subscription, Task, WeakEntity, Window, actions,
-    div,
+    Focusable, Hsla, IntoElement, Render, SharedString, Subscription, Task, WeakEntity, Window,
+    actions, div,
 };
 use gpui_tokio::Tokio;
 use language_model::{
@@ -22,6 +22,7 @@ use language_model::{
 use menu::Confirm;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
+use theme::ActiveTheme as _;
 use tokio::net::TcpStream;
 use ui::{Color, CopyButton, Icon, IconName, Label, LabelCommon, h_flex, prelude::*, v_flex};
 use url::Url;
@@ -34,6 +35,9 @@ use workspace::{
 };
 
 const BLUEPRINT_MAX_HEIGHT: gpui::Pixels = gpui::px(200.);
+// A collaborator shows as "Editing" in the status list while their last
+// touch (file open or merged op) is within this window, "Idle" after.
+const PRESENCE_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const BLUEPRINT_LOGIN_WIDTH: gpui::Pixels = gpui::px(260.);
 
 // Mirrors the shared reference doc to a real file in the project instead of
@@ -146,9 +150,9 @@ pub fn init(cx: &mut App) {
                 });
             });
             let message = if currently_multi_user {
-                "Switched to single-user mode. Restart \"I\" to apply."
+                "I-mode is now off — back to solo editing."
             } else {
-                "Switched to multi-user mode. Restart \"I\" to apply."
+                "I-mode is now on — open the Reference panel to create or join a session."
             };
             workspace.show_toast(
                 workspace::Toast::new(
@@ -174,6 +178,10 @@ enum BlueprintMessage {
     BufferJoin { path: String },
     // A locally-generated edit operation to merge into the shared buffer.
     BufferOp { path: String, op: WireOperation },
+    // This connection's current caret row in `path`, broadcast (debounced)
+    // whenever the local selection moves. Purely ephemeral — see the
+    // matching `ClientMessage::CursorMoved` doc comment server-side.
+    CursorMoved { sender: String, path: String, row: u32 },
 }
 
 /// Mirrors `blueprint-server`'s `ws::SessionMetrics` — the running totals
@@ -244,6 +252,13 @@ enum ServerNotice {
     MetricsUpdate {
         metrics: SessionMetrics,
     },
+    // A peer's live caret row in `path`, relayed straight through (no
+    // server-side state, see `blueprint-server`'s matching doc comment).
+    CursorMoved {
+        sender: String,
+        path: String,
+        row: u32,
+    },
     // Phase 6's work-lane advisory: `editor` just saved `path`, which the
     // blueprint's "## Work Split" section assigns to `owner` instead.
     LaneWarning {
@@ -307,6 +322,52 @@ enum FeedOrigin {
     Incoming,
 }
 
+/// The team chat's mode, mirroring the Agent panel's own Ask/Write-style
+/// profiles so the same mental model applies here. Each mode only changes
+/// the system prompt sent to the model when `ask_ai` runs alongside a sent
+/// chat message — none of them give the model tools or let it take actions
+/// on its own; "Agent" here means "frames its answer more proactively,"
+/// not "can execute steps autonomously." Overselling that distinction in
+/// the UI would be worse than not having the mode at all.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+enum ChatMode {
+    #[default]
+    Ask,
+    Plan,
+    Agent,
+}
+
+impl ChatMode {
+    fn label(self) -> &'static str {
+        match self {
+            ChatMode::Ask => "Ask",
+            ChatMode::Plan => "Plan",
+            ChatMode::Agent => "Agent",
+        }
+    }
+
+    fn system_prompt(self) -> &'static str {
+        match self {
+            ChatMode::Ask => {
+                "You are a helpful assistant answering a software team's questions in their \
+                 shared session chat. Use the recent conversation and reference doc as context. \
+                 Be concise."
+            }
+            ChatMode::Plan => {
+                "You are helping this software team plan their work. Given the recent \
+                 conversation and reference doc, propose or refine a concrete plan as a short \
+                 bulleted list. Be concise."
+            }
+            ChatMode::Agent => {
+                "You are helping this software team get work done. Given the recent \
+                 conversation and reference doc, suggest concrete next actions and call out \
+                 risks or blockers. You cannot run commands or edit files yourself — only \
+                 suggest. Be concise."
+            }
+        }
+    }
+}
+
 struct FeedEntry {
     origin: FeedOrigin,
     text: SharedString,
@@ -333,6 +394,13 @@ struct TrackedFile {
     // during the debounce window restarts the wait instead of piling up
     // redundant syncs.
     sync_task: Option<Task<()>>,
+    // Debounces outgoing `CursorMoved` broadcasts the same way `sync_task`
+    // debounces outgoing edits — replacing it cancels any still-pending one.
+    cursor_broadcast_task: Option<Task<()>>,
+    // sender -> the row range we last drew their highlight at in this
+    // editor, so a later move can remove exactly that range instead of
+    // `clear_row_highlights`-ing every other peer's highlight too.
+    remote_cursor_ranges: HashMap<String, std::ops::Range<Anchor>>,
     _edited_subscription: Subscription,
 }
 
@@ -345,9 +413,13 @@ pub struct BlueprintPanel {
     email_editor: Entity<Editor>,
     password_editor: Entity<Editor>,
     join_session_editor: Entity<Editor>,
+    session_name_editor: Entity<Editor>,
+    share_scope_editor: Entity<Editor>,
     chat_input_editor: Entity<Editor>,
     feed: Vec<FeedEntry>,
     chat_messages: Vec<ChatEntry>,
+    chat_mode: ChatMode,
+    ask_ai_task: Option<Task<()>>,
     blueprint: SharedString,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
@@ -377,6 +449,22 @@ pub struct BlueprintPanel {
     // Phase 4 presence: user_id -> the path they last opened, for the
     // "who's working on what" list.
     presence: HashMap<String, String>,
+    // user_id -> when they last touched a file (opened it or sent a merge
+    // op) — drives the Editing/Idle badge in `render_collaborators`.
+    // Separate from `presence` itself since a user can still "be on" a
+    // file (presence) after they've gone idle on it.
+    presence_activity: HashMap<String, std::time::Instant>,
+    // user_id -> their last broadcast caret row, for the Collaborators
+    // list's "path : line N" display. Separate from `presence_activity`
+    // since a stale row is harmless to show (it's the Idle badge, driven by
+    // `presence_activity`, that tells you it's stale), whereas a stale
+    // in-editor highlight is actively misleading — that's why only the
+    // highlight gets cleaned up on disconnect/leave, not this.
+    presence_row: HashMap<String, u32>,
+    // Re-notifies every few seconds while connected so an Editing badge
+    // actually decays to Idle once `PRESENCE_ACTIVE_WINDOW` elapses,
+    // instead of only updating on the next unrelated event.
+    presence_refresh_task: Option<Task<()>>,
     // Phase 6's live "conflicts avoided" counters.
     metrics: SessionMetrics,
     // Cumulative usage/cost from this client's own BYOK `generate_reference`
@@ -429,6 +517,18 @@ impl BlueprintPanel {
             let join_session_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("Session ID…", window, cx);
+                editor
+            });
+
+            let session_name_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Session name… (optional)", window, cx);
+                editor
+            });
+
+            let share_scope_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Folder to share… (blank = entire codebase)", window, cx);
                 editor
             });
 
@@ -485,9 +585,13 @@ impl BlueprintPanel {
                 email_editor,
                 password_editor,
                 join_session_editor,
+                session_name_editor,
+                share_scope_editor,
                 chat_input_editor,
                 feed: Vec::new(),
                 chat_messages: Vec::new(),
+                chat_mode: ChatMode::default(),
+                ask_ai_task: None,
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
@@ -502,6 +606,9 @@ impl BlueprintPanel {
                 tracked_files: HashMap::new(),
                 pending_editor_for_join: HashMap::new(),
                 presence: HashMap::new(),
+                presence_activity: HashMap::new(),
+                presence_row: HashMap::new(),
+                presence_refresh_task: None,
                 metrics: SessionMetrics::default(),
                 local_usage_tokens: 0,
                 local_usage_cost_usd: 0.0,
@@ -522,6 +629,43 @@ impl BlueprintPanel {
 
     fn push_chat_entry(&mut self, sender: String, text: SharedString, cx: &mut Context<Self>) {
         self.chat_messages.push(ChatEntry { sender, text });
+        cx.notify();
+    }
+
+    /// Flips `collab_mode` between single/multi immediately. Unlike the
+    /// original `ToggleCollabMode` action's toast claimed, nothing in this
+    /// crate (or anywhere else — checked) actually re-reads
+    /// `CollabModeSetting` after startup other than this and that action, so
+    /// there's nothing a restart would apply that this doesn't already do
+    /// live: the login/session UI is always reachable once this panel is
+    /// open regardless of the setting, same as before the toggle.
+    fn toggle_i_mode(&mut self, cx: &mut Context<Self>) {
+        let currently_multi_user = CollabModeSetting::is_multi_user(cx);
+        let message: &'static str = if currently_multi_user {
+            "I-mode is now off — back to solo editing."
+        } else {
+            "I-mode is now on — create or join a session below."
+        };
+        let updated = self.workspace.update(cx, |workspace, cx| {
+            let fs = workspace.app_state().fs.clone();
+            settings::update_settings_file(fs, cx, move |settings, _| {
+                settings.collab_mode = Some(if currently_multi_user {
+                    settings::CollabMode::Single
+                } else {
+                    settings::CollabMode::Multi
+                });
+            });
+            workspace.show_toast(
+                workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<CollabModeToggled>(),
+                    message,
+                ),
+                cx,
+            );
+        });
+        if updated.is_err() {
+            return;
+        }
         cx.notify();
     }
 
@@ -661,9 +805,39 @@ impl BlueprintPanel {
         self.tracked_files.clear();
         self.pending_editor_for_join.clear();
         self.presence.clear();
+        self.presence_activity.clear();
+        self.presence_row.clear();
+        self.presence_refresh_task = None;
         self.metrics = SessionMetrics::default();
         self.pending_plan = None;
         self.push_system_message("Disconnected.".into(), cx);
+    }
+
+    /// Re-notifies every few seconds so `render_collaborators`'
+    /// Editing/Idle badges actually decay once `PRESENCE_ACTIVE_WINDOW`
+    /// elapses, instead of only updating on the next unrelated event
+    /// (a chat message, a peer joining, etc). Stops itself the moment
+    /// `self.connection` goes back to `Disconnected`.
+    fn start_presence_refresh(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(PRESENCE_ACTIVE_WINDOW / 3)
+                    .await;
+                let still_connected = this.update(cx, |panel, cx| {
+                    if panel.connection == ConnectionState::Disconnected {
+                        false
+                    } else {
+                        cx.notify();
+                        true
+                    }
+                });
+                if !matches!(still_connected, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.presence_refresh_task = Some(task);
     }
 
     fn create_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -674,11 +848,13 @@ impl BlueprintPanel {
             self.push_system_message("Log in before creating a session.".into(), cx);
             return;
         };
+        let name = self.session_name_editor.read(cx).text(cx).trim().to_string();
+        let name = if name.is_empty() { "New Session".to_string() } else { name };
 
         self.push_system_message("Creating session…".into(), cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = create_and_join_session(&this, cx, token.clone()).await;
+            let result = create_and_join_session(&this, cx, token.clone(), name).await;
             match result {
                 Ok(session_id) => {
                     this.update_in(cx, |panel, window, cx| {
@@ -766,6 +942,99 @@ impl BlueprintPanel {
         self.session_task = Some(task);
     }
 
+    /// Seeds the session's server-side copy of every file under the typed
+    /// scope (or the whole worktree if blank) by sending its current on-disk
+    /// content as a one-shot `FileSave` — the message `blueprint-server`
+    /// already accepts into its `channel.files` map, just never constructed
+    /// client-side before now. Whoever clicks this decides what leaves their
+    /// machine, not the session owner — any connected member can share their
+    /// own subset. `files(false, _)` already skips `.gitignore`d entries, so
+    /// a `target/` or `node_modules/` directory can't flood the session.
+    /// Files already in `tracked_files` are skipped: they're kept current by
+    /// normal auto-sync already, and re-sending their disk copy here would
+    /// race the live CRDT buffer.
+    fn share_project_files(&mut self, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            self.push_system_message("Connect to a session before sharing files.".into(), cx);
+            return;
+        }
+        let scope = self
+            .share_scope_editor
+            .read(cx)
+            .text(cx)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+
+        let found = self.workspace.read_with(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            let worktree = project.visible_worktrees(cx).next()?;
+            let root = worktree.read(cx).abs_path().to_path_buf();
+            let paths: Vec<String> = worktree
+                .read(cx)
+                .snapshot()
+                .files(false, 0)
+                .map(|entry| entry.path.as_unix_str().to_string())
+                .filter(|path| scope.is_empty() || path.starts_with(&scope))
+                .collect();
+            let fs = workspace.app_state().fs.clone();
+            Some((fs, root, paths))
+        });
+        let Ok(Some((fs, root, paths))) = found else {
+            self.push_system_message("No project folder open to share.".into(), cx);
+            return;
+        };
+        if paths.is_empty() {
+            self.push_system_message(format!("No files found under \"{scope}\".").into(), cx);
+            return;
+        }
+
+        let already_tracked: HashSet<String> = self.tracked_files.keys().cloned().collect();
+        self.push_system_message(format!("Sharing {} file(s)…", paths.len()).into(), cx);
+
+        cx.spawn(async move |this, cx| {
+            let mut shared = 0usize;
+            let mut skipped = 0usize;
+            for path in paths {
+                if already_tracked.contains(&path) {
+                    continue;
+                }
+                let abs_path = root.join(&path);
+                match fs.load(&abs_path).await {
+                    Ok(content) => {
+                        let sent = this.update(cx, |panel, cx| {
+                            panel.send_wire_message(
+                                BlueprintMessage::FileSave {
+                                    path: path.clone(),
+                                    content,
+                                },
+                                cx,
+                            );
+                        });
+                        if sent.is_err() {
+                            break;
+                        }
+                        shared += 1;
+                    }
+                    // Non-UTF8/binary content, or a file that vanished
+                    // between listing and reading — skip rather than send
+                    // garbage, and tell the user how many were skipped.
+                    Err(_) => skipped += 1,
+                }
+            }
+            this.update(cx, |panel, cx| {
+                let summary = if skipped > 0 {
+                    format!("Shared {shared} file(s), skipped {skipped} (binary or unreadable).")
+                } else {
+                    format!("Shared {shared} file(s).")
+                };
+                panel.push_system_message(summary.into(), cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     fn open_websocket(
         &mut self,
         session_id: String,
@@ -779,6 +1048,7 @@ impl BlueprintPanel {
 
         self.connection = ConnectionState::Connecting;
         self.push_system_message(format!("Connecting to session {session_id}…").into(), cx);
+        self.start_presence_refresh(cx);
 
         let agent_id = self.agent_id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -807,6 +1077,9 @@ impl BlueprintPanel {
                 panel.tracked_files.clear();
                 panel.pending_editor_for_join.clear();
                 panel.presence.clear();
+                panel.presence_activity.clear();
+                panel.presence_row.clear();
+                panel.presence_refresh_task = None;
                 panel.metrics = SessionMetrics::default();
                 panel.pending_plan = None;
                 panel.outgoing = None;
@@ -840,9 +1113,139 @@ impl BlueprintPanel {
             return;
         };
         let sender = user_id.clone();
-        self.send_wire_message(BlueprintMessage::Chat { sender, text }, cx);
+        self.send_wire_message(
+            BlueprintMessage::Chat {
+                sender,
+                text: text.clone(),
+            },
+            cx,
+        );
         self.chat_input_editor
             .update(cx, |editor, cx| editor.clear(window, cx));
+        self.ask_ai(text, window, cx);
+    }
+
+    /// Asks the model to weigh in on the team chat, in whatever
+    /// system-prompt framing `self.chat_mode` picks — runs alongside the
+    /// peer broadcast above, not instead of it, so the AI's reply lands in
+    /// the same chat feed everyone else sees, attributed as "AI (<mode>)".
+    /// Silently no-ops without a configured model or outside a session:
+    /// this is a nice-to-have layered on peer chat, not a requirement to
+    /// use it, so there's nothing worth surfacing an error for here beyond
+    /// an actual in-flight request failing.
+    fn ask_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_ai_task.is_some() {
+            return;
+        }
+        if !matches!(self.auth, AuthState::LoggedIn { .. }) || self.current_session_id.is_none() {
+            return;
+        }
+        let registry = LanguageModelRegistry::read_global(cx);
+        let Some(model) = registry.default_model() else {
+            return;
+        };
+        let Ok(provider) = registry.provider_for_model(&model) else {
+            return;
+        };
+
+        let mode = self.chat_mode;
+        let mut context: Vec<String> = self
+            .chat_messages
+            .iter()
+            .rev()
+            .take(12)
+            .map(|entry| format!("[{}] {}", entry.sender, entry.text))
+            .collect();
+        context.reverse();
+        let context = context.join("\n");
+        let reference = self.blueprint.to_string();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let reference_section = if reference.is_empty() {
+                "(none yet)".to_string()
+            } else {
+                reference
+            };
+            let user_content = format!(
+                "Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
+                 Current reference doc:\n{reference_section}"
+            );
+            let request = LanguageModelRequest {
+                thread_id: None,
+                prompt_cache_key: None,
+                prompt_id: None,
+                intent: None,
+                messages: vec![
+                    LanguageModelRequestMessage {
+                        role: Role::System,
+                        content: vec![mode.system_prompt().into()],
+                        cache: false,
+                        reasoning_details: None,
+                    },
+                    LanguageModelRequestMessage {
+                        role: Role::User,
+                        content: vec![user_content.into()],
+                        cache: false,
+                        reasoning_details: None,
+                    },
+                ],
+                tools: Vec::new(),
+                tool_choice: None,
+                stop: Vec::new(),
+                temperature: None,
+                thinking_allowed: false,
+                thinking_effort: None,
+                speed: None,
+                compact_at_tokens: None,
+                max_output_tokens: None,
+            };
+
+            let stream = provider.stream_completion_text(&model, request, cx).await;
+            let (content, usage) = match stream {
+                Ok(mut stream) => {
+                    let mut text = String::new();
+                    while let Some(chunk) = stream.stream.next().await {
+                        match chunk {
+                            Ok(chunk) => text.push_str(&chunk),
+                            Err(error) => {
+                                this.update(cx, |panel, cx| {
+                                    panel.ask_ai_task = None;
+                                    panel.push_system_message(
+                                        format!("AI reply failed: {error}").into(),
+                                        cx,
+                                    );
+                                })
+                                .log_err();
+                                return;
+                            }
+                        }
+                    }
+                    let usage = *stream.last_token_usage.lock();
+                    (text, usage)
+                }
+                Err(error) => {
+                    this.update(cx, |panel, cx| {
+                        panel.ask_ai_task = None;
+                        panel.push_system_message(format!("AI reply failed: {error}").into(), cx);
+                    })
+                    .log_err();
+                    return;
+                }
+            };
+
+            this.update(cx, |panel, cx| {
+                panel.ask_ai_task = None;
+                panel.local_usage_tokens += usage.total_tokens();
+                if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
+                    panel.local_usage_cost_usd += cost;
+                }
+                if !content.is_empty() {
+                    panel.push_chat_entry(format!("AI ({})", mode.label()), content.into(), cx);
+                }
+            })
+            .log_err();
+        });
+        self.ask_ai_task = Some(task);
     }
 
     /// Manual "sync now" for whichever file is active. Every open file
@@ -944,6 +1347,91 @@ impl BlueprintPanel {
             .log_err();
         });
         tracked.sync_task = Some(task);
+    }
+
+    /// Debounces outgoing `CursorMoved` broadcasts the same way
+    /// `schedule_auto_sync` debounces edits — a burst of arrow-key presses
+    /// or a drag-select collapses into one wire message after the
+    /// selection goes quiet, not one per intermediate position.
+    fn schedule_cursor_broadcast(&mut self, path: String, cx: &mut Context<Self>) {
+        const CURSOR_BROADCAST_DEBOUNCE: std::time::Duration =
+            std::time::Duration::from_millis(300);
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        let Some(tracked) = self.tracked_files.get_mut(&path) else {
+            return;
+        };
+        let editor = tracked.editor.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(CURSOR_BROADCAST_DEBOUNCE)
+                .await;
+            let row = editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                editor.selections.newest::<text::Point>(&snapshot).head().row
+            });
+            this.update(cx, |panel, cx| {
+                let sender = panel.agent_id.clone();
+                panel.send_wire_message(
+                    BlueprintMessage::CursorMoved { sender, path, row },
+                    cx,
+                );
+            })
+            .log_err();
+        });
+        tracked.cursor_broadcast_task = Some(task);
+    }
+
+    /// Renders `sender`'s live caret as a colored row highlight in `path`'s
+    /// editor — a no-op if we don't have that file open and tracked (the
+    /// highlight exists only where there's an editor to draw it into) or if
+    /// `sender` is this same connection's own echo. Each sender gets a
+    /// distinct, deterministic color from the theme's own collaborator
+    /// palette (`PlayerColors::color_for_participant`, keyed by a hash of
+    /// their connection id) — the same mechanism Zed's native multiplayer
+    /// uses for remote cursors, not a one-off color picked for this feature.
+    fn handle_remote_cursor(&mut self, sender: String, path: String, row: u32, cx: &mut Context<Self>) {
+        if sender == self.agent_id {
+            return;
+        }
+        let Some(tracked) = self.tracked_files.get_mut(&path) else {
+            return;
+        };
+        let editor = tracked.editor.clone();
+        let previous = tracked.remote_cursor_ranges.remove(&sender);
+        let color = remote_cursor_color(&sender);
+
+        let new_range = editor.update(cx, |editor, cx| {
+            if let Some(previous) = previous {
+                editor.remove_highlighted_rows::<RemoteCursorHighlight>(vec![previous], cx);
+            }
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let start_point =
+                snapshot.clip_point(text::Point::new(row, 0), text::Bias::Left);
+            let mut end_point = snapshot
+                .clip_point(start_point + text::Point::new(0, 1), text::Bias::Left);
+            if start_point == end_point {
+                end_point = snapshot
+                    .clip_point(start_point + text::Point::new(1, 0), text::Bias::Left);
+            }
+            let start = snapshot.anchor_before(start_point);
+            let end = snapshot.anchor_after(end_point);
+            editor.highlight_rows::<RemoteCursorHighlight>(
+                start..end,
+                color,
+                RowHighlightOptions {
+                    autoscroll: false,
+                    include_gutter: false,
+                },
+                cx,
+            );
+            start..end
+        });
+
+        if let Some(tracked) = self.tracked_files.get_mut(&path) {
+            tracked.remote_cursor_ranges.insert(sender, new_range);
+        }
     }
 
     /// Diffs `path`'s current editor text against its CRDT mirror and sends
@@ -1362,6 +1850,15 @@ impl BlueprintPanel {
                     self.metrics = metrics;
                     cx.notify();
                 }
+                ServerNotice::CursorMoved { sender, path, row } => {
+                    // Recorded for the Collaborators list's "path : line N"
+                    // display regardless of whether we have that file open
+                    // locally; the in-editor highlight (which does need the
+                    // file open) is handled separately.
+                    self.presence_row.insert(sender.clone(), row);
+                    self.handle_remote_cursor(sender, path, row, cx);
+                    cx.notify();
+                }
                 ServerNotice::LaneWarning {
                     path,
                     editor,
@@ -1422,12 +1919,20 @@ impl BlueprintPanel {
                         Ok(buffer_id) => {
                             let buffer = text::Buffer::new(replica_id, buffer_id, text);
                             let path_for_edits = path.clone();
+                            let path_for_cursor = path.clone();
                             let edited_subscription = cx.subscribe(
                                 &editor,
-                                move |panel: &mut Self, _editor, event, cx| {
-                                    if let EditorEvent::BuffersEdited { .. } = event {
+                                move |panel: &mut Self, _editor, event, cx| match event {
+                                    EditorEvent::BuffersEdited { .. } => {
                                         panel.schedule_auto_sync(path_for_edits.clone(), cx);
                                     }
+                                    EditorEvent::SelectionsChanged { local: true } => {
+                                        panel.schedule_cursor_broadcast(
+                                            path_for_cursor.clone(),
+                                            cx,
+                                        );
+                                    }
+                                    _ => {}
                                 },
                             );
                             self.tracked_files.insert(
@@ -1437,6 +1942,8 @@ impl BlueprintPanel {
                                     editor,
                                     last_synced_at: None,
                                     sync_task: None,
+                                    cursor_broadcast_task: None,
+                                    remote_cursor_ranges: HashMap::new(),
                                     _edited_subscription: edited_subscription,
                                 },
                             );
@@ -1475,6 +1982,13 @@ impl BlueprintPanel {
                         // "don't clobber unsaved local edits" correctly, so
                         // this doesn't have to.
                         self.write_project_file(path.clone(), merged_text, cx);
+                        // A merge is also activity on `path`, independent of
+                        // whether `sender` had already sent a `FileOpen` for
+                        // it — keeps the Editing badge accurate even if they
+                        // reopened a tab that was already tracked.
+                        self.presence.insert(sender.clone(), path.clone());
+                        self.presence_activity
+                            .insert(sender.clone(), std::time::Instant::now());
                         let display_text =
                             format!("{} merged a change into {}.", short_sender(&sender), path);
                         self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
@@ -1487,7 +2001,9 @@ impl BlueprintPanel {
         match serde_json::from_str::<BlueprintMessage>(&text) {
             Ok(BlueprintMessage::FileOpen { sender, path }) => {
                 let display_text = format!("{} opened {}", short_sender(&sender), path);
-                self.presence.insert(sender, path);
+                self.presence.insert(sender.clone(), path);
+                self.presence_activity
+                    .insert(sender, std::time::Instant::now());
                 self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
             }
             Ok(BlueprintMessage::Chat { sender, text }) => {
@@ -1499,7 +2015,8 @@ impl BlueprintPanel {
             // not at all), never by echoing this exact outbound shape back.
             Ok(BlueprintMessage::FileSave { .. })
             | Ok(BlueprintMessage::BufferJoin { .. })
-            | Ok(BlueprintMessage::BufferOp { .. }) => {}
+            | Ok(BlueprintMessage::BufferOp { .. })
+            | Ok(BlueprintMessage::CursorMoved { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
             // into the feed as raw JSON.
             Err(_) => {}
@@ -1631,6 +2148,7 @@ impl BlueprintPanel {
                 let pending = self.session_task.is_some();
                 v_flex()
                     .gap_2()
+                    .child(div().w_full().child(self.session_name_editor.clone()))
                     .child(
                         Button::new("blueprint_create_session", "Create Session")
                             .start_icon(Icon::new(IconName::Plus))
@@ -1687,6 +2205,19 @@ impl BlueprintPanel {
                         )
                     })
                     .child(
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new("Share with the session:").color(Color::Muted))
+                            .child(div().w_full().child(self.share_scope_editor.clone()))
+                            .child(
+                                Button::new("blueprint_share_files", "Share")
+                                    .start_icon(Icon::new(IconName::Share))
+                                    .on_click(cx.listener(|panel, _, _window, cx| {
+                                        panel.share_project_files(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
                         Button::new("blueprint_disconnect", "Disconnect")
                             .start_icon(Icon::new(IconName::Close))
                             .on_click(cx.listener(|panel, _, _window, cx| {
@@ -1738,33 +2269,48 @@ impl BlueprintPanel {
             .p_2()
             .border_b_1()
             .border_color(cx.theme().colors().border)
+            .child(Label::new("Collaborators").color(Color::Muted))
+            .when(self.presence.is_empty(), |this| {
+                this.child(Label::new("No one else here yet.").color(Color::Muted))
+            })
             .when(!self.presence.is_empty(), |this| {
                 // Sorted by user_id — `HashMap` iteration order isn't
                 // stable across renders, which would otherwise make the
-                // list visibly reshuffle itself on every unrelated re-render.
+                // list visibly reshuffle itself on every unrelated
+                // re-render. `start_presence_refresh`'s periodic
+                // `cx.notify()` is what makes the Editing→Idle transition
+                // below actually show up without needing another event.
                 let mut entries: Vec<_> = self.presence.iter().collect();
                 entries.sort_by_key(|(user_id, _)| user_id.as_str());
-                let text = entries
-                    .into_iter()
-                    .map(|(user_id, path)| format!("{} → {path}", short_sender(user_id)))
-                    .collect::<Vec<_>>()
-                    .join("  ·  ");
-                // `truncate()`, not wrapping — this is a one-line presence
-                // strip, and at the panel's default 320px width (see
-                // `default_size`) a handful of peers already fills it; an
-                // ellipsis degrades far better than overflow once there are
-                // more than that. `w_full()` + `min_w(0)` because a flex
-                // child otherwise floors its width at its content's size
-                // (the same reason the session-id row above wraps its
-                // truncated label the same way) — without it, `truncate()`
-                // would have nothing narrower than the text to truncate
-                // against.
-                this.child(
-                    div()
+                this.children(entries.into_iter().map(|(user_id, path)| {
+                    let editing = self
+                        .presence_activity
+                        .get(user_id)
+                        .is_some_and(|last| last.elapsed() < PRESENCE_ACTIVE_WINDOW);
+                    let (status_label, status_color) = if editing {
+                        ("Editing", Color::Success)
+                    } else {
+                        ("Idle", Color::Muted)
+                    };
+                    let location = match self.presence_row.get(user_id) {
+                        // `row` is 0-indexed internally; +1 to show the
+                        // familiar 1-indexed line number.
+                        Some(row) => format!("{path} : line {}", row + 1),
+                        None => path.clone(),
+                    };
+                    h_flex()
+                        .id(SharedString::from(format!("blueprint_collaborator_{user_id}")))
                         .w_full()
-                        .min_w(gpui::px(0.))
-                        .child(Label::new(text).truncate().color(Color::Muted)),
-                )
+                        .gap_2()
+                        .child(Label::new(short_sender(user_id).to_string()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(gpui::px(0.))
+                                .child(Label::new(location).truncate().color(Color::Muted)),
+                        )
+                        .child(Label::new(status_label).color(status_color))
+                }))
             })
             .child(
                 // `flex_wrap` because the panel's default width (320px, see
@@ -1992,20 +2538,42 @@ impl BlueprintPanel {
             .children(self.chat_messages.iter().map(Self::render_chat_entry))
     }
 
-    fn render_chat_composer(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_chat_mode_selector(&self, cx: &Context<Self>) -> impl IntoElement {
         h_flex()
+            .gap_1()
+            .px_2()
+            .pt_2()
+            .children([ChatMode::Ask, ChatMode::Plan, ChatMode::Agent].map(|mode| {
+                Button::new(
+                    SharedString::from(format!("blueprint_chat_mode_{}", mode.label())),
+                    mode.label(),
+                )
+                .toggle_state(self.chat_mode == mode)
+                .on_click(cx.listener(move |panel, _, _window, cx| {
+                    panel.chat_mode = mode;
+                    cx.notify();
+                }))
+            }))
+    }
+
+    fn render_chat_composer(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
             .flex_shrink_0()
-            .p_2()
-            .gap_2()
             .border_t_1()
             .border_color(cx.theme().colors().border)
-            .child(div().flex_1().child(self.chat_input_editor.clone()))
+            .child(self.render_chat_mode_selector(cx))
             .child(
-                Button::new("blueprint_chat_send", "Send").on_click(cx.listener(
-                    |panel, _, window, cx| {
-                        panel.send_chat(window, cx);
-                    },
-                )),
+                h_flex()
+                    .p_2()
+                    .gap_2()
+                    .child(div().flex_1().child(self.chat_input_editor.clone()))
+                    .child(
+                        Button::new("blueprint_chat_send", "Send").on_click(cx.listener(
+                            |panel, _, window, cx| {
+                                panel.send_chat(window, cx);
+                            },
+                        )),
+                    ),
             )
     }
 }
@@ -2033,6 +2601,66 @@ fn short_sender(sender: &str) -> &str {
         .split_once('-')
         .map(|(prefix, _)| prefix)
         .unwrap_or(sender)
+}
+
+/// Marker type for `Editor::highlight_rows`/`remove_highlighted_rows` — a
+/// private, zero-sized tag that namespaces this panel's remote-cursor row
+/// highlights from every other feature using the same generic API (git
+/// blame, the debugger's current line, go-to-line, etc.) on the same editor.
+struct RemoteCursorHighlight;
+
+/// `Editor::highlight_rows` requires `color: fn(&App) -> Hsla` specifically
+/// (not a closure) since it stores and compares the value cheaply, so it
+/// can't capture a runtime per-sender index — hence a fixed table of plain
+/// functions instead of building one closure per sender. Each just forwards
+/// to the theme's own collaborator palette.
+fn remote_cursor_color_0(cx: &App) -> Hsla {
+    cx.theme().players().color_for_participant(0).selection
+}
+fn remote_cursor_color_1(cx: &App) -> Hsla {
+    cx.theme().players().color_for_participant(1).selection
+}
+fn remote_cursor_color_2(cx: &App) -> Hsla {
+    cx.theme().players().color_for_participant(2).selection
+}
+fn remote_cursor_color_3(cx: &App) -> Hsla {
+    cx.theme().players().color_for_participant(3).selection
+}
+fn remote_cursor_color_4(cx: &App) -> Hsla {
+    cx.theme().players().color_for_participant(4).selection
+}
+fn remote_cursor_color_5(cx: &App) -> Hsla {
+    cx.theme().players().color_for_participant(5).selection
+}
+fn remote_cursor_color_6(cx: &App) -> Hsla {
+    cx.theme().players().color_for_participant(6).selection
+}
+fn remote_cursor_color_7(cx: &App) -> Hsla {
+    cx.theme().players().color_for_participant(7).selection
+}
+
+const REMOTE_CURSOR_COLORS: [fn(&App) -> Hsla; 8] = [
+    remote_cursor_color_0,
+    remote_cursor_color_1,
+    remote_cursor_color_2,
+    remote_cursor_color_3,
+    remote_cursor_color_4,
+    remote_cursor_color_5,
+    remote_cursor_color_6,
+    remote_cursor_color_7,
+];
+
+/// Picks a deterministic, distinct color per sender from
+/// `REMOTE_CURSOR_COLORS` by hashing their connection id — the same sender
+/// always lands on the same slot across calls (no participant-index
+/// bookkeeping needed), and different senders are very likely to land on
+/// different slots.
+fn remote_cursor_color(sender: &str) -> fn(&App) -> Hsla {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    sender.hash(&mut hasher);
+    let index = (hasher.finish() as usize) % REMOTE_CURSOR_COLORS.len();
+    REMOTE_CURSOR_COLORS[index]
 }
 
 // `.chars().take(8)` instead of byte-slicing: sender ids are server-generated
@@ -2211,13 +2839,11 @@ fn receive_oauth_callback(server: tiny_http::Server) -> anyhow::Result<AuthResul
     anyhow::bail!("timed out waiting for the browser sign-in to complete")
 }
 
-// The backend requires a non-empty `name` on session creation; the UI doesn't
-// expose a name field, so a fixed placeholder is sent (the session is identified
-// by its server-generated id everywhere else).
 async fn create_and_join_session(
     this: &WeakEntity<BlueprintPanel>,
     cx: &mut AsyncWindowContext,
     token: String,
+    name: String,
 ) -> anyhow::Result<String> {
     #[derive(Deserialize)]
     struct SessionInfo {
@@ -2228,7 +2854,7 @@ async fn create_and_join_session(
         session: SessionInfo,
     }
 
-    let body = serde_json::json!({ "name": "New Session" });
+    let body = serde_json::json!({ "name": name });
     let response: CreateSessionResponse = blueprint_request(
         cx,
         reqwest::Method::POST,
@@ -2418,6 +3044,7 @@ impl Render for BlueprintPanel {
         } else {
             self.render_login_view(cx).into_any_element()
         };
+        let i_mode_on = CollabModeSetting::is_multi_user(cx);
 
         v_flex()
             .key_context("BlueprintPanel")
@@ -2425,6 +3052,26 @@ impl Render for BlueprintPanel {
             .on_action(cx.listener(Self::confirm))
             .size_full()
             .bg(cx.theme().colors().panel_background)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(Label::new("I-mode").color(Color::Muted))
+                    .child(
+                        Button::new(
+                            "blueprint_toggle_i_mode",
+                            if i_mode_on { "On" } else { "Off" },
+                        )
+                        .toggle_state(i_mode_on)
+                        .on_click(cx.listener(|panel, _, _window, cx| {
+                            panel.toggle_i_mode(cx);
+                        })),
+                    ),
+            )
             .child(content)
     }
 }
