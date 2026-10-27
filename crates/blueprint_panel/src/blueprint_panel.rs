@@ -65,7 +65,19 @@ conversation, assign it to whichever participant most recently touched it.\n\n\
 Under 600 words total.\n\n\
 Current participants: {participants}";
 
-actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode]);
+actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode, LogOut]);
+
+/// Mirrors `self.auth`'s logged-in/out status outside the panel entity, so
+/// UI that exists independent of the panel (the title bar's sign-in slot)
+/// can reflect I-mode auth without holding a handle to the panel itself —
+/// the same role `client::Status` plays for Zed's own account in that
+/// same title bar slot.
+#[derive(Clone, Default)]
+pub struct BlueprintAuthGlobal {
+    pub user_id: Option<SharedString>,
+}
+
+impl gpui::Global for BlueprintAuthGlobal {}
 
 const BLUEPRINT_PANEL_KEY: &str = "BlueprintPanel";
 const BLUEPRINT_WS_BASE_URL: &str = "wss://blueprintserver-production.up.railway.app/ws";
@@ -152,7 +164,7 @@ pub fn init(cx: &mut App) {
             let message = if currently_multi_user {
                 "I-mode is now off — back to solo editing."
             } else {
-                "I-mode is now on — open the Reference panel to create or join a session."
+                "I-mode is now on — open the I-Mode panel to create or join a session."
             };
             workspace.show_toast(
                 workspace::Toast::new(
@@ -161,6 +173,11 @@ pub fn init(cx: &mut App) {
                 ),
                 cx,
             );
+        });
+        workspace.register_action(|workspace, _: &LogOut, _window, cx| {
+            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+                panel.update(cx, |panel, cx| panel.log_out(cx));
+            }
         });
     })
     .detach();
@@ -698,6 +715,15 @@ impl BlueprintPanel {
         cx.notify();
     }
 
+    fn set_auth(&mut self, auth: AuthState, cx: &mut Context<Self>) {
+        let user_id = match &auth {
+            AuthState::LoggedIn { user_id, .. } => Some(SharedString::from(user_id.clone())),
+            _ => None,
+        };
+        cx.set_global(BlueprintAuthGlobal { user_id });
+        self.auth = auth;
+    }
+
     fn login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.auth_task.is_some() {
             return;
@@ -720,14 +746,14 @@ impl BlueprintPanel {
                 panel.auth_task = None;
                 match result {
                     Ok(AuthResult { token, user_id }) => {
-                        panel.auth = AuthState::LoggedIn { token, user_id };
+                        panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
                         panel
                             .password_editor
                             .update(cx, |editor, cx| editor.clear(window, cx));
                         panel.push_system_message("Logged in.".into(), cx);
                     }
                     Err(error) => {
-                        panel.auth = AuthState::LoggedOut;
+                        panel.set_auth(AuthState::LoggedOut, cx);
                         panel.auth_error = Some(format!("Login failed: {error}").into());
                         cx.notify();
                     }
@@ -760,14 +786,14 @@ impl BlueprintPanel {
                 panel.auth_task = None;
                 match result {
                     Ok(AuthResult { token, user_id }) => {
-                        panel.auth = AuthState::LoggedIn { token, user_id };
+                        panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
                         panel
                             .password_editor
                             .update(cx, |editor, cx| editor.clear(window, cx));
                         panel.push_system_message("Registered and logged in.".into(), cx);
                     }
                     Err(error) => {
-                        panel.auth = AuthState::LoggedOut;
+                        panel.set_auth(AuthState::LoggedOut, cx);
                         panel.auth_error = Some(format!("Registration failed: {error}").into());
                         cx.notify();
                     }
@@ -795,11 +821,11 @@ impl BlueprintPanel {
                 panel.auth_task = None;
                 match result {
                     Ok(AuthResult { token, user_id }) => {
-                        panel.auth = AuthState::LoggedIn { token, user_id };
+                        panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
                         panel.push_system_message("Logged in.".into(), cx);
                     }
                     Err(error) => {
-                        panel.auth = AuthState::LoggedOut;
+                        panel.set_auth(AuthState::LoggedOut, cx);
                         panel.auth_error = Some(format!("Sign-in failed: {error}").into());
                         cx.notify();
                     }
@@ -814,7 +840,7 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Disconnected {
             self.disconnect(cx);
         }
-        self.auth = AuthState::LoggedOut;
+        self.set_auth(AuthState::LoggedOut, cx);
         self.auth_error = None;
         self.push_system_message("Logged out.".into(), cx);
     }
@@ -3350,11 +3376,11 @@ impl Panel for BlueprintPanel {
     }
 
     fn icon(&self, _window: &Window, _cx: &App) -> Option<IconName> {
-        Some(IconName::Share)
+        Some(IconName::UserGroup)
     }
 
     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-        Some("Reference")
+        Some("I-Mode")
     }
 
     fn toggle_action(&self) -> Box<dyn gpui::Action> {

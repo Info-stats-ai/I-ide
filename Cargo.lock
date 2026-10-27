@@ -18695,6 +18695,7 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "auto_update",
+ "blueprint_panel",
  "call",
  "channel",
  "chrono",
