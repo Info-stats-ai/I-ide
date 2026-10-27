@@ -2354,6 +2354,7 @@ dependencies = [
  "language_model",
  "log",
  "menu",
+ "rpc",
  "serde",
  "serde_json",
  "settings",

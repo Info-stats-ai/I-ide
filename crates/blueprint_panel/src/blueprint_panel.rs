@@ -423,6 +423,7 @@ pub struct BlueprintPanel {
     join_session_editor: Entity<Editor>,
     session_name_editor: Entity<Editor>,
     share_scope_editor: Entity<Editor>,
+    invite_email_editor: Entity<Editor>,
     chat_input_editor: Entity<Editor>,
     feed: Vec<FeedEntry>,
     chat_messages: Vec<ChatEntry>,
@@ -550,6 +551,12 @@ impl BlueprintPanel {
                 editor
             });
 
+            let invite_email_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Invite by email…", window, cx);
+                editor
+            });
+
             let chat_input_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("Message the team…", window, cx);
@@ -605,6 +612,7 @@ impl BlueprintPanel {
                 join_session_editor,
                 session_name_editor,
                 share_scope_editor,
+                invite_email_editor,
                 chat_input_editor,
                 feed: Vec::new(),
                 chat_messages: Vec::new(),
@@ -1072,6 +1080,57 @@ impl BlueprintPanel {
             .log_err();
         })
         .detach();
+    }
+
+    /// Emails the typed address an invite to the current session —
+    /// `blueprint-server`'s `/sessions/{id}/invite`, which sends the
+    /// session id and plain join instructions, not a one-click deep link
+    /// (no OS-level URL scheme is registered for this app). Any connected
+    /// member can invite, same authority they already have by just handing
+    /// the session id to someone directly.
+    fn send_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            self.push_system_message("Log in before inviting someone.".into(), cx);
+            return;
+        };
+        let Some(session_id) = self.current_session_id.clone().map(|id| id.to_string()) else {
+            self.push_system_message("Join or create a session before inviting someone.".into(), cx);
+            return;
+        };
+        let email = self.invite_email_editor.read(cx).text(cx).trim().to_string();
+        if email.is_empty() {
+            self.push_system_message("Enter an email address to invite.".into(), cx);
+            return;
+        }
+        self.invite_email_editor
+            .update(cx, |editor, cx| editor.clear(window, cx));
+        self.push_system_message(format!("Inviting {email}…").into(), cx);
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            #[derive(Deserialize)]
+            struct InviteResponse {
+                #[allow(dead_code)]
+                ok: bool,
+            }
+            let body = serde_json::json!({ "email": email });
+            let result: anyhow::Result<InviteResponse> = blueprint_request(
+                cx,
+                reqwest::Method::POST,
+                format!("/sessions/{session_id}/invite"),
+                Some(token),
+                Some(body),
+            )
+            .await;
+            let message = match result {
+                Ok(_) => "Invite sent.".to_string(),
+                Err(error) => format!("Failed to send invite: {error}"),
+            };
+            this.update(cx, |panel, cx| {
+                panel.push_system_message(message.into(), cx);
+            })
+            .log_err();
+        });
+        task.detach();
     }
 
     fn open_websocket(
@@ -2303,6 +2362,23 @@ impl BlueprintPanel {
                     .child(
                         v_flex()
                             .gap_1()
+                            .child(Label::new("Invite by email:").color(Color::Muted))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().flex_1().child(self.invite_email_editor.clone()))
+                                    .child(
+                                        Button::new("blueprint_send_invite", "Invite").on_click(
+                                            cx.listener(|panel, _, window, cx| {
+                                                panel.send_invite(window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
                             .child(Label::new("Share with the session:").color(Color::Muted))
                             .child(div().w_full().child(self.share_scope_editor.clone()))
                             .child(
@@ -2865,40 +2941,25 @@ async fn request_token(
 }
 
 /// Opens the user's real browser to blueprint-server's
-/// `/auth/{provider}?redirect_port=PORT` and waits on a one-shot local HTTP
-/// listener bound to `PORT` for the resulting redirect — the same
-/// desktop-loopback OAuth pattern `client::Client::authenticate_with_browser`
-/// already uses for Zed's own collab sign-in (`crates/client/src/client.rs`),
-/// just against this server's `/auth/{provider}` instead of Zed's own
-/// `/native_app_signin`.
+/// `/auth/{provider}?redirect_port=PORT&public_key=...` and waits on a
+/// one-shot local HTTP listener bound to `PORT` for the resulting
+/// redirect — the same desktop-loopback OAuth pattern
+/// `client::Client::authenticate_with_browser` already uses for Zed's own
+/// collab sign-in (`crates/client/src/client.rs`), just against this
+/// server's `/auth/{provider}` instead of Zed's own `/native_app_signin`.
 ///
-/// Known gap versus that pattern, not just "plaintext transit": this
-/// accepts whatever request lands on the bound port first, with nothing
-/// proving it actually came from blueprint-server's redirect rather than
-/// another local process that noticed the freshly-opened port and raced to
-/// connect first with a forged `?token=...&user_id=...` — a local
-/// impersonation risk, not a network one (blueprint-server's own CSRF
-/// `state` check already stops a remote attacker from driving the OAuth
-/// exchange itself).
-///
-/// Zed's own flow (`client.rs`) closes exactly this gap with an asymmetric
-/// keypair (`rpc::auth::keypair`): the client sends only the public key in
-/// the initial redirect, the server encrypts the real secret with it, and a
-/// local attacker racing the connection can't produce anything that
-/// decrypts to something valid. Checked whether that same mechanism drops
-/// in here and it doesn't, cleanly: `rpc::auth`'s RSA-2048/OAEP-SHA256 has a
-/// ~190-byte plaintext ceiling, and Zed's own flow stays under it by only
-/// ever encrypting a short `random_token()` (64 chars) — never a JWT. This
-/// server's actual JWT (`sub` + `exp`, HS256) lands close to that ceiling
-/// today (~170 chars) but isn't guaranteed to stay under it (one more
-/// claim added later and `encrypt_string` starts failing silently-ish, as a
-/// login error with no obvious cause). Encrypting it anyway, right at that
-/// margin, would trade a known, documented gap for an unknown, latent one —
-/// worse, not better. A real fix needs either hybrid encryption (RSA-wrap a
-/// random AES key, encrypt the JWT with that) or switching this server to
-/// issue a short opaque session token instead of a JWT for this path
-/// specifically. Not attempted tonight for exactly that reason — it's a
-/// coordinated protocol change on both ends, not a safe one-file patch.
+/// Closes the local-impersonation gap this used to have (a local process
+/// racing to bind/connect to the loopback port first could hand this a
+/// forged `?token=...&user_id=...` of its own choosing) with the same
+/// asymmetric-keypair mechanism Zed's own flow uses, via the same
+/// `rpc::auth` code: generate a keypair here, send only the public half in
+/// the redirect, and the server encrypts a short-lived single-use opaque
+/// code with it — never the JWT directly, sidestepping `rpc::auth`'s
+/// ~190-byte RSA plaintext ceiling, which a JWT isn't safely guaranteed to
+/// stay under (see `blueprint-server`'s `oauth.rs` doc comment for the
+/// full reasoning and why it's two hops, not one). Only ciphertext ever
+/// crosses the racy loopback channel; the real token only ever travels
+/// over the ordinary authenticated `POST /auth/exchange` call below.
 async fn authenticate_with_browser(
     cx: &mut AsyncWindowContext,
     provider: &'static str,
@@ -2911,21 +2972,78 @@ async fn authenticate_with_browser(
         .context("oauth callback server not bound to a tcp address")?
         .port();
 
-    let base_url = blueprint_http_base_url();
-    let start_url = format!("{base_url}/auth/{provider}?redirect_port={port}");
-    cx.update(|_window, cx| cx.open_url(&start_url))?;
+    let (public_key, private_key) =
+        rpc::auth::keypair().context("failed to generate oauth keypair")?;
+    let public_key_str =
+        String::try_from(public_key).context("failed to serialize oauth public key")?;
 
-    Tokio::spawn_result(cx, async move { tokio::task::spawn_blocking(move || receive_oauth_callback(server)).await? })
-        .await
+    let base_url = blueprint_http_base_url();
+    let mut start_url = Url::parse(&format!("{base_url}/auth/{provider}"))
+        .context("failed to build oauth start url")?;
+    start_url
+        .query_pairs_mut()
+        .append_pair("redirect_port", &port.to_string())
+        .append_pair("public_key", &public_key_str);
+    cx.update(|_window, cx| cx.open_url(start_url.as_str()))?;
+
+    let raw = Tokio::spawn_result(cx, async move {
+        tokio::task::spawn_blocking(move || receive_oauth_callback(server)).await?
+    })
+    .await?;
+
+    if let Some(error) = raw.error {
+        anyhow::bail!("sign-in failed: {error}");
+    }
+    // The only path this client actually sends: `public_key` was always
+    // set above, so `callback` always takes the encrypted branch. The
+    // plaintext `token`/`user_id` branch only exists server-side for a
+    // caller that omits `public_key` — never this one — so it's not
+    // handled here at all; an encrypted_code-less, error-less response is
+    // just malformed.
+    let encrypted_code = raw
+        .encrypted_code
+        .ok_or_else(|| anyhow::anyhow!("oauth callback had no encrypted_code"))?;
+    let code = private_key
+        .decrypt_string(&encrypted_code)
+        .context("failed to decrypt oauth exchange code")?;
+
+    #[derive(Deserialize)]
+    struct ExchangeResponse {
+        token: String,
+        user_id: String,
+    }
+    let body = serde_json::json!({ "code": code });
+    let response: ExchangeResponse = blueprint_request(
+        cx,
+        reqwest::Method::POST,
+        "/auth/exchange".to_string(),
+        None,
+        Some(body),
+    )
+    .await?;
+    Ok(AuthResult {
+        token: response.token,
+        user_id: response.user_id,
+    })
+}
+
+/// What actually landed on the loopback port, before any decryption or
+/// interpretation — kept separate from `AuthResult` since the blocking
+/// `recv_timeout` loop that produces this has no access to the private key
+/// (or an async context to call `/auth/exchange`), both of which only
+/// exist back in `authenticate_with_browser`.
+struct RawOAuthCallback {
+    encrypted_code: Option<String>,
+    error: Option<String>,
 }
 
 /// Blocks waiting for exactly one HTTP request on `server` — the browser's
 /// redirect back from blueprint-server's OAuth callback — parses
-/// `token`/`user_id`/`error` out of its query string, responds with a page
+/// `encrypted_code`/`error` out of its query string, responds with a page
 /// telling the person to close the tab, and returns. Must run inside
 /// `tokio::task::spawn_blocking` rather than directly in an async task,
 /// since `tiny_http::Server::recv_timeout` blocks the calling thread.
-fn receive_oauth_callback(server: tiny_http::Server) -> anyhow::Result<AuthResult> {
+fn receive_oauth_callback(server: tiny_http::Server) -> anyhow::Result<RawOAuthCallback> {
     // ~10 minutes at 1s/poll — generous for a human to switch to their
     // browser and complete a login, not a hard protocol requirement.
     for _ in 0..600 {
@@ -2935,13 +3053,11 @@ fn receive_oauth_callback(server: tiny_http::Server) -> anyhow::Result<AuthResul
         let target = format!("http://localhost{}", request.url());
         let parsed = Url::parse(&target).context("failed to parse oauth callback url")?;
 
-        let mut token = None;
-        let mut user_id = None;
+        let mut encrypted_code = None;
         let mut error = None;
         for (key, value) in parsed.query_pairs() {
             match key.as_ref() {
-                "token" => token = Some(value.into_owned()),
-                "user_id" => user_id = Some(value.into_owned()),
+                "encrypted_code" => encrypted_code = Some(value.into_owned()),
                 "error" => error = Some(value.into_owned()),
                 _ => {}
             }
@@ -2953,12 +3069,7 @@ fn receive_oauth_callback(server: tiny_http::Server) -> anyhow::Result<AuthResul
         let response = tiny_http::Response::from_string(body).with_header(content_type);
         request.respond(response).context("failed to respond to oauth callback")?;
 
-        if let Some(error) = error {
-            anyhow::bail!("sign-in failed: {error}");
-        }
-        let token = token.ok_or_else(|| anyhow::anyhow!("oauth callback had no token"))?;
-        let user_id = user_id.ok_or_else(|| anyhow::anyhow!("oauth callback had no user_id"))?;
-        return Ok(AuthResult { token, user_id });
+        return Ok(RawOAuthCallback { encrypted_code, error });
     }
     anyhow::bail!("timed out waiting for the browser sign-in to complete")
 }
@@ -3252,5 +3363,80 @@ impl Panel for BlueprintPanel {
 
     fn activation_priority(&self) -> u32 {
         100
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_sender_truncates_at_first_dash() {
+        assert_eq!(short_sender("alice-a1b2c3"), "alice");
+        assert_eq!(short_sender("no-dashes-here"), "no");
+    }
+
+    #[test]
+    fn short_sender_returns_whole_string_without_a_dash() {
+        assert_eq!(short_sender("agent123"), "agent123");
+        assert_eq!(short_sender(""), "");
+    }
+
+    #[test]
+    fn remote_cursor_color_is_deterministic_per_sender() {
+        // Same sender must land on the exact same color every call — a
+        // peer's highlight shouldn't change shade on every re-render just
+        // because the hash was recomputed.
+        let a1 = remote_cursor_color("agent-aaaa");
+        let a2 = remote_cursor_color("agent-aaaa");
+        assert!(
+            std::ptr::fn_addr_eq(a1, a2),
+            "same sender produced two different color functions"
+        );
+    }
+
+    #[test]
+    fn remote_cursor_color_distinguishes_most_senders() {
+        // Not a strict guarantee (8 slots, pigeonhole collisions are
+        // possible) but a spot-check that distinct senders aren't all
+        // silently collapsing onto a single slot, which would defeat the
+        // whole point of per-peer colors.
+        let colors: std::collections::HashSet<usize> = (0..8)
+            .map(|i| {
+                let f = remote_cursor_color(&format!("agent-{i}"));
+                REMOTE_CURSOR_COLORS
+                    .iter()
+                    .position(|candidate| std::ptr::fn_addr_eq(*candidate, f))
+                    .expect("remote_cursor_color must return one of REMOTE_CURSOR_COLORS")
+            })
+            .collect();
+        assert!(
+            colors.len() > 1,
+            "8 distinct senders all landed on the same color slot"
+        );
+    }
+
+    #[test]
+    fn chat_mode_labels_and_prompts_are_distinct_per_mode() {
+        let modes = [ChatMode::Ask, ChatMode::Plan, ChatMode::Agent];
+        let labels: std::collections::HashSet<&str> = modes.iter().map(|m| m.label()).collect();
+        assert_eq!(labels.len(), modes.len(), "chat mode labels must be distinct");
+
+        let prompts: std::collections::HashSet<&str> =
+            modes.iter().map(|m| m.system_prompt()).collect();
+        assert_eq!(
+            prompts.len(),
+            modes.len(),
+            "chat mode system prompts must be distinct"
+        );
+        for mode in modes {
+            assert!(!mode.label().is_empty());
+            assert!(!mode.system_prompt().is_empty());
+        }
+    }
+
+    #[test]
+    fn chat_mode_defaults_to_ask() {
+        assert_eq!(ChatMode::default(), ChatMode::Ask);
     }
 }
