@@ -936,6 +936,26 @@ impl BlueprintPanel {
             .join("\n")
     }
 
+    /// Whatever plan is currently awaiting approval, if any — folded into
+    /// the agent's prompts alongside `live_activity_summary` and
+    /// `tracked_files_context` so it doesn't propose something that
+    /// duplicates or contradicts a plan a human hasn't acted on yet.
+    /// Deliberately not including `SessionMetrics` (merge/divergence/
+    /// lane-warning counts) here: those are numeric health stats for
+    /// humans to glance at, not content an LLM has anything useful to say
+    /// about in prose — unlike this, which is an actual pending proposal.
+    fn pending_plan_summary(&self) -> String {
+        match &self.pending_plan {
+            Some(plan) => format!(
+                "A {} plan from {} is awaiting approval:\n{}",
+                plan.kind,
+                short_sender(&plan.author_id),
+                plan.content
+            ),
+            None => "(none)".to_string(),
+        }
+    }
+
     /// All of `tracked_files`' content (every file this client has synced
     /// into the session, not just whichever one happens to be focused) —
     /// `generate_reference` used to only ever see the single active
@@ -1399,6 +1419,7 @@ impl BlueprintPanel {
         let context = context.join("\n");
         let reference = self.blueprint.to_string();
         let live_activity = self.live_activity_summary();
+        let pending_plan = self.pending_plan_summary();
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let reference_section = if reference.is_empty() {
@@ -1409,7 +1430,8 @@ impl BlueprintPanel {
             let user_content = format!(
                 "Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
                  Current reference doc:\n{reference_section}\n\n\
-                 Who's working on what right now:\n{live_activity}"
+                 Who's working on what right now:\n{live_activity}\n\n\
+                 Pending plan awaiting approval:\n{pending_plan}"
             );
             let request = LanguageModelRequest {
                 thread_id: None,
@@ -1777,6 +1799,7 @@ impl BlueprintPanel {
         let is_owner = self.is_owner;
         let reasoning_effort = self.reasoning_effort;
         let live_activity = self.live_activity_summary();
+        let pending_plan = self.pending_plan_summary();
         self.push_system_message("Generating reference…".into(), cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -1798,7 +1821,8 @@ impl BlueprintPanel {
                         content: vec![
                             format!(
                                 "Recent conversation:\n{chat_context}\n\nSynced files:\n{file_context}\n\n\
-                                 Who's working on what right now:\n{live_activity}"
+                                 Who's working on what right now:\n{live_activity}\n\n\
+                                 Pending plan awaiting approval:\n{pending_plan}"
                             )
                             .into(),
                         ],
