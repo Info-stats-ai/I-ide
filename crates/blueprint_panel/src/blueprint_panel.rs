@@ -17,7 +17,7 @@ use gpui::{
 use gpui_tokio::Tokio;
 use language_model::{
     LanguageModel, LanguageModelCostInfo, LanguageModelRegistry, LanguageModelRequest,
-    LanguageModelRequestMessage, Role, TokenUsage,
+    LanguageModelRequestMessage, ReasoningEffort, Role, TokenUsage,
 };
 use menu::Confirm;
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use theme::ActiveTheme as _;
 use tokio::net::TcpStream;
 use ui::{
     Color, ContextMenu, CopyButton, Icon, IconName, Label, LabelCommon, PopoverMenu,
-    PopoverMenuHandle, h_flex, prelude::*, v_flex,
+    PopoverMenuHandle, Tooltip, h_flex, prelude::*, v_flex,
 };
 use url::Url;
 use util::ResultExt;
@@ -459,6 +459,10 @@ pub struct BlueprintPanel {
     // back to `LanguageModelRegistry::default_model` when this is unset.
     selected_model: Option<LanguageModel>,
     model_picker_handle: PopoverMenuHandle<ContextMenu>,
+    // `None` means "let the provider pick," same as `selected_model` means
+    // "use the registry default" — an override, not a requirement.
+    reasoning_effort: Option<ReasoningEffort>,
+    reasoning_effort_picker_handle: PopoverMenuHandle<ContextMenu>,
     ask_ai_task: Option<Task<()>>,
     blueprint: SharedString,
     connection: ConnectionState,
@@ -655,6 +659,8 @@ impl BlueprintPanel {
                 chat_mode: ChatMode::default(),
                 selected_model: None,
                 model_picker_handle: PopoverMenuHandle::default(),
+                reasoning_effort: None,
+                reasoning_effort_picker_handle: PopoverMenuHandle::default(),
                 ask_ai_task: None,
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
@@ -1312,6 +1318,7 @@ impl BlueprintPanel {
         };
 
         let mode = self.chat_mode;
+        let reasoning_effort = self.reasoning_effort;
         let mut context: Vec<String> = self
             .chat_messages
             .iter()
@@ -1356,8 +1363,8 @@ impl BlueprintPanel {
                 tool_choice: None,
                 stop: Vec::new(),
                 temperature: None,
-                thinking_allowed: false,
-                thinking_effort: None,
+                thinking_allowed: reasoning_effort.is_some(),
+                thinking_effort: reasoning_effort.map(|effort| effort.value().to_string()),
                 speed: None,
                 compact_at_tokens: None,
                 max_output_tokens: None,
@@ -1707,6 +1714,7 @@ impl BlueprintPanel {
             .unwrap_or_else(|| "(no file open)".to_string());
 
         let is_owner = self.is_owner;
+        let reasoning_effort = self.reasoning_effort;
         self.push_system_message("Generating reference…".into(), cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -1737,8 +1745,8 @@ impl BlueprintPanel {
                 tool_choice: None,
                 stop: Vec::new(),
                 temperature: None,
-                thinking_allowed: false,
-                thinking_effort: None,
+                thinking_allowed: reasoning_effort.is_some(),
+                thinking_effort: reasoning_effort.map(|effort| effort.value().to_string()),
                 speed: None,
                 compact_at_tokens: None,
                 max_output_tokens: None,
@@ -2856,11 +2864,24 @@ impl BlueprintPanel {
             .children(self.chat_messages.iter().map(Self::render_chat_entry))
     }
 
-    fn render_chat_mode_selector(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// Top utility row, above the input box — currently just the
+    /// reasoning-effort picker, mirroring the left Agent panel's own
+    /// top-row placement for the same control.
+    fn render_composer_utility_row(&self, cx: &Context<Self>) -> impl IntoElement {
         h_flex()
             .gap_1()
             .px_2()
             .pt_2()
+            .child(self.render_reasoning_effort_picker(cx))
+    }
+
+    /// Bottom row — mode (Ask/Plan/Agent) on the left, model picker and
+    /// send button on the right.
+    fn render_chat_mode_selector(&self, cx: &Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
             .justify_between()
             .child(
                 h_flex().gap_1().children(
@@ -2877,7 +2898,68 @@ impl BlueprintPanel {
                     }),
                 ),
             )
-            .child(self.render_model_picker(cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(self.render_model_picker(cx))
+                    .child(
+                        IconButton::new("blueprint_chat_send", IconName::Send)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Send"))
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.send_chat(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    /// Picks the reasoning effort passed as `thinking_effort` on both
+    /// `ask_ai` and `generate_reference`'s requests — `None` ("Default")
+    /// means let the provider decide, same as not setting it at all.
+    fn render_reasoning_effort_picker(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current_label = self
+            .reasoning_effort
+            .map(|effort| effort.label())
+            .unwrap_or("Default");
+
+        let weak_panel = cx.entity().downgrade();
+        PopoverMenu::new("blueprint_reasoning_effort_picker")
+            .trigger(
+                Button::new("blueprint_reasoning_effort_trigger", current_label)
+                    .start_icon(Icon::new(IconName::ThinkingMode).size(IconSize::Small))
+                    .label_size(LabelSize::Small)
+                    .tab_index(0isize),
+            )
+            .anchor(gpui::Anchor::BottomLeft)
+            .with_handle(self.reasoning_effort_picker_handle.clone())
+            .menu(move |window, cx| {
+                let weak_panel = weak_panel.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+                    menu = menu.entry("Default", None, {
+                        let weak_panel = weak_panel.clone();
+                        move |_window, cx| {
+                            weak_panel
+                                .update(cx, |panel, cx| {
+                                    panel.reasoning_effort = None;
+                                    cx.notify();
+                                })
+                                .ok();
+                        }
+                    });
+                    for effort in ReasoningEffort::OPENAI_COMPATIBLE_SELECTABLE {
+                        let weak_panel = weak_panel.clone();
+                        menu = menu.entry(effort.label(), None, move |_window, cx| {
+                            weak_panel
+                                .update(cx, |panel, cx| {
+                                    panel.reasoning_effort = Some(effort);
+                                    cx.notify();
+                                })
+                                .ok();
+                        });
+                    }
+                    menu
+                }))
+            })
     }
 
     /// Picks which model `ask_ai`/`generate_reference` use — an override
@@ -2937,19 +3019,19 @@ impl BlueprintPanel {
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().colors().border)
-            .child(self.render_chat_mode_selector(cx))
+            .child(self.render_composer_utility_row(cx))
             .child(
-                h_flex()
-                    .p_2()
-                    .gap_2()
-                    .child(div().flex_1().child(self.chat_input_editor.clone()))
-                    .child(
-                        Button::new("blueprint_chat_send", "Send").on_click(cx.listener(
-                            |panel, _, window, cx| {
-                                panel.send_chat(window, cx);
-                            },
-                        )),
-                    ),
+                div()
+                    .px_2()
+                    .pt_1()
+                    .pb_2()
+                    .child(self.chat_input_editor.clone()),
+            )
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(self.render_chat_mode_selector(cx)),
             )
     }
 }
