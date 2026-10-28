@@ -449,6 +449,11 @@ pub struct BlueprintPanel {
     blueprint: SharedString,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
+    // Only known client-side for whoever *created* the session (we already
+    // have the name they typed, before the server round-trip) — joining a
+    // session doesn't currently get the name back from the server, so this
+    // stays `None` for joiners and the UI falls back to the id for them.
+    current_session_name: Option<SharedString>,
     // True only for whoever created the current session (the `create_session`
     // caller) — never set by `join_session`. This is the client-side half of
     // the server's owner-authority model: it decides whether
@@ -638,6 +643,7 @@ impl BlueprintPanel {
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
+                current_session_name: None,
                 is_owner: false,
                 has_leader: true,
                 leader_id: None,
@@ -850,6 +856,7 @@ impl BlueprintPanel {
         self.outgoing.take();
         self.connection = ConnectionState::Disconnected;
         self.current_session_id = None;
+        self.current_session_name = None;
         self.is_owner = false;
         // A reconnect re-joins fresh: the server keeps this user's replica id
         // stable, but the local buffers need re-seeding from whatever the
@@ -907,6 +914,7 @@ impl BlueprintPanel {
         };
         let name = self.session_name_editor.read(cx).text(cx).trim().to_string();
         let name = if name.is_empty() { "New Session".to_string() } else { name };
+        let display_name = name.clone();
         let has_leader = self.leader_mode_choice;
 
         self.push_system_message("Creating session…".into(), cx);
@@ -918,6 +926,7 @@ impl BlueprintPanel {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
                         panel.current_session_id = Some(session_id.clone().into());
+                        panel.current_session_name = Some(display_name.into());
                         // Whoever's `create_session` call this is becomes the
                         // session owner server-side too (see
                         // blueprint-server's `create_session` handler) — this
@@ -927,10 +936,6 @@ impl BlueprintPanel {
                         // own UI reflects their choice without waiting on
                         // the Snapshot that confirms it right after.
                         panel.has_leader = has_leader;
-                        panel.push_system_message(
-                            format!("Joined session {session_id}.").into(),
-                            cx,
-                        );
                         panel.open_websocket(session_id, token, window, cx);
                     })
                     .log_err();
@@ -969,7 +974,10 @@ impl BlueprintPanel {
             return;
         }
 
-        self.push_system_message(format!("Joining session {session_id}…").into(), cx);
+        self.push_system_message(
+            format!("Joining session {}…", short_sender(&session_id)).into(),
+            cx,
+        );
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = join_session_request(cx, token.clone(), &session_id).await;
@@ -981,10 +989,10 @@ impl BlueprintPanel {
                         // Joining (as opposed to creating) a session never
                         // grants ownership — see `create_session`.
                         panel.is_owner = false;
-                        panel.push_system_message(
-                            format!("Joined session {session_id}.").into(),
-                            cx,
-                        );
+                        // No separate "Joined session X." line here — the
+                        // "Connected to session X." message from
+                        // `open_websocket` lands immediately after and
+                        // would otherwise just repeat the same thing.
                         panel.open_websocket(session_id, token, window, cx);
                     })
                     .log_err();
@@ -1171,7 +1179,10 @@ impl BlueprintPanel {
         }
 
         self.connection = ConnectionState::Connecting;
-        self.push_system_message(format!("Connecting to session {session_id}…").into(), cx);
+        // No separate "Connecting…" line — `create_session`/`join_session`
+        // already posted a starting message, and the "Connected to session
+        // X." message below lands within moments; a third line in between
+        // was just noise.
         self.start_presence_refresh(cx);
 
         let agent_id = self.agent_id.clone();
@@ -1621,7 +1632,8 @@ impl BlueprintPanel {
         let registry = LanguageModelRegistry::read_global(cx);
         let Some(model) = registry.default_model() else {
             self.push_system_message(
-                "No AI model configured — set one up in Agent Settings before generating a reference."
+                "No AI model configured — set one up in Agent Settings, or type \"@agent blueprint\" \
+                 in chat instead (uses the session's shared key, no local setup needed)."
                     .into(),
                 cx,
             );
@@ -2367,17 +2379,34 @@ impl BlueprintPanel {
                 v_flex()
                     .gap_2()
                     .when_some(self.current_session_id.clone(), |this, session_id| {
+                        // The raw id is still here (and copyable) for the
+                        // rare manual-join case, but it's no longer the
+                        // headline: the session name the creator typed is
+                        // what should stay visible day to day, and sharing
+                        // access is meant to go through "Invite by email"
+                        // below, not reading this id aloud or pasting it
+                        // somewhere by hand.
+                        let title = self
+                            .current_session_name
+                            .clone()
+                            .unwrap_or_else(|| session_id.clone());
                         this.child(
                             v_flex()
                                 .gap_1()
                                 .child(Label::new("Session:").color(Color::Muted))
+                                .child(Label::new(title).truncate_middle())
                                 .child(
                                     h_flex()
                                         .w_full()
                                         .gap_2()
-                                        .child(div().flex_1().min_w(gpui::px(0.)).child(
-                                            Label::new(session_id.clone()).truncate_middle(),
-                                        ))
+                                        .child(
+                                            div().flex_1().min_w(gpui::px(0.)).child(
+                                                Label::new(session_id.clone())
+                                                    .truncate_middle()
+                                                    .color(Color::Muted)
+                                                    .size(LabelSize::Small),
+                                            ),
+                                        )
                                         .child(CopyButton::new(
                                             "blueprint_copy_session_id",
                                             session_id,
@@ -2722,6 +2751,18 @@ impl BlueprintPanel {
                             }),
                         ))
                     }),
+            )
+            .child(
+                // "Generate Reference" uses your own locally-configured AI
+                // model (BYOK) so it never costs the session owner anything
+                // server-side. No local model configured? "@agent blueprint"
+                // in chat does the same thing using the session's shared
+                // key instead — no local setup needed.
+                Label::new(
+                    "No local AI model set up? Type \"@agent blueprint\" in chat instead — it uses the session's shared key, no setup needed.",
+                )
+                .color(Color::Muted)
+                .size(LabelSize::Small),
             )
             .child(
                 div()
@@ -3268,7 +3309,10 @@ async fn run_blueprint_connection(
     this.update_in(cx, |panel, _window, cx| {
         panel.connection = ConnectionState::Connected;
         panel.outgoing = Some(outgoing_tx);
-        panel.push_system_message(format!("Connected to session {session_id}.").into(), cx);
+        panel.push_system_message(
+            format!("Connected to session {}.", short_sender(&session_id)).into(),
+            cx,
+        );
         panel.track_all_open_files(cx);
     })?;
 
