@@ -252,6 +252,12 @@ enum ServerNotice {
         has_leader: bool,
         #[serde(default)]
         leader_id: Option<String>,
+        // The session's name, from the server's own record — the only way
+        // a *joiner* (as opposed to whoever created it) learns the name at
+        // all, since the create/join HTTP responses don't carry it back to
+        // every caller. Empty string if somehow missing server-side.
+        #[serde(default)]
+        name: String,
     },
     PeerJoined {
         user_id: String,
@@ -1951,9 +1957,16 @@ impl BlueprintPanel {
                     metrics,
                     has_leader,
                     leader_id,
+                    name,
                 } => {
                     self.has_leader = has_leader;
                     self.leader_id = leader_id;
+                    // Authoritative from the server, so this also corrects
+                    // a creator's own locally-typed name if it somehow
+                    // drifted, not just fills it in for joiners.
+                    if !name.is_empty() {
+                        self.current_session_name = Some(name.into());
+                    }
                     self.write_reference_file(blueprint.clone(), cx);
                     self.blueprint = blueprint.into();
                     let count = peers.len().max(1);
@@ -2435,6 +2448,18 @@ impl BlueprintPanel {
                         v_flex()
                             .gap_1()
                             .child(Label::new("Share with the session:").color(Color::Muted))
+                            .child(
+                                // Files you open sync live on their own —
+                                // this is only for pushing files nobody's
+                                // opened yet, e.g. so a new peer sees the
+                                // whole codebase immediately instead of
+                                // waiting for someone to open each file.
+                                Label::new(
+                                    "Only needed to pre-seed files nobody's opened yet — files you open sync automatically.",
+                                )
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                            )
                             .child(div().w_full().child(self.share_scope_editor.clone()))
                             .child(
                                 Button::new("blueprint_share_files", "Share")
