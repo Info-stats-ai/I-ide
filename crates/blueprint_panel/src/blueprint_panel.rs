@@ -899,6 +899,37 @@ impl BlueprintPanel {
         self.push_system_message("Disconnected.".into(), cx);
     }
 
+    /// A snapshot of "who's working on what file right now," in the same
+    /// shape `render_collaborators` shows humans — folded into `ask_ai`'s
+    /// and `generate_reference`'s prompts so the agent's answers can
+    /// account for live activity (e.g. not suggesting changes to a file
+    /// someone's actively editing), not just the chat transcript.
+    fn live_activity_summary(&self) -> String {
+        if self.presence.is_empty() {
+            return "(no one else currently active)".to_string();
+        }
+        let mut entries: Vec<_> = self.presence.iter().collect();
+        entries.sort_by_key(|(user_id, _)| user_id.as_str());
+        entries
+            .into_iter()
+            .map(|(user_id, path)| {
+                let editing = self
+                    .presence_activity
+                    .get(user_id)
+                    .is_some_and(|last| last.elapsed() < PRESENCE_ACTIVE_WINDOW);
+                let status = if editing { "editing" } else { "idle" };
+                let location = match self.presence_row.get(user_id) {
+                    // 0-indexed internally; +1 to match the 1-indexed line
+                    // numbers `render_collaborators` shows humans.
+                    Some(row) => format!("{path}:{}", row + 1),
+                    None => path.clone(),
+                };
+                format!("{} — {location} ({status})", short_sender(user_id))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Re-notifies every few seconds so `render_collaborators`'
     /// Editing/Idle badges actually decay once `PRESENCE_ACTIVE_WINDOW`
     /// elapses, instead of only updating on the next unrelated event
@@ -1329,6 +1360,7 @@ impl BlueprintPanel {
         context.reverse();
         let context = context.join("\n");
         let reference = self.blueprint.to_string();
+        let live_activity = self.live_activity_summary();
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let reference_section = if reference.is_empty() {
@@ -1338,7 +1370,8 @@ impl BlueprintPanel {
             };
             let user_content = format!(
                 "Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
-                 Current reference doc:\n{reference_section}"
+                 Current reference doc:\n{reference_section}\n\n\
+                 Who's working on what right now:\n{live_activity}"
             );
             let request = LanguageModelRequest {
                 thread_id: None,
@@ -1715,6 +1748,7 @@ impl BlueprintPanel {
 
         let is_owner = self.is_owner;
         let reasoning_effort = self.reasoning_effort;
+        let live_activity = self.live_activity_summary();
         self.push_system_message("Generating reference…".into(), cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -1734,8 +1768,11 @@ impl BlueprintPanel {
                     LanguageModelRequestMessage {
                         role: Role::User,
                         content: vec![
-                            format!("Recent conversation:\n{chat_context}\n\nActive file:\n{file_context}")
-                                .into(),
+                            format!(
+                                "Recent conversation:\n{chat_context}\n\nActive file:\n{file_context}\n\n\
+                                 Who's working on what right now:\n{live_activity}"
+                            )
+                            .into(),
                         ],
                         cache: false,
                         reasoning_details: None,
