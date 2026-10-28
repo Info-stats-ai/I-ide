@@ -1170,7 +1170,7 @@ impl TitleBar {
         // Opens I-mode's own login, not Zed's account OAuth — see
         // `BlueprintAuthGlobal`'s doc comment on why this slot now reflects
         // that system instead.
-        Button::new("sign_in", "Sign In")
+        Button::new("sign_in", "I-mode")
             .label_size(LabelSize::Small)
             .tab_index(0isize)
             .on_click(move |_, window, cx| {
