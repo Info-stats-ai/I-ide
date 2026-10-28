@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use theme::ActiveTheme as _;
 use tokio::net::TcpStream;
-use ui::{Color, CopyButton, Icon, IconName, Label, LabelCommon, h_flex, prelude::*, v_flex};
+use ui::{
+    Color, ContextMenu, CopyButton, Icon, IconName, Label, LabelCommon, PopoverMenu,
+    PopoverMenuHandle, h_flex, prelude::*, v_flex,
+};
 use url::Url;
 use util::ResultExt;
 use uuid::Uuid;
@@ -451,6 +454,11 @@ pub struct BlueprintPanel {
     feed: Vec<FeedEntry>,
     chat_messages: Vec<ChatEntry>,
     chat_mode: ChatMode,
+    // `None` means "use the registry's default" — picking a model here is
+    // an override, not a requirement; `ask_ai`/`generate_reference` fall
+    // back to `LanguageModelRegistry::default_model` when this is unset.
+    selected_model: Option<LanguageModel>,
+    model_picker_handle: PopoverMenuHandle<ContextMenu>,
     ask_ai_task: Option<Task<()>>,
     blueprint: SharedString,
     connection: ConnectionState,
@@ -645,6 +653,8 @@ impl BlueprintPanel {
                 feed: Vec::new(),
                 chat_messages: Vec::new(),
                 chat_mode: ChatMode::default(),
+                selected_model: None,
+                model_picker_handle: PopoverMenuHandle::default(),
                 ask_ai_task: None,
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
@@ -1294,7 +1304,7 @@ impl BlueprintPanel {
             return;
         }
         let registry = LanguageModelRegistry::read_global(cx);
-        let Some(model) = registry.default_model() else {
+        let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
             return;
         };
         let Ok(provider) = registry.provider_for_model(&model) else {
@@ -1646,7 +1656,7 @@ impl BlueprintPanel {
         };
 
         let registry = LanguageModelRegistry::read_global(cx);
-        let Some(model) = registry.default_model() else {
+        let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
             self.push_system_message(
                 "No AI model configured — set one up in Agent Settings, or type \"@agent blueprint\" \
                  in chat instead (uses the session's shared key, no local setup needed)."
@@ -2851,17 +2861,75 @@ impl BlueprintPanel {
             .gap_1()
             .px_2()
             .pt_2()
-            .children([ChatMode::Ask, ChatMode::Plan, ChatMode::Agent].map(|mode| {
-                Button::new(
-                    SharedString::from(format!("blueprint_chat_mode_{}", mode.label())),
-                    mode.label(),
-                )
-                .toggle_state(self.chat_mode == mode)
-                .on_click(cx.listener(move |panel, _, _window, cx| {
-                    panel.chat_mode = mode;
-                    cx.notify();
+            .justify_between()
+            .child(
+                h_flex().gap_1().children(
+                    [ChatMode::Ask, ChatMode::Plan, ChatMode::Agent].map(|mode| {
+                        Button::new(
+                            SharedString::from(format!("blueprint_chat_mode_{}", mode.label())),
+                            mode.label(),
+                        )
+                        .toggle_state(self.chat_mode == mode)
+                        .on_click(cx.listener(move |panel, _, _window, cx| {
+                            panel.chat_mode = mode;
+                            cx.notify();
+                        }))
+                    }),
+                ),
+            )
+            .child(self.render_model_picker(cx))
+    }
+
+    /// Picks which model `ask_ai`/`generate_reference` use — an override
+    /// on top of `LanguageModelRegistry::default_model`, not a requirement;
+    /// an empty/unauthenticated registry just shows an empty menu rather
+    /// than erroring, consistent with how those two call sites already
+    /// degrade (see their own "No AI model configured" handling).
+    fn render_model_picker(&self, cx: &Context<Self>) -> impl IntoElement {
+        let registry = LanguageModelRegistry::read_global(cx);
+        let current_label = self
+            .selected_model
+            .as_ref()
+            .map(|model| model.name.0.to_string())
+            .or_else(|| registry.default_model().map(|model| model.name.0.to_string()))
+            .unwrap_or_else(|| "No model".to_string());
+
+        let weak_panel = cx.entity().downgrade();
+        PopoverMenu::new("blueprint_model_picker")
+            .trigger(
+                Button::new("blueprint_model_picker_trigger", current_label)
+                    .label_size(LabelSize::Small)
+                    .tab_index(0isize),
+            )
+            .anchor(gpui::Anchor::BottomRight)
+            .with_handle(self.model_picker_handle.clone())
+            .menu(move |window, cx| {
+                let weak_panel = weak_panel.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _window, cx| {
+                    let models: Vec<LanguageModel> =
+                        LanguageModelRegistry::read_global(cx).available_models(cx).collect();
+                    if models.is_empty() {
+                        menu = menu.item(
+                            ui::ContextMenuEntry::new("No models available — configure one in Agent Settings")
+                                .disabled(true),
+                        );
+                    }
+                    for model in models {
+                        let weak_panel = weak_panel.clone();
+                        let label = format!("{} ({})", model.name.0, model.provider_name.0);
+                        menu = menu.entry(label, None, move |_window, cx| {
+                            let model = model.clone();
+                            weak_panel
+                                .update(cx, |panel, cx| {
+                                    panel.selected_model = Some(model);
+                                    cx.notify();
+                                })
+                                .ok();
+                        });
+                    }
+                    menu
                 }))
-            }))
+            })
     }
 
     fn render_chat_composer(&self, cx: &Context<Self>) -> impl IntoElement {
