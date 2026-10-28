@@ -3756,6 +3756,20 @@ mod tests {
     }
 
     #[test]
+    fn chat_label_truncates_raw_user_ids_but_not_ai_mode_labels() {
+        // Regression test for a real bug: "AI (Agent)" (10 chars) used to
+        // get cut to "AI (Agen" by the same 8-char truncation meant for
+        // raw user ids, since chat_label only special-cased the literal
+        // "agent" sender, not the "AI (<mode>)" labels ask_ai formats.
+        assert_eq!(chat_label("AI (Agent)"), "AI (Agent)");
+        assert_eq!(chat_label("AI (Plan)"), "AI (Plan)");
+        assert_eq!(chat_label("AI (Ask)"), "AI (Ask)");
+        assert_eq!(chat_label(AGENT_SENDER_ID), AGENT_SENDER_ID);
+        // Raw user ids still get truncated as before.
+        assert_eq!(chat_label("d03461e701a84310a9f4116333a76cd6"), "d03461e7");
+    }
+
+    #[test]
     fn remote_cursor_color_is_deterministic_per_sender() {
         // Same sender must land on the exact same color every call — a
         // peer's highlight shouldn't change shade on every re-render just
