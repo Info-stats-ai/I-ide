@@ -2431,8 +2431,18 @@ impl BlueprintPanel {
     /// the blueprint section, the status feed, and chat. No auth fields live
     /// here — those only ever appear in `render_login_view`.
     fn render_session_view(&self, cx: &Context<Self>) -> impl IntoElement {
+        // `size_full()` alone doesn't clip: if the sections above the chat
+        // composer (presence, pending plan, tracked files, blueprint,
+        // feed) grow taller than the panel — e.g. once an agent response
+        // or a triage run adds enough content — the composer at the
+        // bottom gets pushed past the panel's visible bounds with no way
+        // to scroll back to it. `overflow_y_scroll()` here guarantees the
+        // whole view becomes scrollable as a fallback, so the composer is
+        // always reachable even when the sections above it don't fit.
         v_flex()
+            .id("blueprint_session_view")
             .size_full()
+            .overflow_y_scroll()
             .child(
                 v_flex()
                     .p_2()
@@ -3356,11 +3366,14 @@ impl Panel for BlueprintPanel {
     }
 
     fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
-        DockPosition::Left
+        // Right, not Left: the regular Agent chat panel already lives on
+        // the left, and I-mode needs to be visually distinct from it so
+        // the two aren't confused for the same feature.
+        DockPosition::Right
     }
 
     fn position_is_valid(&self, position: DockPosition) -> bool {
-        position == DockPosition::Left
+        position == DockPosition::Right
     }
 
     fn set_position(
