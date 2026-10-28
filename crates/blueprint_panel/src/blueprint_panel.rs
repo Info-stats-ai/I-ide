@@ -2265,11 +2265,50 @@ impl BlueprintPanel {
             .child(Label::new(entry.text.clone()).color(color))
     }
 
-    fn render_chat_entry(entry: &ChatEntry) -> impl IntoElement {
+    /// Styled as an actual chat bubble (background, rounded corners, own
+    /// messages right-aligned and highlighted, a per-message copy button)
+    /// instead of a flat `[sender]: text` line — see problem.md #9/#11.
+    fn render_chat_entry(&self, index: usize, entry: &ChatEntry, cx: &Context<Self>) -> impl IntoElement {
         let label = chat_label(&entry.sender);
-        div()
+        let is_agent = entry.sender == AGENT_SENDER_ID || entry.sender.starts_with("AI (");
+        let is_own_message =
+            matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if entry.sender == *user_id);
+
+        let bubble_bg = if is_own_message {
+            cx.theme().colors().element_selected
+        } else if is_agent {
+            cx.theme().colors().editor_background
+        } else {
+            cx.theme().colors().surface_background
+        };
+
+        h_flex()
             .w_full()
-            .child(Label::new(format!("[{label}]: {}", entry.text)))
+            .when(is_own_message, |this| this.justify_end())
+            .child(
+                v_flex()
+                    .id(SharedString::from(format!("blueprint_chat_entry_{index}")))
+                    .max_w(gpui::relative(0.85))
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(bubble_bg)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Label::new(label)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(CopyButton::new(
+                                SharedString::from(format!("blueprint_copy_chat_{index}")),
+                                entry.text.clone(),
+                            )),
+                    )
+                    .child(Label::new(entry.text.clone())),
+            )
     }
 
     /// The panel's dedicated sign-in screen. This is the only thing the panel
@@ -2581,7 +2620,7 @@ impl BlueprintPanel {
                     .w_full()
                     .bg(cx.theme().colors().border),
             )
-            .child(self.render_chat_list())
+            .child(self.render_chat_list(cx))
             .child(self.render_chat_composer(cx))
     }
 
@@ -2887,7 +2926,7 @@ impl BlueprintPanel {
 
     // Visually separate from the status feed above: its own scroll region and
     // its own composer, so chat doesn't mix with connection/session status lines.
-    fn render_chat_list(&self) -> impl IntoElement {
+    fn render_chat_list(&self, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .id("blueprint_chat")
             .flex_1()
@@ -2898,7 +2937,12 @@ impl BlueprintPanel {
             .when(self.chat_messages.is_empty(), |this| {
                 this.child(Label::new("No chat messages yet.").color(Color::Muted))
             })
-            .children(self.chat_messages.iter().map(Self::render_chat_entry))
+            .children(
+                self.chat_messages
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| self.render_chat_entry(index, entry, cx)),
+            )
     }
 
     /// Top utility row, above the input box — currently just the
@@ -3184,8 +3228,13 @@ fn remote_cursor_color(sender: &str) -> fn(&App) -> Hsla {
 // `.chars().take(8)` instead of byte-slicing: sender ids are server-generated
 // and expected to be ASCII, but this avoids ever panicking on a UTF-8 boundary.
 fn chat_label(sender: &str) -> String {
-    if sender == AGENT_SENDER_ID {
-        AGENT_SENDER_ID.to_string()
+    // Only raw user/peer ids (long, meaningless to read in full) get
+    // shortened — "agent" and the local "AI (<mode>)" labels `ask_ai`
+    // already formats for display are left alone. Truncating those too
+    // used to cut "AI (Agent)" down to "AI (Agen" — a real, confusing bug
+    // seen in testing, not just a cosmetic nit.
+    if sender == AGENT_SENDER_ID || sender.starts_with("AI (") {
+        sender.to_string()
     } else {
         sender.chars().take(8).collect()
     }
