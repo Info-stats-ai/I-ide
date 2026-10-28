@@ -1265,7 +1265,17 @@ impl BlueprintPanel {
         );
         self.chat_input_editor
             .update(cx, |editor, cx| editor.clear(window, cx));
-        self.ask_ai(text, window, cx);
+        // In Agent mode, a request to actually create/save the reference
+        // doc should actually create it — `ask_ai` is a plain text reply
+        // with no file-write tool, so routing to the existing
+        // `generate_reference` flow (which really writes the file) instead
+        // of just describing what it would write is the correct behavior
+        // here, not a missing capability on the model's part.
+        if self.chat_mode == ChatMode::Agent && wants_reference_file(&text) {
+            self.generate_reference(window, cx);
+        } else {
+            self.ask_ai(text, window, cx);
+        }
     }
 
     /// Asks the model to weigh in on the team chat, in whatever
@@ -2896,6 +2906,25 @@ fn estimate_local_cost_usd(model: &LanguageModel, usage: &TokenUsage) -> Option<
 
 fn default_true() -> bool {
     true
+}
+
+/// Heuristic for "this Agent-mode message is asking for the reference doc
+/// to actually be written," not just discussed — a mention of making/
+/// saving/creating/generating plus some way of naming the reference doc
+/// (reference, md/markdown, or "file" on its own). Deliberately simple
+/// keyword matching rather than a second model call just to classify
+/// intent: false negatives just fall back to a normal chat reply (the
+/// existing, already-correct behavior), so the cost of missing an
+/// unusually-phrased request is low.
+fn wants_reference_file(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let action = ["create", "generate", "make", "save", "write"]
+        .iter()
+        .any(|verb| lower.contains(verb));
+    let target = ["reference", "markdown", " md ", " md.", " md,", "md file", "file"]
+        .iter()
+        .any(|noun| lower.contains(noun));
+    action && target
 }
 
 fn short_sender(sender: &str) -> &str {
