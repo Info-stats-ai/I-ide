@@ -49,13 +49,19 @@ const BLUEPRINT_LOGIN_WIDTH: gpui::Pixels = gpui::px(260.);
 // other collaboratively-edited file already uses.
 const REFERENCE_FILE_RELATIVE_PATH: &str = ".i-ide/reference.md";
 
+// Caps each tracked file's content in `generate_reference`'s prompt so one
+// large file can't dominate the request or blow past the model's context
+// window — independently maintained from blueprint-server's own
+// MAX_FILE_CONTEXT_CHARS since this path (BYOK) never touches the server.
+const MAX_FILE_CONTEXT_CHARS: usize = 4_000;
+
 // Mirrors blueprint-server's own BLUEPRINT_SYSTEM_PROMPT_TEMPLATE (agent.rs)
 // — same six sections, same exact headings — since the server's
 // `parse_work_split` still parses "## Work Split" out of whatever ends up
 // live, regardless of whether a client generated it (this path) or the
 // server's shared-key fallback did (the owner-only "@agent blueprint" path).
 const REFERENCE_SYSTEM_PROMPT_TEMPLATE: &str = "\
-From the conversation and the active file's contents below, produce a structured reference.md for this team. \
+From the conversation and the synced files' contents below, produce a structured reference.md for this team. \
 Use exactly these six '##' sections, in this order, every time, with these exact headings:\n\n\
 ## Architecture\nA short paragraph on the overall design and how the pieces fit together.\n\n\
 ## File Structure\nA bullet per relevant file, one line each: `path`: its role.\n\n\
@@ -930,6 +936,38 @@ impl BlueprintPanel {
             .join("\n")
     }
 
+    /// All of `tracked_files`' content (every file this client has synced
+    /// into the session, not just whichever one happens to be focused) —
+    /// `generate_reference` used to only ever see the single active
+    /// editor's file, a real gap against the server-side "@agent
+    /// blueprint" path, which already sees every synced file via
+    /// `Hub::relevant_files`. Each file's content is capped at
+    /// `MAX_FILE_CONTEXT_CHARS` so one large file can't crowd out the
+    /// rest.
+    fn tracked_files_context(&self) -> String {
+        if self.tracked_files.is_empty() {
+            return "(no files synced yet)".to_string();
+        }
+        let mut paths: Vec<&String> = self.tracked_files.keys().collect();
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|path| {
+                let text = self.tracked_files[path].buffer.text();
+                let content = if text.chars().count() > MAX_FILE_CONTEXT_CHARS {
+                    let mut truncated: String =
+                        text.chars().take(MAX_FILE_CONTEXT_CHARS).collect();
+                    truncated.push_str("\n… (truncated)");
+                    truncated
+                } else {
+                    text
+                };
+                format!("File: {path}\n{content}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     /// Re-notifies every few seconds so `render_collaborators`'
     /// Editing/Idle badges actually decay once `PRESENCE_ACTIVE_WINDOW`
     /// elapses, instead of only updating on the next unrelated event
@@ -1731,20 +1769,10 @@ impl BlueprintPanel {
             .map(|entry| format!("[{}] {}", entry.sender, entry.text))
             .collect::<Vec<_>>()
             .join("\n");
-        let file_context = self
-            .workspace
-            .read_with(cx, |workspace, cx| {
-                let project_path = workspace.active_item(cx)?.project_path(cx)?;
-                let editor = workspace.active_item_as::<Editor>(cx)?;
-                Some(format!(
-                    "{}:\n{}",
-                    project_path.path.as_unix_str(),
-                    editor.read(cx).text(cx)
-                ))
-            })
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "(no file open)".to_string());
+        // Every synced file, not just whichever one happens to be
+        // focused — see `tracked_files_context`'s doc comment for why this
+        // used to be a real gap against the server's own reference path.
+        let file_context = self.tracked_files_context();
 
         let is_owner = self.is_owner;
         let reasoning_effort = self.reasoning_effort;
@@ -1769,7 +1797,7 @@ impl BlueprintPanel {
                         role: Role::User,
                         content: vec![
                             format!(
-                                "Recent conversation:\n{chat_context}\n\nActive file:\n{file_context}\n\n\
+                                "Recent conversation:\n{chat_context}\n\nSynced files:\n{file_context}\n\n\
                                  Who's working on what right now:\n{live_activity}"
                             )
                             .into(),
