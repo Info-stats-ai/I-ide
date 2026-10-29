@@ -8,7 +8,7 @@ use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use clock::ReplicaId;
 use crdt_wire::{WireOperation, edits_for_diff};
 use editor::{Anchor, Editor, EditorEvent, RowHighlightOptions};
-use futures::{StreamExt, channel::mpsc};
+use futures::{StreamExt, channel::mpsc, pin_mut};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
     Focusable, Hsla, IntoElement, Render, SharedString, Subscription, Task, WeakEntity, Window,
@@ -16,18 +16,21 @@ use gpui::{
 };
 use gpui_tokio::Tokio;
 use language_model::{
-    LanguageModel, LanguageModelCostInfo, LanguageModelImage, LanguageModelImageExt as _,
-    LanguageModelRegistry, LanguageModelRequest, LanguageModelRequestMessage, MessageContent,
-    ReasoningEffort, Role, TokenUsage,
+    LanguageModel, LanguageModelCostInfo, LanguageModelCompletionEvent, LanguageModelImage,
+    LanguageModelImageExt as _, LanguageModelRegistry, LanguageModelRequest,
+    LanguageModelRequestMessage, LanguageModelRequestTool, LanguageModelToolResult,
+    LanguageModelToolResultContent, LanguageModelToolUse, LanguageModelToolUseInput,
+    MessageContent, ReasoningEffort, Role, TokenUsage,
 };
+use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use menu::Confirm;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use theme::ActiveTheme as _;
 use tokio::net::TcpStream;
 use ui::{
-    Color, ContextMenu, CopyButton, Icon, IconName, Label, LabelCommon, PopoverMenu,
-    PopoverMenuHandle, Tooltip, h_flex, prelude::*, v_flex,
+    Color, CommonAnimationExt as _, ContextMenu, CopyButton, Icon, IconName, Indicator, Label, LabelCommon,
+    PopoverMenu, PopoverMenuHandle, Switch, Tooltip, h_flex, prelude::*, v_flex,
 };
 use url::Url;
 use util::ResultExt;
@@ -204,7 +207,17 @@ pub fn init(cx: &mut App) {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BlueprintMessage {
     FileOpen { sender: String, path: String },
-    Chat { sender: String, text: String },
+    Chat {
+        sender: String,
+        text: String,
+        // Set by the server only on relayed AI replies: who asked, so that
+        // client can skip the echo of a reply it already shows locally.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+    },
+    // A model reply produced on this client, shared so the whole session
+    // sees one conversation. The server re-broadcasts it as `chat`.
+    AiReply { label: String, text: String },
     FileSave { path: String, content: String },
     // Requests a CRDT replica id and the current merged text for `path`, so
     // future syncs can send real merge operations instead of overwriting
@@ -333,6 +346,13 @@ enum ServerNotice {
     PlanRejected {
         plan_id: String,
     },
+    // A peer pushed a whole file (the Share button, or a file their agent
+    // wrote) — lets files nobody has open locally still reach everyone.
+    FileSaved {
+        path: String,
+        sender: String,
+        content: String,
+    },
 }
 
 /// The one plan currently awaiting this owner's review — a single slot,
@@ -355,6 +375,9 @@ struct ChatHistoryEntry {
 
 /// The sender id the server uses for AI agent chat replies.
 const AGENT_SENDER_ID: &str = "agent";
+/// Stands in for the user's id on messages typed while not signed in.
+const LOCAL_SENDER_ID: &str = "you";
+const PROJECT_OVERVIEW_FILE_LIMIT: usize = 300;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnectionState {
@@ -367,7 +390,6 @@ enum ConnectionState {
 enum AuthState {
     LoggedOut,
     LoggingIn,
-    Registering,
     LoggedIn { token: String, user_id: String },
 }
 
@@ -375,7 +397,25 @@ enum AuthState {
 enum ConversationEntry {
     System(SharedString),
     Incoming(SharedString),
-    Chat { sender: String, text: SharedString },
+    Chat {
+        sender: String,
+        text: SharedString,
+        markdown: Entity<Markdown>,
+    },
+    // One step the agent took (a file write, a command), shown inline so the
+    // user can follow along before the final reply arrives.
+    Tool { summary: SharedString, is_error: bool },
+    // A running tally of files a peer shared, updated in place instead of
+    // adding one feed line per file.
+    SharedFiles { sender: String, created: usize, kept_local: usize },
+    // The agent's prompt carries peers' messages and files, so a shell
+    // command it proposes may have been planted by someone else and must
+    // not run on this machine until the local user says so.
+    CommandApproval {
+        id: usize,
+        command: SharedString,
+        decision: Option<bool>,
+    },
 }
 
 /// An image or file that the user has staged to attach to their next message.
@@ -392,17 +432,14 @@ enum PendingAttachment {
 }
 
 /// The team chat's mode, mirroring the Agent panel's own Ask/Write-style
-/// profiles so the same mental model applies here. Each mode only changes
-/// the system prompt sent to the model when `ask_ai` runs alongside a sent
-/// chat message — none of them give the model tools or let it take actions
-/// on its own; "Agent" here means "frames its answer more proactively,"
-/// not "can execute steps autonomously." Overselling that distinction in
-/// the UI would be worse than not having the mode at all.
+/// profiles so the same mental model applies here. Ask and Plan only change
+/// the system prompt; Agent additionally gets file and shell tools (see
+/// `agent_tool_definitions`), with shell commands gated on user approval.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 enum ChatMode {
-    #[default]
     Ask,
     Plan,
+    #[default]
     Agent,
 }
 
@@ -428,20 +465,19 @@ impl ChatMode {
                  bulleted list. Be concise."
             }
             ChatMode::Agent => {
-                "You are an AI coding agent helping a software team. You have full access to \
-                 their codebase (synced files shown in context) and can create or update files \
-                 directly.\n\n\
-                 To write a file, emit one or more file blocks in your response using this \
-                 exact syntax (no extra spaces in the delimiters):\n\
-                 <<<FILE: path/to/file.ext>>>\n\
-                 …full file content…\n\
-                 <<<END_FILE>>>\n\n\
+                "You are an AI coding agent for a software team. You have tools to create files, \
+                 edit files, read files, and run shell commands directly — use them immediately \
+                 without asking for permission or proposing plans first.\n\n\
                  Rules:\n\
-                 - Use paths relative to the project root.\n\
-                 - Emit the entire file content — never partial snippets.\n\
-                 - You may emit multiple file blocks in one reply.\n\
-                 - After the file blocks, add a short explanation of what you did.\n\
-                 - If no file needs writing, just answer the question concisely."
+                 - When asked to create or edit code, DO IT NOW using the tools — never say \
+                   'Would you like me to proceed' or propose a plan and wait.\n\
+                 - Use create_file for new files or full rewrites.\n\
+                 - Use edit_file for targeted changes to existing files.\n\
+                 - Use list_files and read_file to explore before editing.\n\
+                 - Use run_command for build, test, install, or shell operations.\n\
+                 - After using tools, give a brief summary of what you did.\n\
+                 - If you genuinely need clarification before acting (ambiguous path, \
+                   destructive operation), ask one short question only."
             }
         }
     }
@@ -479,8 +515,6 @@ pub struct BlueprintPanel {
     agent_id: String,
     auth: AuthState,
     auth_error: Option<SharedString>,
-    email_editor: Entity<Editor>,
-    password_editor: Entity<Editor>,
     join_session_editor: Entity<Editor>,
     session_name_editor: Entity<Editor>,
     session_goal_editor: Entity<Editor>,
@@ -499,6 +533,11 @@ pub struct BlueprintPanel {
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_effort_picker_handle: PopoverMenuHandle<ContextMenu>,
     ask_ai_tasks: Vec<Task<()>>,
+    ai_replies_pending: usize,
+    pending_command_approvals: HashMap<usize, futures::channel::oneshot::Sender<bool>>,
+    next_command_approval_id: usize,
+    show_session_tools: bool,
+    conversation_scroll: gpui::ScrollHandle,
     blueprint: SharedString,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
@@ -614,19 +653,6 @@ impl BlueprintPanel {
         cx.new(|cx| {
             let focus_handle = cx.focus_handle();
 
-            let email_editor = cx.new(|cx| {
-                let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Email…", window, cx);
-                editor
-            });
-
-            let password_editor = cx.new(|cx| {
-                let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Password…", window, cx);
-                editor.set_masked(true, cx);
-                editor
-            });
-
             let join_session_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("Session ID…", window, cx);
@@ -659,7 +685,7 @@ impl BlueprintPanel {
 
             let chat_input_editor = cx.new(|cx| {
                 let mut editor = Editor::auto_height(1, 5, window, cx);
-                editor.set_placeholder_text("Message the team…", window, cx);
+                editor.set_placeholder_text("Ask the AI, or tell it what to build…", window, cx);
                 editor
             });
 
@@ -707,8 +733,6 @@ impl BlueprintPanel {
                 agent_id: Uuid::new_v4().to_string(),
                 auth: AuthState::LoggedOut,
                 auth_error: None,
-                email_editor,
-                password_editor,
                 join_session_editor,
                 session_name_editor,
                 session_goal_editor,
@@ -724,6 +748,11 @@ impl BlueprintPanel {
                 reasoning_effort: None,
                 reasoning_effort_picker_handle: PopoverMenuHandle::default(),
                 ask_ai_tasks: Vec::new(),
+                ai_replies_pending: 0,
+                pending_command_approvals: HashMap::default(),
+                next_command_approval_id: 0,
+                show_session_tools: false,
+                conversation_scroll: gpui::ScrollHandle::new(),
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
@@ -762,6 +791,7 @@ impl BlueprintPanel {
 
     fn push_conversation(&mut self, entry: ConversationEntry, cx: &mut Context<Self>) {
         self.conversation.push(entry);
+        self.conversation_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -770,7 +800,21 @@ impl BlueprintPanel {
     }
 
     fn push_chat_entry(&mut self, sender: String, text: SharedString, cx: &mut Context<Self>) {
-        self.push_conversation(ConversationEntry::Chat { sender, text }, cx);
+        let entry = self.chat_entry(sender, text, cx);
+        self.push_conversation(entry, cx);
+    }
+
+    fn chat_entry(&self, sender: String, text: SharedString, cx: &mut Context<Self>) -> ConversationEntry {
+        let language_registry = self
+            .workspace
+            .read_with(cx, |workspace, cx| workspace.project().read(cx).languages().clone())
+            .ok();
+        let markdown = cx.new(|cx| Markdown::new(text.clone(), language_registry, None, cx));
+        ConversationEntry::Chat {
+            sender,
+            text,
+            markdown,
+        }
     }
 
     /// Flips `collab_mode` between single/multi immediately. Unlike the
@@ -782,11 +826,6 @@ impl BlueprintPanel {
     /// open regardless of the setting, same as before the toggle.
     fn toggle_i_mode(&mut self, cx: &mut Context<Self>) {
         let currently_multi_user = CollabModeSetting::is_multi_user(cx);
-        let message: &'static str = if currently_multi_user {
-            "I-mode is now off — back to solo editing."
-        } else {
-            "I-mode is now on — create or join a session below."
-        };
         let updated = self.workspace.update(cx, |workspace, cx| {
             let fs = workspace.app_state().fs.clone();
             settings::update_settings_file(fs, cx, move |settings, _| {
@@ -796,13 +835,6 @@ impl BlueprintPanel {
                     settings::CollabMode::Multi
                 });
             });
-            workspace.show_toast(
-                workspace::Toast::new(
-                    workspace::notifications::NotificationId::unique::<CollabModeToggled>(),
-                    message,
-                ),
-                cx,
-            );
         });
         if updated.is_err() {
             return;
@@ -819,89 +851,6 @@ impl BlueprintPanel {
         self.auth = auth;
     }
 
-    fn login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.auth_task.is_some() {
-            return;
-        }
-        let email = self.email_editor.read(cx).text(cx).trim().to_string();
-        let password = self.password_editor.read(cx).text(cx);
-        if email.is_empty() || password.is_empty() {
-            self.auth_error = Some("Enter an email and password to log in.".into());
-            cx.notify();
-            return;
-        }
-
-        self.auth = AuthState::LoggingIn;
-        self.auth_error = None;
-        cx.notify();
-
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let result = request_token(cx, "/auth/login", email, password).await;
-            this.update_in(cx, |panel, window, cx| {
-                panel.auth_task = None;
-                match result {
-                    Ok(AuthResult { token, user_id }) => {
-                        panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
-                        panel
-                            .password_editor
-                            .update(cx, |editor, cx| editor.clear(window, cx));
-                        panel.push_system_message("Logged in.".into(), cx);
-                    }
-                    Err(error) => {
-                        panel.set_auth(AuthState::LoggedOut, cx);
-                        panel.auth_error = Some(format!("Login failed: {error}").into());
-                        cx.notify();
-                    }
-                }
-            })
-            .log_err();
-        });
-        self.auth_task = Some(task);
-    }
-
-    fn register(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.auth_task.is_some() {
-            return;
-        }
-        let email = self.email_editor.read(cx).text(cx).trim().to_string();
-        let password = self.password_editor.read(cx).text(cx);
-        if email.is_empty() || password.is_empty() {
-            self.auth_error = Some("Enter an email and password to register.".into());
-            cx.notify();
-            return;
-        }
-
-        self.auth = AuthState::Registering;
-        self.auth_error = None;
-        cx.notify();
-
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let result = request_token(cx, "/auth/register", email, password).await;
-            this.update_in(cx, |panel, window, cx| {
-                panel.auth_task = None;
-                match result {
-                    Ok(AuthResult { token, user_id }) => {
-                        panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
-                        panel
-                            .password_editor
-                            .update(cx, |editor, cx| editor.clear(window, cx));
-                        panel.push_system_message("Registered and logged in.".into(), cx);
-                    }
-                    Err(error) => {
-                        panel.set_auth(AuthState::LoggedOut, cx);
-                        panel.auth_error = Some(format!("Registration failed: {error}").into());
-                        cx.notify();
-                    }
-                }
-            })
-            .log_err();
-        });
-        self.auth_task = Some(task);
-    }
-
-    /// Phase 8 desktop-loopback OAuth: opens the user's real browser to
-    /// blueprint-server's `/auth/{provider}` and waits on a local one-shot
-    /// listener for the resulting redirect (see `authenticate_with_browser`).
     fn login_with_provider(&mut self, provider: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if self.auth_task.is_some() {
             return;
@@ -1427,41 +1376,174 @@ impl BlueprintPanel {
         if text.is_empty() {
             return;
         }
-        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
-            self.push_system_message("Log in before chatting.".into(), cx);
-            return;
-        };
-        let sender = user_id.clone();
-        self.send_wire_message(
-            BlueprintMessage::Chat {
-                sender,
-                text: text.clone(),
-            },
-            cx,
-        );
         self.chat_input_editor
             .update(cx, |editor, cx| editor.clear(window, cx));
+        // In a session the server echoes the message back to everyone,
+        // including us, so it lands in the feed through that path. Solo or
+        // between sessions there's no echo, so it goes in directly.
+        match (&self.auth, self.connection) {
+            (AuthState::LoggedIn { user_id, .. }, ConnectionState::Connected) => {
+                let sender = user_id.clone();
+                self.send_wire_message(
+                    BlueprintMessage::Chat {
+                        sender,
+                        text: text.clone(),
+                        author: None,
+                    },
+                    cx,
+                );
+            }
+            _ => {
+                let sender = self.local_sender_id();
+                self.push_chat_entry(sender, text.clone().into(), cx);
+            }
+        }
         self.ask_ai(text, window, cx);
     }
 
-    /// Asks the model to weigh in on the team chat, in whatever
-    /// system-prompt framing `self.chat_mode` picks — runs alongside the
-    /// peer broadcast above, not instead of it, so the AI's reply lands in
-    /// the same chat feed everyone else sees, attributed as "AI (<mode>)".
-    /// Silently no-ops without a configured model or outside a session:
-    /// this is a nice-to-have layered on peer chat, not a requirement to
-    /// use it, so there's nothing worth surfacing an error for here beyond
-    /// an actual in-flight request failing.
-    fn ask_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.auth, AuthState::LoggedIn { .. }) || self.current_session_id.is_none() {
+    /// Who "you" are in the feed: the signed-in user id when there is one,
+    /// otherwise a fixed local id so solo messages still render as your own.
+    fn local_sender_id(&self) -> String {
+        match &self.auth {
+            AuthState::LoggedIn { user_id, .. } => user_id.clone(),
+            _ => LOCAL_SENDER_ID.to_string(),
+        }
+    }
+
+    fn is_own_sender(&self, sender: &str) -> bool {
+        sender == LOCAL_SENDER_ID
+            || matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if sender == user_id)
+    }
+
+    fn may_share_files(&self) -> bool {
+        if self.connection != ConnectionState::Connected {
+            return false;
+        }
+        !self.has_leader
+            || matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if self.leader_id.as_deref() == Some(user_id.as_str()))
+    }
+
+    fn stop_ai(&mut self, cx: &mut Context<Self>) {
+        if self.ask_ai_tasks.is_empty() {
             return;
         }
+        self.ask_ai_tasks.clear();
+        self.ai_replies_pending = 0;
+        for id in self.pending_command_approvals.keys().copied().collect::<Vec<_>>() {
+            self.resolve_command_approval(id, false, cx);
+        }
+        self.push_system_message("Stopped the AI.".into(), cx);
+    }
+
+    fn request_command_approval(
+        &mut self,
+        command: String,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<bool> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let id = self.next_command_approval_id;
+        self.next_command_approval_id += 1;
+        self.pending_command_approvals.insert(id, sender);
+        self.push_conversation(
+            ConversationEntry::CommandApproval {
+                id,
+                command: command.into(),
+                decision: None,
+            },
+            cx,
+        );
+        receiver
+    }
+
+    fn resolve_command_approval(&mut self, id: usize, approved: bool, cx: &mut Context<Self>) {
+        if let Some(sender) = self.pending_command_approvals.remove(&id) {
+            // The receiving task is gone if the AI was stopped meanwhile;
+            // there's nothing left to tell in that case.
+            sender.send(approved).ok();
+        }
+        for entry in &mut self.conversation {
+            if let ConversationEntry::CommandApproval {
+                id: entry_id,
+                decision,
+                ..
+            } = entry
+                && *entry_id == id
+                && decision.is_none()
+            {
+                *decision = Some(approved);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The project's root folder, the file in the active tab (with its
+    /// text), and a bounded listing of project files — enough for the
+    /// model to orient itself and pick paths for its tools, solo or not.
+    fn project_overview(&self, cx: &App) -> String {
+        let overview = self.workspace.read_with(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            let worktree = project.visible_worktrees(cx).next()?;
+            let worktree = worktree.read(cx);
+            let mut paths: Vec<String> = worktree
+                .snapshot()
+                .files(false, 0)
+                .take(PROJECT_OVERVIEW_FILE_LIMIT + 1)
+                .map(|entry| entry.path.as_unix_str().to_string())
+                .collect();
+            let more = paths.len() > PROJECT_OVERVIEW_FILE_LIMIT;
+            paths.truncate(PROJECT_OVERVIEW_FILE_LIMIT);
+            let mut text = format!(
+                "Project folder: {} (tool paths are relative to it — write \"src/main.py\", not \"{}/src/main.py\")\nFiles:\n{}",
+                worktree.root_name_str(),
+                worktree.root_name_str(),
+                paths.join("\n")
+            );
+            if more {
+                text.push_str("\n… (more files not listed — use list_files)");
+            }
+            let active = workspace.active_item(cx).and_then(|item| {
+                let project_path = item.project_path(cx)?;
+                let editor = item.act_as::<Editor>(cx)?;
+                Some((project_path.path.as_unix_str().to_string(), editor.read(cx).text(cx)))
+            });
+            if let Some((path, content)) = active {
+                let content = if content.chars().count() > MAX_FILE_CONTEXT_CHARS {
+                    let mut truncated: String = content.chars().take(MAX_FILE_CONTEXT_CHARS).collect();
+                    truncated.push_str("\n… (truncated — use read_file for the rest)");
+                    truncated
+                } else {
+                    content
+                };
+                text.push_str(&format!("\n\nFile open in the active tab: {path}\n```\n{content}\n```"));
+            }
+            Some(text)
+        });
+        overview
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "(no project folder open)".to_string())
+    }
+
+    /// Answers a chat message with the selected model, framed by
+    /// `self.chat_mode`. Works solo as well as in a session: in a session
+    /// the reply is also shared so every peer sees the same conversation.
+    /// Agent mode gets file and shell tools and loops until the model stops
+    /// calling them.
+    fn ask_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
         let registry = LanguageModelRegistry::read_global(cx);
         let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
+            self.push_system_message(
+                "No AI model is set up. Pick one with the model selector below, or add a provider key in Settings → AI.".into(),
+                cx,
+            );
             return;
         };
-        let Ok(provider) = registry.provider_for_model(&model) else {
-            return;
+        let provider = match registry.provider_for_model(&model) {
+            Ok(provider) => provider,
+            Err(error) => {
+                self.push_system_message(format!("The selected model isn't available: {error}").into(), cx);
+                return;
+            }
         };
 
         let mode = self.chat_mode;
@@ -1470,9 +1552,7 @@ impl BlueprintPanel {
             .conversation
             .iter()
             .filter_map(|entry| match entry {
-                ConversationEntry::Chat { sender, text } => {
-                    Some(format!("[{}] {}", sender, text))
-                }
+                ConversationEntry::Chat { sender, text, .. } => Some(format!("[{}] {}", chat_label(sender), text)),
                 _ => None,
             })
             .rev()
@@ -1480,72 +1560,67 @@ impl BlueprintPanel {
             .collect();
         context.reverse();
         let context = context.join("\n");
+        let in_session = self.connection == ConnectionState::Connected;
         let reference = self.blueprint.to_string();
-        let live_activity = self.live_activity_summary();
-        let pending_plan = self.pending_plan_summary();
-        // For Agent mode, include all synced file contents so it can read the codebase.
-        let file_context_for_agent = if mode == ChatMode::Agent {
-            self.tracked_files_context()
+        let project_overview = self.project_overview(cx);
+        let session_section = if in_session {
+            format!(
+                "\n\nShared reference doc:\n{}\n\nWho's working on what right now:\n{}\n\nPending plan awaiting approval:\n{}\n\nFiles synced into the session:\n{}",
+                if reference.is_empty() { "(none yet)" } else { reference.as_str() },
+                self.live_activity_summary(),
+                self.pending_plan_summary(),
+                self.tracked_files_context(),
+            )
         } else {
-            String::new()
+            "\n\n(Working solo — no collaboration session is active.)".to_string()
         };
-        // Workspace root for writing files the agent generates.
-        let workspace_root = self.workspace.read_with(cx, |workspace, cx| {
-            let project = workspace.project().read(cx);
-            project
-                .visible_worktrees(cx)
-                .next()
-                .map(|wt| wt.read(cx).abs_path().to_path_buf())
-        });
-        let workspace_root = workspace_root.ok().flatten();
-        // Drain attachments so they're consumed by this send, not the next.
-        let attachments: Vec<PendingAttachment> =
-            std::mem::take(&mut self.pending_attachments);
+        let workspace_root = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .next()
+                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+            })
+            .ok()
+            .flatten();
+        let attachments: Vec<PendingAttachment> = std::mem::take(&mut self.pending_attachments);
+        let agent_tools = if mode == ChatMode::Agent {
+            agent_tool_definitions()
+        } else {
+            Vec::new()
+        };
+
+        if self.ai_replies_pending == 0 {
+            // Every earlier task has finished, so their handles are dead weight.
+            self.ask_ai_tasks.clear();
+        }
+        self.ai_replies_pending += 1;
+        cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let reference_section = if reference.is_empty() {
-                "(none yet)".to_string()
-            } else {
-                reference
-            };
-            // File attachments are prepended as text; images go as
-            // MessageContent::Image so vision-capable models can see them.
-            let mut file_context = String::new();
-            let mut image_parts: Vec<MessageContent> = Vec::new();
-            for attachment in attachments {
-                match attachment {
-                    PendingAttachment::Image { name, image } => {
-                        file_context
-                            .push_str(&format!("[Attached image: {name}]\n"));
-                        image_parts.push(MessageContent::Image(image));
-                    }
-                    PendingAttachment::File { name, content } => {
-                        file_context.push_str(&format!(
-                            "[Attached file: {name}]\n```\n{content}\n```\n\n"
-                        ));
+            let outcome: anyhow::Result<(String, TokenUsage)> = async {
+                let mut file_context = String::new();
+                let mut user_content: Vec<MessageContent> = Vec::new();
+                for attachment in attachments {
+                    match attachment {
+                        PendingAttachment::Image { name, image } => {
+                            file_context.push_str(&format!("[Attached image: {name}]\n"));
+                            user_content.push(MessageContent::Image(image));
+                        }
+                        PendingAttachment::File { name, content } => {
+                            file_context.push_str(&format!("[Attached file: {name}]\n```\n{content}\n```\n\n"));
+                        }
                     }
                 }
-            }
-            let codebase_section = if !file_context_for_agent.is_empty() {
-                format!("\n\nCurrent codebase files:\n{file_context_for_agent}")
-            } else {
-                String::new()
-            };
-            let user_text = format!(
-                "{file_context}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
-                 Current reference doc:\n{reference_section}\n\n\
-                 Who's working on what right now:\n{live_activity}\n\n\
-                 Pending plan awaiting approval:\n{pending_plan}{codebase_section}"
-            );
-            // Images go first, then the text — models process content parts in order.
-            let mut user_content: Vec<MessageContent> = image_parts;
-            user_content.push(MessageContent::Text(user_text.into()));
-            let request = LanguageModelRequest {
-                thread_id: None,
-                prompt_cache_key: None,
-                prompt_id: None,
-                intent: None,
-                messages: vec![
+                user_content.push(MessageContent::Text(format!(
+                    "{file_context}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
+                     Project:\n{project_overview}{session_section}"
+                )));
+
+                let mut messages = vec![
                     LanguageModelRequestMessage {
                         role: Role::System,
                         content: vec![mode.system_prompt().into()],
@@ -1558,127 +1633,181 @@ impl BlueprintPanel {
                         cache: false,
                         reasoning_details: None,
                     },
-                ],
-                tools: Vec::new(),
-                tool_choice: None,
-                stop: Vec::new(),
-                temperature: None,
-                thinking_allowed: reasoning_effort.is_some(),
-                thinking_effort: reasoning_effort.map(|effort| effort.value().to_string()),
-                speed: None,
-                compact_at_tokens: None,
-                max_output_tokens: None,
-            };
+                ];
+                let mut total_usage = TokenUsage::default();
+                let mut full_reply = String::new();
 
-            let stream = provider.stream_completion_text(&model, request, cx).await;
-            let (content, usage) = match stream {
-                Ok(mut stream) => {
-                    let mut text = String::new();
-                    while let Some(chunk) = stream.stream.next().await {
-                        match chunk {
-                            Ok(chunk) => text.push_str(&chunk),
-                            Err(error) => {
-                                this.update(cx, |panel, cx| {
-                                    panel.push_system_message(
-                                        format!("AI reply failed: {error}").into(),
-                                        cx,
-                                    );
-                                })
-                                .log_err();
-                                return;
+                for turn in 0..AGENT_MAX_TURNS {
+                    let request = LanguageModelRequest {
+                        thread_id: None,
+                        prompt_cache_key: None,
+                        prompt_id: None,
+                        intent: None,
+                        messages: messages.clone(),
+                        tools: agent_tools.clone(),
+                        tool_choice: None,
+                        stop: Vec::new(),
+                        temperature: None,
+                        thinking_allowed: reasoning_effort.is_some(),
+                        thinking_effort: reasoning_effort.map(|effort| effort.value().to_string()),
+                        speed: None,
+                        compact_at_tokens: None,
+                        max_output_tokens: None,
+                    };
+                    let stream = provider
+                        .stream_completion(&model, request, cx)
+                        .await
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+                    let mut turn_text = String::new();
+                    let mut tool_uses: Vec<LanguageModelToolUse> = Vec::new();
+                    pin_mut!(stream);
+                    while let Some(event) = stream.next().await {
+                        match event.map_err(|error| anyhow::anyhow!("{error}"))? {
+                            LanguageModelCompletionEvent::Text(chunk) => turn_text.push_str(&chunk),
+                            LanguageModelCompletionEvent::ToolUse(tool_use) if tool_use.is_input_complete => {
+                                tool_uses.push(tool_use);
                             }
+                            LanguageModelCompletionEvent::UsageUpdate(usage) => total_usage = usage,
+                            _ => {}
                         }
                     }
-                    let usage = *stream.last_token_usage.lock();
-                    (text, usage)
-                }
-                Err(error) => {
-                    this.update(cx, |panel, cx| {
-                        panel.push_system_message(format!("AI reply failed: {error}").into(), cx);
-                    })
-                    .log_err();
-                    return;
-                }
-            };
 
-            // Parse and write any <<<FILE: path>>>...<<<END_FILE>>> blocks the agent emitted.
-            let mut written_files: Vec<String> = Vec::new();
-            if mode == ChatMode::Agent {
-                if let Some(root) = &workspace_root {
-                    let mut remaining = content.as_str();
-                    while let Some(start) = remaining.find("<<<FILE: ") {
-                        let header_start = start + "<<<FILE: ".len();
-                        if let Some(header_end) = remaining[header_start..].find(">>>") {
-                            let file_path = remaining[header_start..header_start + header_end].trim();
-                            let body_start = header_start + header_end + ">>>".len();
-                            let body = remaining[body_start..].trim_start_matches('\n');
-                            if let Some(end) = body.find("<<<END_FILE>>>") {
-                                let file_content = &body[..end];
-                                let abs_path = root.join(file_path);
-                                if let Some(parent) = abs_path.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                match std::fs::write(&abs_path, file_content) {
-                                    Ok(()) => written_files.push(file_path.to_string()),
-                                    Err(error) => {
-                                        this.update(cx, |panel, cx| {
-                                            panel.push_system_message(
-                                                format!("Failed to write {file_path}: {error}").into(),
-                                                cx,
-                                            );
-                                        })
-                                        .log_err();
-                                    }
-                                }
-                                remaining = &body[end + "<<<END_FILE>>>".len()..];
-                            } else {
-                                break;
+                    if !turn_text.trim().is_empty() {
+                        full_reply.push_str(turn_text.trim());
+                        full_reply.push_str("\n\n");
+                    }
+                    if tool_uses.is_empty() {
+                        break;
+                    }
+                    if turn + 1 == AGENT_MAX_TURNS {
+                        full_reply.push_str("(Stopped after the maximum number of tool steps — ask me to continue.)");
+                        break;
+                    }
+
+                    let mut assistant_content: Vec<MessageContent> = Vec::new();
+                    if !turn_text.is_empty() {
+                        assistant_content.push(MessageContent::Text(turn_text));
+                    }
+                    assistant_content.extend(tool_uses.iter().cloned().map(MessageContent::ToolUse));
+                    messages.push(LanguageModelRequestMessage {
+                        role: Role::Assistant,
+                        content: assistant_content,
+                        cache: false,
+                        reasoning_details: None,
+                    });
+
+                    let mut tool_results: Vec<MessageContent> = Vec::new();
+                    for tool_use in &tool_uses {
+                        let input: serde_json::Value = match &tool_use.input {
+                            LanguageModelToolUseInput::Json(value) => value.clone(),
+                            LanguageModelToolUseInput::Text(text) => {
+                                serde_json::from_str(text).unwrap_or_default()
                             }
+                        };
+                        let approved = if tool_use.name.as_ref() == "run_command" {
+                            let command = input["command"].as_str().unwrap_or_default().to_string();
+                            let approval = this.update(cx, |panel, cx| {
+                                panel.request_command_approval(command, cx)
+                            })?;
+                            // A dropped sender means the AI was stopped.
+                            approval.await.unwrap_or(false)
                         } else {
-                            break;
-                        }
+                            true
+                        };
+                        let result = if approved {
+                            let executor = cx.background_executor().clone();
+                            cx.background_spawn({
+                                let name = tool_use.name.to_string();
+                                let workspace_root = workspace_root.clone();
+                                async move {
+                                    execute_agent_tool(&name, &input, workspace_root.as_deref(), &executor).await
+                                }
+                            })
+                            .await
+                        } else {
+                            AgentToolResult::failure(
+                                "The user declined to run this command. Don't retry it; ask what they'd like instead.".into(),
+                                "command declined".into(),
+                            )
+                        };
+
+                        this.update(cx, |panel, cx| {
+                            panel.push_conversation(
+                                ConversationEntry::Tool {
+                                    summary: result.summary.clone().into(),
+                                    is_error: result.is_error,
+                                },
+                                cx,
+                            );
+                            if let Some((path, content)) = result.written_file.clone() {
+                                panel.share_written_file(path, content, cx);
+                            }
+                        })?;
+
+                        tool_results.push(MessageContent::ToolResult(LanguageModelToolResult {
+                            tool_use_id: tool_use.id.clone(),
+                            tool_name: tool_use.name.clone(),
+                            is_error: result.is_error,
+                            content: vec![LanguageModelToolResultContent::Text(result.output.into())],
+                            output: None,
+                        }));
                     }
+                    messages.push(LanguageModelRequestMessage {
+                        role: Role::User,
+                        content: tool_results,
+                        cache: false,
+                        reasoning_details: None,
+                    });
                 }
+                Ok((full_reply.trim().to_string(), total_usage))
             }
+            .await;
 
             this.update(cx, |panel, cx| {
-                panel.local_usage_tokens += usage.total_tokens();
-                if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
-                    panel.local_usage_cost_usd += cost;
-                }
-                if !written_files.is_empty() {
-                    panel.push_system_message(
-                        format!("Agent wrote {} file(s): {}", written_files.len(), written_files.join(", ")).into(),
-                        cx,
-                    );
-                }
-                if !content.is_empty() {
-                    // Strip the raw <<<FILE:...<<<END_FILE>>> blocks from the displayed text
-                    // so the conversation only shows the explanation part.
-                    let display_content = if mode == ChatMode::Agent && !written_files.is_empty() {
-                        let mut cleaned = String::new();
-                        let mut remaining = content.as_str();
-                        while let Some(start) = remaining.find("<<<FILE: ") {
-                            cleaned.push_str(&remaining[..start]);
-                            if let Some(end_pos) = remaining[start..].find("<<<END_FILE>>>") {
-                                remaining = &remaining[start + end_pos + "<<<END_FILE>>>".len()..];
-                            } else {
-                                break;
-                            }
+                panel.ai_replies_pending = panel.ai_replies_pending.saturating_sub(1);
+                match outcome {
+                    Ok((reply, usage)) => {
+                        panel.local_usage_tokens += usage.total_tokens();
+                        if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
+                            panel.local_usage_cost_usd += cost;
                         }
-                        cleaned.push_str(remaining);
-                        cleaned.trim().to_string()
-                    } else {
-                        content.clone()
-                    };
-                    if !display_content.is_empty() {
-                        panel.push_chat_entry(format!("AI ({})", mode.label()), display_content.into(), cx);
+                        if reply.is_empty() {
+                            cx.notify();
+                            return;
+                        }
+                        let label = format!("AI ({})", mode.label());
+                        if panel.connection == ConnectionState::Connected {
+                            panel.send_wire_message(
+                                BlueprintMessage::AiReply {
+                                    label: label.clone(),
+                                    text: reply.clone(),
+                                },
+                                cx,
+                            );
+                        }
+                        panel.push_chat_entry(label, reply.into(), cx);
+                    }
+                    Err(error) => {
+                        panel.push_system_message(format!("AI request failed: {error:#}").into(), cx);
                     }
                 }
             })
             .log_err();
         });
         self.ask_ai_tasks.push(task);
+    }
+
+    /// Pushes a file the agent just wrote to everyone else in the session,
+    /// so an agent-created file doesn't exist only on one machine. Respects
+    /// the same leader rule as the Share button.
+    fn share_written_file(&mut self, path: String, content: String, cx: &mut Context<Self>) {
+        if !self.may_share_files() || self.tracked_files.contains_key(&path) {
+            // Open, tracked files already propagate through the CRDT once
+            // Zed reloads them from disk.
+            return;
+        }
+        self.send_wire_message(BlueprintMessage::FileSave { path, content }, cx);
     }
 
     /// Manual "sync now" for whichever file is active. Every open file
@@ -1959,7 +2088,7 @@ impl BlueprintPanel {
             .conversation
             .iter()
             .filter_map(|entry| match entry {
-                ConversationEntry::Chat { sender, text } => {
+                ConversationEntry::Chat { sender, text, .. } => {
                     Some(format!("[{}] {}", sender, text))
                 }
                 _ => None,
@@ -2116,6 +2245,7 @@ impl BlueprintPanel {
             BlueprintMessage::Chat {
                 sender,
                 text: "@agent triage".to_string(),
+                author: None,
             },
             cx,
         );
@@ -2233,12 +2363,13 @@ impl BlueprintPanel {
             // Simulates the Globe-key tap that activates macOS dictation.
             // key code 63 is the Globe/Fn key; this is the same trigger
             // the system's own keyboard shortcut uses.
-            let _ = std::process::Command::new("osascript")
+            util::command::new_command("osascript")
                 .args([
                     "-e",
                     "tell application \"System Events\" to key code 63",
                 ])
-                .spawn();
+                .spawn()
+                .log_err();
         }
     }
 
@@ -2370,6 +2501,84 @@ impl BlueprintPanel {
         .detach_and_log_err(cx);
     }
 
+    /// Lands a peer's shared file on disk, but only when we don't already
+    /// have a different copy: overwriting local work nobody asked to lose is
+    /// worse than a missing update, and open files merge through the CRDT.
+    fn receive_shared_file(&mut self, sender: String, path: String, content: String, cx: &mut Context<Self>) {
+        let found = self.workspace.read_with(cx, |workspace, cx| {
+            let fs = workspace.app_state().fs.clone();
+            let root = workspace
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()?
+                .read(cx)
+                .abs_path()
+                .to_path_buf();
+            Some((fs, root))
+        });
+        let Ok(Some((fs, root))) = found else {
+            return;
+        };
+        let abs_path = match resolve_project_path(&root, &path) {
+            Ok((abs_path, _)) => abs_path,
+            Err(error) => {
+                log::warn!("ignoring shared file from {sender}: {error}");
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    if fs.is_file(&abs_path).await {
+                        let existing = fs.load(&abs_path).await?;
+                        return anyhow::Ok(Some(existing == content));
+                    }
+                    let parent = abs_path.parent().context("file path has no parent")?;
+                    fs.create_dir(parent).await?;
+                    fs.write(&abs_path, content.as_bytes()).await?;
+                    anyhow::Ok(None)
+                })
+                .await;
+            this.update(cx, |panel, cx| match outcome {
+                Ok(None) => panel.note_shared_file(sender, true, cx),
+                Ok(Some(false)) => panel.note_shared_file(sender, false, cx),
+                Ok(Some(true)) => {}
+                Err(error) => panel.push_system_message(
+                    format!("Couldn't save {path} shared by {}: {error}", short_sender(&sender)).into(),
+                    cx,
+                ),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn note_shared_file(&mut self, sender: String, created: bool, cx: &mut Context<Self>) {
+        if let Some(ConversationEntry::SharedFiles {
+            sender: last_sender,
+            created: created_count,
+            kept_local,
+        }) = self.conversation.last_mut()
+            && *last_sender == sender
+        {
+            if created {
+                *created_count += 1;
+            } else {
+                *kept_local += 1;
+            }
+            cx.notify();
+            return;
+        }
+        self.push_conversation(
+            ConversationEntry::SharedFiles {
+                sender,
+                created: usize::from(created),
+                kept_local: usize::from(!created),
+            },
+            cx,
+        );
+    }
+
     fn handle_incoming_text(&mut self, text: String, cx: &mut Context<Self>) {
         if let Ok(notice) = serde_json::from_str::<ServerNotice>(&text) {
             match notice {
@@ -2412,10 +2621,8 @@ impl BlueprintPanel {
                     self.presence = presence;
                     self.metrics = metrics;
                     for entry in chat_history {
-                        self.conversation.push(ConversationEntry::Chat {
-                            sender: entry.sender,
-                            text: entry.text.into(),
-                        });
+                        let entry = self.chat_entry(entry.sender, entry.text.into(), cx);
+                        self.conversation.push(entry);
                     }
                     if let Some(digest) = catch_up {
                         self.conversation.push(ConversationEntry::System(digest.into()));
@@ -2431,6 +2638,15 @@ impl BlueprintPanel {
                     self.presence.remove(&user_id);
                     self.peer_count = self.peer_count.saturating_sub(1);
                     cx.notify();
+                }
+                ServerNotice::FileSaved {
+                    path,
+                    sender,
+                    content,
+                } => {
+                    if !self.is_own_sender(&sender) && !self.tracked_files.contains_key(&path) {
+                        self.receive_shared_file(sender, path, content, cx);
+                    }
                 }
                 ServerNotice::MetricsUpdate { metrics } => {
                     self.metrics = metrics;
@@ -2594,7 +2810,14 @@ impl BlueprintPanel {
                     .insert(sender, std::time::Instant::now());
                 self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
             }
-            Ok(BlueprintMessage::Chat { sender, text }) => {
+            Ok(BlueprintMessage::Chat {
+                sender,
+                text,
+                author,
+            }) => {
+                if author.is_some_and(|author| self.is_own_sender(&author)) {
+                    return;
+                }
                 self.push_chat_entry(sender, text.into(), cx);
             }
             // The client only ever sends these; the server replies to them with
@@ -2602,6 +2825,7 @@ impl BlueprintPanel {
             // acknowledgements (handled above, as `ServerNotice` variants, or
             // not at all), never by echoing this exact outbound shape back.
             Ok(BlueprintMessage::FileSave { .. })
+            | Ok(BlueprintMessage::AiReply { .. })
             | Ok(BlueprintMessage::BufferJoin { .. })
             | Ok(BlueprintMessage::BufferOp { .. })
             | Ok(BlueprintMessage::CursorMoved { .. }) => {}
@@ -2612,11 +2836,7 @@ impl BlueprintPanel {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        if self.email_editor.focus_handle(cx).is_focused(window)
-            || self.password_editor.focus_handle(cx).is_focused(window)
-        {
-            self.login(window, cx);
-        } else if self.join_session_editor.focus_handle(cx).is_focused(window) {
+        if self.join_session_editor.focus_handle(cx).is_focused(window) {
             self.join_session(window, cx);
         } else if self.chat_input_editor.focus_handle(cx).is_focused(window) {
             self.send_chat(window, cx);
@@ -2624,80 +2844,223 @@ impl BlueprintPanel {
     }
 
     /// Renders a single entry from the unified conversation list.
-    fn render_conversation_entry(&self, index: usize, entry: &ConversationEntry) -> impl IntoElement {
+    fn render_conversation_entry(
+        &self,
+        index: usize,
+        entry: &ConversationEntry,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let id = SharedString::from(format!("blueprint_conv_{index}"));
+        let status_line = |icon: IconName, color: Color, text: SharedString| {
+            h_flex()
+                .id(id.clone())
+                .w_full()
+                .px_2()
+                .gap_1p5()
+                .items_start()
+                .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(gpui::px(0.))
+                        .child(Label::new(text).color(Color::Muted).size(LabelSize::Small)),
+                )
+                .into_any_element()
+        };
         match entry {
-            ConversationEntry::System(text) => div()
-                .id(SharedString::from(format!("blueprint_conv_{index}")))
-                .w_full()
-                .px_2()
-                .child(Label::new(text.clone()).color(Color::Muted).size(LabelSize::Small))
-                .into_any_element(),
-            ConversationEntry::Incoming(text) => div()
-                .id(SharedString::from(format!("blueprint_conv_{index}")))
-                .w_full()
-                .px_2()
-                .child(Label::new(text.clone()).color(Color::Default).size(LabelSize::Small))
-                .into_any_element(),
-            ConversationEntry::Chat { sender, text } => {
-                let label = chat_label(sender);
-                let is_agent = sender == AGENT_SENDER_ID || sender.starts_with("AI (");
-                let is_own_message = matches!(
-                    &self.auth,
-                    AuthState::LoggedIn { user_id, .. } if sender == user_id
+            ConversationEntry::System(text) => status_line(IconName::Info, Color::Muted, text.clone()),
+            ConversationEntry::Incoming(text) => status_line(IconName::UserGroup, Color::Accent, text.clone()),
+            ConversationEntry::Tool { summary, is_error } => {
+                let (icon, color) = if *is_error {
+                    (IconName::XCircle, Color::Error)
+                } else {
+                    (IconName::Check, Color::Success)
+                };
+                status_line(icon, color, summary.clone())
+            }
+            ConversationEntry::SharedFiles {
+                sender,
+                created,
+                kept_local,
+            } => {
+                let mut text = format!(
+                    "{} shared {created} new file{}",
+                    short_sender(sender),
+                    if *created == 1 { "" } else { "s" }
                 );
+                if *kept_local > 0 {
+                    text.push_str(&format!(" · kept your own copy of {kept_local} that differ"));
+                }
+                status_line(IconName::FileTree, Color::Accent, text.into())
+            }
+            ConversationEntry::CommandApproval {
+                id: approval_id,
+                command,
+                decision,
+            } => {
+                let approval_id = *approval_id;
+                let colors = cx.theme().colors();
+                v_flex()
+                    .id(id)
+                    .mx_2()
+                    .p_2()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.editor_background)
+                    .child(
+                        Label::new("The agent wants to run a command")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(command.clone()).size(LabelSize::Small).buffer_font(cx))
+                    .child(match decision {
+                        None => h_flex()
+                            .gap_1()
+                            .justify_end()
+                            .child(
+                                Button::new(SharedString::from(format!("blueprint_deny_{approval_id}")), "Deny")
+                                    .on_click(cx.listener(move |panel, _, _window, cx| {
+                                        panel.resolve_command_approval(approval_id, false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("blueprint_allow_{approval_id}")), "Run")
+                                    .style(ButtonStyle::Filled)
+                                    .on_click(cx.listener(move |panel, _, _window, cx| {
+                                        panel.resolve_command_approval(approval_id, true, cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                        Some(true) => Label::new("Allowed").size(LabelSize::Small).color(Color::Success).into_any_element(),
+                        Some(false) => Label::new("Denied").size(LabelSize::Small).color(Color::Muted).into_any_element(),
+                    })
+                    .into_any_element()
+            }
+            ConversationEntry::Chat {
+                sender,
+                text,
+                markdown,
+            } => {
+                let is_agent = sender == AGENT_SENDER_ID || sender.starts_with("AI (");
+                let is_own_message = self.is_own_sender(sender);
+                let label = if is_own_message { "You".to_string() } else { chat_label(sender) };
                 let sender_color = if is_agent {
                     Color::Accent
                 } else if is_own_message {
-                    Color::Modified
+                    Color::Default
                 } else {
                     Color::Muted
                 };
+                let colors = cx.theme().colors();
+                let bubble_background = if is_own_message {
+                    colors.element_selected
+                } else if is_agent {
+                    colors.editor_background
+                } else {
+                    colors.element_background
+                };
                 v_flex()
-                    .id(SharedString::from(format!("blueprint_conv_{index}")))
+                    .id(id)
                     .w_full()
-                    .gap_0p5()
                     .px_2()
-                    .py_1()
+                    .when(is_own_message, |this| this.items_end())
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_2()
-                            .child(Label::new(label).size(LabelSize::XSmall).color(sender_color))
-                            .child(CopyButton::new(
-                                SharedString::from(format!("blueprint_copy_conv_{index}")),
-                                text.clone(),
-                            )),
+                        v_flex()
+                            .max_w_full()
+                            .gap_0p5()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(bubble_background)
+                            .border_1()
+                            .border_color(colors.border_variant)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .when(is_agent, |this| {
+                                                this.child(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall).color(Color::Accent))
+                                            })
+                                            .child(Label::new(label).size(LabelSize::XSmall).color(sender_color)),
+                                    )
+                                    .child(CopyButton::new(
+                                        SharedString::from(format!("blueprint_copy_conv_{index}")),
+                                        text.clone(),
+                                    )),
+                            )
+                            .child(
+                                div().text_sm().child(MarkdownElement::new(
+                                    markdown.clone(),
+                                    MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                                )),
+                            ),
                     )
-                    .child(Label::new(text.clone()).size(LabelSize::Small))
                     .into_any_element()
             }
         }
     }
 
-    /// The panel's dedicated sign-in screen. This is the only thing the panel
-    /// ALL the panel renders while I-mode is off — no login, no session,
-    /// no chat reachable at all. This is what makes the I-mode toggle a
-    /// real transformation instead of a setting that only changes a label.
-    fn render_i_mode_off_view(&self, _cx: &Context<Self>) -> impl IntoElement {
-        div()
+    fn status_summary(&self, i_mode_on: bool) -> SharedString {
+        if !i_mode_on {
+            return "Solo".into();
+        }
+        match (&self.auth, self.connection) {
+            (AuthState::LoggedOut | AuthState::LoggingIn, _) => "Signed out".into(),
+            (_, ConnectionState::Connecting) => "Connecting…".into(),
+            (_, ConnectionState::Disconnected) => "Not in a session".into(),
+            (_, ConnectionState::Connected) => {
+                let people = self.peer_count.max(1);
+                format!("{people} {}", if people == 1 { "person" } else { "people" }).into()
+            }
+        }
+    }
+
+    /// I-mode off: the AI still works on your project, just privately — no
+    /// sign-in, no session. Turning I-mode on adds sharing on top.
+    fn render_solo_view(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("blueprint_solo_view")
             .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .p(gpui::px(24.))
             .child(
-                div()
-                    .text_size(gpui::px(15.))
-                    .child(Label::new("Solo mode").color(Color::Default)),
+                v_flex()
+                    .id("blueprint_solo_content")
+                    .flex_1()
+                    .min_h(gpui::px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.conversation_scroll)
+                    .when(self.conversation.is_empty(), |this| {
+                        this.child(
+                            v_flex()
+                                .p_3()
+                                .gap_2()
+                                .child(Label::new("Solo mode").size(LabelSize::Large))
+                                .child(
+                                    Label::new(
+                                        "The AI below works on this project with you — it can read your files, \
+                                         create and edit them, and run commands. Nothing is shared.",
+                                    )
+                                    .color(Color::Muted)
+                                    .size(LabelSize::Small),
+                                )
+                                .child(
+                                    Button::new("blueprint_solo_turn_on", "Turn on I-mode to collaborate")
+                                        .start_icon(Icon::new(IconName::UserGroup))
+                                        .style(ButtonStyle::Filled)
+                                        .on_click(cx.listener(|panel, _, _window, cx| {
+                                            panel.toggle_i_mode(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(self.render_conversation_list(window, cx)),
             )
-            .child(
-                div().text_size(gpui::px(13.)).child(
-                    Label::new("Turn on I-mode above to collaborate with your team.")
-                        .color(Color::Muted),
-                ),
-            )
+            .child(self.render_chat_composer(cx))
     }
 
     /// renders while logged out — no session/blueprint/chat UI is reachable
@@ -2705,7 +3068,7 @@ impl BlueprintPanel {
     /// The panel's dedicated sign-in screen: this is ALL the panel renders
     /// while logged out — no feed, no blueprint section, no chat.
     fn render_login_view(&self, cx: &Context<Self>) -> impl IntoElement {
-        let pending = matches!(self.auth, AuthState::LoggingIn | AuthState::Registering);
+        let pending = matches!(self.auth, AuthState::LoggingIn);
 
         div()
             .size_full()
@@ -2820,100 +3183,97 @@ impl BlueprintPanel {
                 .disabled(true)
                 .into_any_element(),
             ConnectionState::Connected => {
+                let session_id = self.current_session_id.clone().unwrap_or_default();
+                // The name is the headline; the raw id stays copyable for the
+                // manual-join case but is no longer something to read aloud.
+                let title = self
+                    .current_session_name
+                    .clone()
+                    .unwrap_or_else(|| session_id.clone());
                 v_flex()
                     .gap_2()
-                    .when_some(self.current_session_id.clone(), |this, session_id| {
-                        // The raw id is still here (and copyable) for the
-                        // rare manual-join case, but it's no longer the
-                        // headline: the session name the creator typed is
-                        // what should stay visible day to day, and sharing
-                        // access is meant to go through "Invite by email"
-                        // below, not reading this id aloud or pasting it
-                        // somewhere by hand.
-                        let title = self
-                            .current_session_name
-                            .clone()
-                            .unwrap_or_else(|| session_id.clone());
-                        this.child(
-                            v_flex()
-                                .gap_1()
-                                .child(Label::new("Session:").color(Color::Muted))
-                                .child(Label::new(title).truncate_middle())
-                                .when_some(self.current_session_goal.clone(), |this, goal| {
-                                    this.child(
-                                        Label::new(goal)
-                                            .color(Color::Muted)
-                                            .size(LabelSize::Small),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .child(
-                                            div().flex_1().min_w(gpui::px(0.)).child(
-                                                Label::new(session_id.clone())
-                                                    .truncate_middle()
-                                                    .color(Color::Muted)
-                                                    .size(LabelSize::Small),
-                                            ),
-                                        )
-                                        .child(CopyButton::new(
-                                            "blueprint_copy_session_id",
-                                            session_id,
-                                        )),
-                                ),
-                        )
-                    })
                     .child(
-                        v_flex()
+                        h_flex()
+                            .w_full()
                             .gap_1()
-                            .child(Label::new("Invite by email:").color(Color::Muted))
+                            .child(Indicator::dot().color(Color::Success))
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().flex_1().child(self.invite_email_editor.clone()))
-                                    .child(
-                                        Button::new("blueprint_send_invite", "Invite").on_click(
-                                            cx.listener(|panel, _, window, cx| {
-                                                panel.send_invite(window, cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(Label::new("Share with the session:").color(Color::Muted))
-                            .child(
-                                // Files you open sync live on their own —
-                                // this is only for pushing files nobody's
-                                // opened yet, e.g. so a new peer sees the
-                                // whole codebase immediately instead of
-                                // waiting for someone to open each file.
-                                Label::new(
-                                    "Only needed to pre-seed files nobody's opened yet — files you open sync automatically.",
-                                )
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
+                                div()
+                                    .flex_1()
+                                    .min_w(gpui::px(0.))
+                                    .child(Label::new(title).truncate()),
                             )
-                            .child(div().w_full().child(self.share_scope_editor.clone()))
+                            .child(CopyButton::new("blueprint_copy_session_id", session_id).tooltip_label("Copy session ID"))
                             .child(
-                                Button::new("blueprint_share_files", "Share")
-                                    .start_icon(Icon::new(IconName::Share))
+                                IconButton::new(
+                                    "blueprint_session_tools",
+                                    if self.show_session_tools { IconName::ChevronUp } else { IconName::ChevronDown },
+                                )
+                                .icon_size(IconSize::Small)
+                                .toggle_state(self.show_session_tools)
+                                .tooltip(Tooltip::text("Invite & share"))
+                                .on_click(cx.listener(|panel, _, _window, cx| {
+                                    panel.show_session_tools = !panel.show_session_tools;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                IconButton::new("blueprint_disconnect", IconName::Exit)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Leave session"))
                                     .on_click(cx.listener(|panel, _, _window, cx| {
-                                        panel.share_project_files(cx);
+                                        panel.disconnect(cx);
                                     })),
                             ),
                     )
-                    .child(
-                        Button::new("blueprint_disconnect", "Disconnect")
-                            .start_icon(Icon::new(IconName::Close))
-                            .on_click(cx.listener(|panel, _, _window, cx| {
-                                panel.disconnect(cx);
-                            })),
-                    )
+                    .when_some(self.current_session_goal.clone(), |this, goal| {
+                        this.child(Label::new(goal).color(Color::Muted).size(LabelSize::Small))
+                    })
+                    .when(self.show_session_tools, |this| {
+                        this.child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("Invite by email").color(Color::Muted).size(LabelSize::Small))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(div().flex_1().child(self.invite_email_editor.clone()))
+                                        .child(Button::new("blueprint_send_invite", "Invite").on_click(
+                                            cx.listener(|panel, _, window, cx| {
+                                                panel.send_invite(window, cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("Share files with the session").color(Color::Muted).size(LabelSize::Small))
+                                .child(
+                                    // Open files sync on their own; this pre-seeds
+                                    // files nobody has opened yet, e.g. so a new
+                                    // peer gets the whole codebase immediately.
+                                    Label::new(
+                                        "Open files sync automatically. Use this to send files nobody has open yet — teammates get any they don't already have.",
+                                    )
+                                    .color(Color::Muted)
+                                    .size(LabelSize::XSmall),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(div().flex_1().child(self.share_scope_editor.clone()))
+                                        .child(
+                                            Button::new("blueprint_share_files", "Share")
+                                                .start_icon(Icon::new(IconName::Share))
+                                                .disabled(!self.may_share_files())
+                                                .on_click(cx.listener(|panel, _, _window, cx| {
+                                                    panel.share_project_files(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
         }
@@ -2922,7 +3282,7 @@ impl BlueprintPanel {
     /// Everything shown once the user is authenticated: session controls,
     /// the blueprint section, the status feed, and chat. No auth fields live
     /// here — those only ever appear in `render_login_view`.
-    fn render_session_view(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_session_view(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         // Two-layer layout: an inner scrollable area takes up all remaining
         // space and holds every section above the composer; the composer
         // itself lives outside that scroll region so it stays pinned at the
@@ -2936,6 +3296,7 @@ impl BlueprintPanel {
                     .flex_1()
                     .min_h(gpui::px(0.))
                     .overflow_y_scroll()
+                    .track_scroll(&self.conversation_scroll)
                     .child(
                         v_flex()
                             .p_2()
@@ -2944,11 +3305,13 @@ impl BlueprintPanel {
                             .border_color(cx.theme().colors().border)
                             .child(self.render_session_area(cx)),
                     )
-                    .child(self.render_presence_and_metrics(cx))
-                    .children(self.render_pending_plan(cx))
-                    .child(self.render_tracked_files(cx))
-                    .child(self.render_blueprint_section(cx))
-                    .child(self.render_conversation_list(cx)),
+                    .when(self.connection == ConnectionState::Connected, |this| {
+                        this.child(self.render_presence_and_metrics(cx))
+                            .children(self.render_pending_plan(cx))
+                            .child(self.render_tracked_files(cx))
+                            .child(self.render_blueprint_section(cx))
+                    })
+                    .child(self.render_conversation_list(window, cx)),
             )
             .child(self.render_chat_composer(cx))
     }
@@ -3042,7 +3405,12 @@ impl BlueprintPanel {
                         .child(Label::new(status_label).color(status_color))
                 }))
             })
-            .child(
+            .when(
+                self.metrics.merges_applied > 0
+                    || self.metrics.divergences_caught > 0
+                    || self.metrics.lane_warnings > 0
+                    || self.metrics.estimated_cost_usd > 0.0,
+                |this| this.child(
                 // `flex_wrap` because the panel's default width (320px, see
                 // `default_size`) is too narrow for all four of these on one
                 // line — short labels, since even wrapped, "Divergences
@@ -3068,7 +3436,7 @@ impl BlueprintPanel {
                         Label::new(format!("Shared key cost: ${:.4}", self.metrics.estimated_cost_usd))
                             .color(Color::Muted),
                     ),
-            )
+            ))
             .when(self.local_usage_tokens > 0, |this| {
                 this.child(
                     Label::new(format!(
@@ -3212,23 +3580,56 @@ impl BlueprintPanel {
             )
     }
 
-    fn render_conversation_list(&self, _cx: &Context<Self>) -> impl IntoElement {
+    fn render_conversation_list(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let empty_hint = match (CollabModeSetting::is_multi_user(cx), self.connection) {
+            (false, _) => None,
+            (true, ConnectionState::Connected) => Some("No messages yet. Say hi, or ask the AI something."),
+            (true, _) => Some("You can chat with the AI now, or create or join a session above to work with others."),
+        };
         v_flex()
             .id("blueprint_conversation")
-            .gap_1()
-            .p_2()
+            .gap_2()
+            .py_2()
             .when(self.conversation.is_empty(), |this| {
-                this.child(
-                    Label::new("No activity yet. Create or join a session to get started.")
-                        .color(Color::Muted),
-                )
+                this.children(empty_hint.map(|hint| {
+                    div().px_2().child(Label::new(hint).color(Color::Muted).size(LabelSize::Small))
+                }))
             })
             .children(
                 self.conversation
                     .iter()
                     .enumerate()
-                    .map(|(index, entry)| self.render_conversation_entry(index, entry)),
+                    .map(|(index, entry)| self.render_conversation_entry(index, entry, window, cx)),
             )
+            .when(self.ai_replies_pending > 0, |this| {
+                this.child(
+                    h_flex()
+                        .px_2()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::ArrowCircle)
+                                .size(IconSize::XSmall)
+                                .color(Color::Accent)
+                                .with_rotate_animation(2),
+                        )
+                        .child(
+                            Label::new(if self.chat_mode == ChatMode::Agent {
+                                "AI is working…"
+                            } else {
+                                "AI is thinking…"
+                            })
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("blueprint_stop_ai", "Stop")
+                                .label_size(LabelSize::Small)
+                                .style(ButtonStyle::Subtle)
+                                .on_click(cx.listener(|panel, _, _window, cx| panel.stop_ai(cx))),
+                        ),
+                )
+            })
     }
 
     /// Top utility row — reasoning picker, R/T/S session buttons, and the
@@ -3312,47 +3713,29 @@ impl BlueprintPanel {
             })
     }
 
-    /// Bottom row — mode picker (popup) on the left, model picker and send button on the right.
+    /// Bottom row — mode buttons on the left, model picker and send button on the right.
     fn render_chat_mode_selector(&self, cx: &Context<Self>) -> impl IntoElement {
-        let current_mode = self.chat_mode;
-        let weak_panel = cx.entity().downgrade();
         h_flex()
             .gap_1()
             .px_2()
             .py_1()
             .justify_between()
             .child(
-                PopoverMenu::new("blueprint_chat_mode_popup")
-                    .trigger(
-                        Button::new("blueprint_chat_mode_trigger", current_mode.label())
-                            .style(ButtonStyle::Subtle)
-                            .label_size(LabelSize::Small),
-                    )
-                    .menu(move |window, cx| {
-                        let weak = weak_panel.clone();
-                        Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                            let weak2 = weak.clone();
-                            let weak3 = weak.clone();
-                            menu.entry("Ask", None, move |_window, cx| {
-                                weak.update(cx, |panel, cx| {
-                                    panel.chat_mode = ChatMode::Ask;
-                                    cx.notify();
-                                }).log_err();
-                            })
-                            .entry("Plan", None, move |_window, cx| {
-                                weak2.update(cx, |panel, cx| {
-                                    panel.chat_mode = ChatMode::Plan;
-                                    cx.notify();
-                                }).log_err();
-                            })
-                            .entry("Agent", None, move |_window, cx| {
-                                weak3.update(cx, |panel, cx| {
-                                    panel.chat_mode = ChatMode::Agent;
-                                    cx.notify();
-                                }).log_err();
-                            })
+                h_flex().gap_1().children(
+                    [ChatMode::Ask, ChatMode::Plan, ChatMode::Agent].map(|mode| {
+                        Button::new(
+                            SharedString::from(format!("blueprint_chat_mode_{}", mode.label())),
+                            mode.label(),
+                        )
+                        .style(ButtonStyle::Subtle)
+                        .label_size(LabelSize::Small)
+                        .toggle_state(self.chat_mode == mode)
+                        .on_click(cx.listener(move |panel, _, _window, cx| {
+                            panel.chat_mode = mode;
+                            cx.notify();
                         }))
                     }),
+                ),
             )
             .child(
                 h_flex()
@@ -3490,6 +3873,391 @@ impl BlueprintPanel {
                     .child(self.render_chat_mode_selector(cx)),
             )
     }
+}
+
+fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
+    let path_only = |description: &str| {
+        serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": description}},
+            "required": ["path"]
+        })
+    };
+    vec![
+        LanguageModelRequestTool::function(
+            "create_file".into(),
+            "Creates or completely overwrites a file with the given content. Use for new files or full rewrites.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to project root"},
+                    "content": {"type": "string", "description": "Full file content to write"}
+                },
+                "required": ["path", "content"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "edit_file".into(),
+            "Replaces one exact, unique occurrence of old_str with new_str in an existing file. Read the file first so old_str matches exactly.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to project root"},
+                    "old_str": {"type": "string", "description": "Exact text currently in the file; must occur exactly once"},
+                    "new_str": {"type": "string", "description": "Replacement text"}
+                },
+                "required": ["path", "old_str", "new_str"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "read_file".into(),
+            "Reads the full content of a file in the project.".into(),
+            path_only("File path relative to project root"),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "list_files".into(),
+            "Lists the entries of a directory in the project (directories end with /).".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Directory relative to project root; empty or . for the root"}}
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "run_command".into(),
+            "Runs a shell command (sh -c) in the project and returns its exit code, stdout and stderr. Times out after 120 seconds. Use for builds, tests, installs and inspection.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to run"},
+                    "cwd": {"type": "string", "description": "Optional working directory relative to project root"}
+                },
+                "required": ["command"]
+            }),
+            false,
+        ),
+    ]
+}
+
+// Tool output goes straight back into the model's context on the next turn,
+// so a huge file read or a chatty build log must not crowd out everything
+// else in the request.
+const AGENT_TOOL_OUTPUT_LIMIT: usize = 20_000;
+const AGENT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const AGENT_MAX_TURNS: usize = 12;
+
+struct AgentToolResult {
+    output: String,
+    summary: String,
+    is_error: bool,
+    // Set when the tool wrote a file, so the caller can share the new
+    // content with the session — the write itself only touches local disk.
+    written_file: Option<(String, String)>,
+}
+
+impl AgentToolResult {
+    fn success(output: String, summary: String) -> Self {
+        Self {
+            output,
+            summary,
+            is_error: false,
+            written_file: None,
+        }
+    }
+
+    fn failure(output: String, summary: String) -> Self {
+        Self {
+            output,
+            summary,
+            is_error: true,
+            written_file: None,
+        }
+    }
+}
+
+/// Joins a model- or peer-supplied path onto the project root, refusing
+/// anything that would land outside it (`..`, or an absolute path elsewhere).
+fn resolve_project_path(
+    root: &std::path::Path,
+    path: &str,
+) -> anyhow::Result<(std::path::PathBuf, String)> {
+    let trimmed = path.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "missing path");
+    let requested = std::path::Path::new(trimmed);
+    let relative = if requested.is_absolute() {
+        requested
+            .strip_prefix(root)
+            .with_context(|| format!("{trimmed} is outside the project"))?
+    } else {
+        requested
+    };
+    // The context names the project folder, so models often write
+    // "<folder>/src/x" for "src/x"; accept that unless a real child folder
+    // with the same name exists.
+    let relative = match (relative.components().next(), root.file_name()) {
+        (Some(std::path::Component::Normal(first)), Some(root_name))
+            if first == root_name && !root.join(first).exists() =>
+        {
+            relative.strip_prefix(first).unwrap_or(relative)
+        }
+        _ => relative,
+    };
+    let mut resolved = root.to_path_buf();
+    let mut normalized = Vec::new();
+    for component in relative.components() {
+        match component {
+            // Peers and the model can create files, and anything under .git
+            // (hooks especially) runs as code on the next git command.
+            std::path::Component::Normal(part) if part.eq_ignore_ascii_case(".git") => {
+                anyhow::bail!("{trimmed} is inside .git, which is off limits")
+            }
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                normalized.push(part.to_string_lossy().to_string());
+            }
+            std::path::Component::CurDir => {}
+            _ => anyhow::bail!("{trimmed} must stay inside the project"),
+        }
+    }
+    anyhow::ensure!(!normalized.is_empty(), "missing path");
+    Ok((resolved, normalized.join("/")))
+}
+
+fn truncate_for_model(mut text: String) -> String {
+    if text.len() <= AGENT_TOOL_OUTPUT_LIMIT {
+        return text;
+    }
+    let total = text.len();
+    let mut cut = AGENT_TOOL_OUTPUT_LIMIT;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str(&format!("\n…[truncated {} of {total} bytes]", total - cut));
+    text
+}
+
+/// Runs one agent tool call. Does blocking file IO, so callers must run it
+/// on the background executor, never the UI thread.
+async fn execute_agent_tool(
+    name: &str,
+    input: &serde_json::Value,
+    workspace_root: Option<&std::path::Path>,
+    executor: &gpui::BackgroundExecutor,
+) -> AgentToolResult {
+    let Some(root) = workspace_root else {
+        return AgentToolResult::failure(
+            "No project folder is open, so there is nowhere to read or write files.".into(),
+            "no project open".into(),
+        );
+    };
+    let string_arg = |key: &str| input[key].as_str().unwrap_or_default();
+    let resolve = |key: &str| resolve_project_path(root, string_arg(key));
+
+    match name {
+        "create_file" => {
+            let (abs_path, path) = match resolve("path") {
+                Ok(resolved) => resolved,
+                Err(error) => return AgentToolResult::failure(format!("Error: {error}"), error.to_string()),
+            };
+            let content = string_arg("content");
+            let write = abs_path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&abs_path, content));
+            match write {
+                Ok(()) => AgentToolResult {
+                    written_file: Some((path.clone(), content.to_string())),
+                    ..AgentToolResult::success(
+                        format!("Created {path} ({} bytes)", content.len()),
+                        format!("created {path}"),
+                    )
+                },
+                Err(error) => AgentToolResult::failure(
+                    format!("Error writing {path}: {error}"),
+                    format!("failed to write {path}"),
+                ),
+            }
+        }
+        "edit_file" => {
+            let (abs_path, path) = match resolve("path") {
+                Ok(resolved) => resolved,
+                Err(error) => return AgentToolResult::failure(format!("Error: {error}"), error.to_string()),
+            };
+            let old_str = string_arg("old_str");
+            let new_str = string_arg("new_str");
+            if old_str.is_empty() {
+                return AgentToolResult::failure(
+                    "Error: old_str is empty — use create_file to write a whole file.".into(),
+                    format!("empty old_str for {path}"),
+                );
+            }
+            let current = match std::fs::read_to_string(&abs_path) {
+                Ok(current) => current,
+                Err(error) => {
+                    return AgentToolResult::failure(
+                        format!("Error reading {path}: {error}"),
+                        format!("could not read {path}"),
+                    );
+                }
+            };
+            match current.matches(old_str).count() {
+                0 => AgentToolResult::failure(
+                    format!("Error: old_str not found in {path}. Read the file and retry with exact text."),
+                    format!("old_str not found in {path}"),
+                ),
+                1 => {
+                    let updated = current.replacen(old_str, new_str, 1);
+                    match std::fs::write(&abs_path, &updated) {
+                        Ok(()) => AgentToolResult {
+                            written_file: Some((path.clone(), updated)),
+                            ..AgentToolResult::success(format!("Edited {path}"), format!("edited {path}"))
+                        },
+                        Err(error) => AgentToolResult::failure(
+                            format!("Error writing {path}: {error}"),
+                            format!("failed to write {path}"),
+                        ),
+                    }
+                }
+                count => AgentToolResult::failure(
+                    format!("Error: old_str matches {count} places in {path}; include more surrounding text so it is unique."),
+                    format!("ambiguous edit in {path}"),
+                ),
+            }
+        }
+        "read_file" => {
+            let (abs_path, path) = match resolve("path") {
+                Ok(resolved) => resolved,
+                Err(error) => return AgentToolResult::failure(format!("Error: {error}"), error.to_string()),
+            };
+            match std::fs::read_to_string(&abs_path) {
+                Ok(content) => {
+                    AgentToolResult::success(truncate_for_model(content), format!("read {path}"))
+                }
+                Err(error) => AgentToolResult::failure(
+                    format!("Error reading {path}: {error}"),
+                    format!("could not read {path}"),
+                ),
+            }
+        }
+        "list_files" => {
+            let directory = string_arg("path");
+            let (abs_path, display) = if directory.trim().is_empty() || directory.trim() == "." {
+                (root.to_path_buf(), ".".to_string())
+            } else {
+                match resolve_project_path(root, directory) {
+                    Ok(resolved) => resolved,
+                    Err(error) => return AgentToolResult::failure(format!("Error: {error}"), error.to_string()),
+                }
+            };
+            match std::fs::read_dir(&abs_path) {
+                Ok(entries) => {
+                    let mut names: Vec<String> = entries
+                        .filter_map(|entry| entry.log_err())
+                        .map(|entry| {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                                format!("{name}/")
+                            } else {
+                                name
+                            }
+                        })
+                        .collect();
+                    names.sort();
+                    AgentToolResult::success(
+                        truncate_for_model(names.join("\n")),
+                        format!("listed {display}"),
+                    )
+                }
+                Err(error) => AgentToolResult::failure(
+                    format!("Error listing {display}: {error}"),
+                    format!("could not list {display}"),
+                ),
+            }
+        }
+        "run_command" => {
+            let command = string_arg("command");
+            if command.trim().is_empty() {
+                return AgentToolResult::failure("Error: missing command".into(), "missing command".into());
+            }
+            let cwd = match string_arg("cwd").trim() {
+                "" | "." => root.to_path_buf(),
+                relative => match resolve_project_path(root, relative) {
+                    Ok((resolved, _)) => resolved,
+                    Err(error) => return AgentToolResult::failure(format!("Error: {error}"), error.to_string()),
+                },
+            };
+            run_shell_command(command, &cwd, executor).await
+        }
+        unknown => AgentToolResult::failure(
+            format!("Unknown tool: {unknown}"),
+            format!("unknown tool {unknown}"),
+        ),
+    }
+}
+
+async fn run_shell_command(
+    command: &str,
+    cwd: &std::path::Path,
+    executor: &gpui::BackgroundExecutor,
+) -> AgentToolResult {
+    let short_command: String = command.chars().take(60).collect();
+    let mut child = util::command::new_command("sh");
+    child
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(util::command::Stdio::null())
+        .stdout(util::command::Stdio::piped())
+        .stderr(util::command::Stdio::piped())
+        // Dropping the output future on timeout must actually stop the process.
+        .kill_on_drop(true);
+    let output = Box::pin(child.output());
+    let timeout = executor.timer(AGENT_COMMAND_TIMEOUT);
+    let output = match futures::future::select(output, timeout).await {
+        futures::future::Either::Left((output, _)) => output,
+        futures::future::Either::Right(_) => {
+            return AgentToolResult::failure(
+                format!(
+                    "Command timed out after {}s and was stopped.",
+                    AGENT_COMMAND_TIMEOUT.as_secs()
+                ),
+                format!("`{short_command}` timed out"),
+            );
+        }
+    };
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            return AgentToolResult::failure(
+                format!("Failed to run command: {error}"),
+                format!("`{short_command}` failed to start"),
+            );
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (_, true) => stdout,
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\nstderr:\n{stderr}"),
+    };
+    let exit = output
+        .status
+        .code()
+        .map_or_else(|| "signal".to_string(), |code| code.to_string());
+    let result = if output.status.success() {
+        AgentToolResult::success
+    } else {
+        AgentToolResult::failure
+    };
+    result(
+        truncate_for_model(format!("exit {exit}\n{combined}")),
+        format!("`{short_command}` (exit {exit})"),
+    )
 }
 
 /// Estimates the USD cost of `usage` using `model`'s own advertised pricing
@@ -3641,27 +4409,6 @@ where
 struct AuthResult {
     token: String,
     user_id: String,
-}
-
-async fn request_token(
-    cx: &mut AsyncWindowContext,
-    path: &'static str,
-    email: String,
-    password: String,
-) -> anyhow::Result<AuthResult> {
-    #[derive(Deserialize)]
-    struct AuthResponse {
-        token: String,
-        user_id: String,
-    }
-
-    let body = serde_json::json!({ "email": email, "password": password });
-    let response: AuthResponse =
-        blueprint_request(cx, reqwest::Method::POST, path.to_string(), None, Some(body)).await?;
-    Ok(AuthResult {
-        token: response.token,
-        user_id: response.user_id,
-    })
 }
 
 /// Opens the user's real browser to blueprint-server's
@@ -4002,7 +4749,7 @@ impl Focusable for BlueprintPanel {
 impl EventEmitter<PanelEvent> for BlueprintPanel {}
 
 impl Render for BlueprintPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let i_mode_on = CollabModeSetting::is_multi_user(cx);
         // The actual gate: with I-mode off, nothing below this header
         // renders at all — no login, no session controls, no chat — so
@@ -4011,9 +4758,9 @@ impl Render for BlueprintPanel {
         // exist underneath if the user had something in progress, but
         // there's nothing to interact with until I-mode is back on.
         let content = if !i_mode_on {
-            self.render_i_mode_off_view(cx).into_any_element()
+            self.render_solo_view(window, cx).into_any_element()
         } else if matches!(self.auth, AuthState::LoggedIn { .. }) {
-            self.render_session_view(cx).into_any_element()
+            self.render_session_view(window, cx).into_any_element()
         } else {
             self.render_login_view(cx).into_any_element()
         };
@@ -4032,19 +4779,21 @@ impl Render for BlueprintPanel {
                     .py_1()
                     .border_b_1()
                     .border_color(cx.theme().colors().border)
-                    .child(Label::new("I-mode").color(Color::Muted))
                     .child(
-                        Button::new(
-                            "blueprint_toggle_i_mode",
-                            if i_mode_on { "On" } else { "Off" },
-                        )
-                        .toggle_state(i_mode_on)
-                        .on_click(cx.listener(|panel, _, _window, cx| {
-                            panel.toggle_i_mode(cx);
-                        })),
+                        h_flex()
+                            .gap_2()
+                            .min_w(gpui::px(0.))
+                            .child(Label::new("I-mode"))
+                            .child(Label::new(self.status_summary(i_mode_on)).color(Color::Muted).size(LabelSize::Small).truncate()),
+                    )
+                    .child(
+                        Switch::new("blueprint_toggle_i_mode", i_mode_on.into())
+                            .on_click(cx.listener(|panel, _, _window, cx| {
+                                panel.toggle_i_mode(cx);
+                            })),
                     ),
             )
-            .child(content)
+            .child(div().flex_1().min_h(gpui::px(0.)).child(content))
     }
 }
 
@@ -4181,7 +4930,106 @@ mod tests {
     }
 
     #[test]
-    fn chat_mode_defaults_to_ask() {
-        assert_eq!(ChatMode::default(), ChatMode::Ask);
+    fn chat_mode_defaults_to_agent() {
+        assert_eq!(ChatMode::default(), ChatMode::Agent);
+    }
+
+    #[test]
+    fn resolve_project_path_stays_inside_the_root() {
+        let root = std::path::Path::new("/project");
+        let (absolute, relative) = resolve_project_path(root, "./src/main.rs").expect("valid path");
+        assert_eq!(absolute, std::path::Path::new("/project/src/main.rs"));
+        assert_eq!(relative, "src/main.rs");
+        let (_, relative) = resolve_project_path(root, "/project/a.txt").expect("absolute inside root");
+        assert_eq!(relative, "a.txt");
+        assert!(resolve_project_path(root, "../etc/passwd").is_err());
+        assert!(resolve_project_path(root, "src/../../x").is_err());
+        assert!(resolve_project_path(root, "/etc/passwd").is_err());
+        assert!(resolve_project_path(root, "  ").is_err());
+        assert!(resolve_project_path(root, ".git/hooks/pre-commit").is_err());
+        assert!(resolve_project_path(root, "sub/.GIT/config").is_err());
+        assert!(resolve_project_path(root, ".gitignore").is_ok());
+    }
+
+    #[gpui::test]
+    async fn agent_tools_operate_on_real_files(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let executor = cx.executor();
+        let root = tempfile::tempdir().expect("temp dir");
+        let root_path = Some(root.path());
+        let run = |name: &'static str, input: serde_json::Value| {
+            let executor = executor.clone();
+            async move { execute_agent_tool(name, &input, root_path, &executor).await }
+        };
+
+        let created = run(
+            "create_file",
+            serde_json::json!({"path": "notes/plan.md", "content": "one\ntwo\n"}),
+        )
+        .await;
+        assert!(!created.is_error, "{}", created.output);
+        assert_eq!(
+            created.written_file,
+            Some(("notes/plan.md".to_string(), "one\ntwo\n".to_string()))
+        );
+
+        let edited = run(
+            "edit_file",
+            serde_json::json!({"path": "notes/plan.md", "old_str": "two", "new_str": "three"}),
+        )
+        .await;
+        assert!(!edited.is_error, "{}", edited.output);
+        let on_disk = std::fs::read_to_string(root.path().join("notes/plan.md")).expect("file written");
+        assert_eq!(on_disk, "one\nthree\n");
+
+        let missing = run(
+            "edit_file",
+            serde_json::json!({"path": "notes/plan.md", "old_str": "absent", "new_str": "x"}),
+        )
+        .await;
+        assert!(missing.is_error);
+
+        let read = run("read_file", serde_json::json!({"path": "notes/plan.md"})).await;
+        assert_eq!(read.output, "one\nthree\n");
+
+        let listed = run("list_files", serde_json::json!({"path": ""})).await;
+        assert_eq!(listed.output, "notes/");
+
+        let hook = run(
+            "create_file",
+            serde_json::json!({"path": ".git/hooks/pre-commit", "content": "evil"}),
+        )
+        .await;
+        assert!(hook.is_error);
+        assert!(!root.path().join(".git").exists());
+
+        let command = run(
+            "run_command",
+            serde_json::json!({"command": "cat plan.md && exit 3", "cwd": "notes"}),
+        )
+        .await;
+        assert!(command.is_error);
+        assert!(command.output.starts_with("exit 3\n"), "{}", command.output);
+        assert!(command.output.contains("three"), "{}", command.output);
+
+        let no_project = execute_agent_tool("read_file", &serde_json::json!({"path": "a"}), None, &executor).await;
+        assert!(no_project.is_error);
+    }
+
+    #[test]
+    fn resolve_project_path_accepts_the_project_folder_name_as_a_prefix() {
+        let root = std::path::Path::new("/nonexistent-root/demo-project");
+        let (absolute, relative) =
+            resolve_project_path(root, "demo-project/src/main.py").expect("prefixed path");
+        assert_eq!(absolute, root.join("src/main.py"));
+        assert_eq!(relative, "src/main.py");
+    }
+
+    #[test]
+    fn truncate_for_model_respects_char_boundaries() {
+        let text = "é".repeat(AGENT_TOOL_OUTPUT_LIMIT);
+        let truncated = truncate_for_model(text);
+        assert!(truncated.contains("truncated"));
+        assert!(truncated.len() < AGENT_TOOL_OUTPUT_LIMIT + 100);
     }
 }
