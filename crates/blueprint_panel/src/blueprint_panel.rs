@@ -1938,6 +1938,7 @@ impl BlueprintPanel {
             Self::finish_generate_reference(&this, cx, message).await;
         });
         self.generate_reference_task = Some(task);
+        cx.notify();
     }
 
     /// Clears `generate_reference_task` and posts `message` to the feed —
@@ -1988,6 +1989,7 @@ impl BlueprintPanel {
         if self.reference_scoping {
             self.reference_scoping = false;
             self.generate_reference(window, cx);
+            cx.notify();
         } else {
             self.reference_scoping = true;
             self.ask_ai(REFERENCE_SCOPING_PROMPT.to_string(), window, cx);
