@@ -274,6 +274,10 @@ enum ServerNotice {
         // every caller. Empty string if somehow missing server-side.
         #[serde(default)]
         name: String,
+        // The session goal the creator typed at creation time. Empty for
+        // sessions created before this field was added.
+        #[serde(default)]
+        goal: String,
     },
     PeerJoined {
         user_id: String,
@@ -364,9 +368,11 @@ enum AuthState {
     LoggedIn { token: String, user_id: String },
 }
 
-enum FeedOrigin {
-    System,
-    Incoming,
+/// A single entry in the unified conversation + status feed.
+enum ConversationEntry {
+    System(SharedString),
+    Incoming(SharedString),
+    Chat { sender: String, text: SharedString },
 }
 
 /// The team chat's mode, mirroring the Agent panel's own Ask/Write-style
@@ -415,16 +421,6 @@ impl ChatMode {
     }
 }
 
-struct FeedEntry {
-    origin: FeedOrigin,
-    text: SharedString,
-}
-
-struct ChatEntry {
-    sender: String,
-    text: SharedString,
-}
-
 /// A file open in a tab that's joined the shared CRDT buffer, auto-synced on
 /// every edit. `buffer` is the safe mirror (constructed from the
 /// server-assigned replica id) that `edits_for_diff` diffs the editor's live
@@ -461,11 +457,11 @@ pub struct BlueprintPanel {
     password_editor: Entity<Editor>,
     join_session_editor: Entity<Editor>,
     session_name_editor: Entity<Editor>,
+    session_goal_editor: Entity<Editor>,
     share_scope_editor: Entity<Editor>,
     invite_email_editor: Entity<Editor>,
     chat_input_editor: Entity<Editor>,
-    feed: Vec<FeedEntry>,
-    chat_messages: Vec<ChatEntry>,
+    conversation: Vec<ConversationEntry>,
     chat_mode: ChatMode,
     // `None` means "use the registry's default" — picking a model here is
     // an override, not a requirement; `ask_ai`/`generate_reference` fall
@@ -476,7 +472,7 @@ pub struct BlueprintPanel {
     // "use the registry default" — an override, not a requirement.
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_effort_picker_handle: PopoverMenuHandle<ContextMenu>,
-    ask_ai_task: Option<Task<()>>,
+    ask_ai_tasks: Vec<Task<()>>,
     blueprint: SharedString,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
@@ -485,6 +481,7 @@ pub struct BlueprintPanel {
     // session doesn't currently get the name back from the server, so this
     // stays `None` for joiners and the UI falls back to the id for them.
     current_session_name: Option<SharedString>,
+    current_session_goal: Option<SharedString>,
     // True only for whoever created the current session (the `create_session`
     // caller) — never set by `join_session`. This is the client-side half of
     // the server's owner-authority model: it decides whether
@@ -510,6 +507,11 @@ pub struct BlueprintPanel {
     // This connection's CRDT identity, assigned by the server on the first
     // `BufferJoin` response and stable for the rest of the session.
     collab_replica_id: Option<ReplicaId>,
+    // Monotone counter: each `BufferJoined` allocates the next id so every
+    // `text::Buffer` in this session gets a unique `BufferId`, even though
+    // each one lives in its own `TrackedFile` and never shares a pool with
+    // the others — a unique id keeps the invariant forward-compatible.
+    next_buffer_id: u64,
     // Every file currently open in *any* tab (not just the active one) that
     // has completed its `BufferJoin` round trip — auto-synced on every edit
     // instead of needing a manual click. See `track_file_for_sync`.
@@ -601,6 +603,12 @@ impl BlueprintPanel {
                 editor
             });
 
+            let session_goal_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Goal: what are we building? (optional)", window, cx);
+                editor
+            });
+
             let share_scope_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("Folder to share… (blank = entire codebase)", window, cx);
@@ -667,11 +675,11 @@ impl BlueprintPanel {
                 password_editor,
                 join_session_editor,
                 session_name_editor,
+                session_goal_editor,
                 share_scope_editor,
                 invite_email_editor,
                 chat_input_editor,
-                feed: Vec::new(),
-                chat_messages: Vec::new(),
+                conversation: Vec::new(),
                 chat_mode: ChatMode::default(),
                 selected_model: LanguageModelRegistry::read_global(cx)
                     .available_models(cx)
@@ -679,11 +687,12 @@ impl BlueprintPanel {
                 model_picker_handle: PopoverMenuHandle::default(),
                 reasoning_effort: None,
                 reasoning_effort_picker_handle: PopoverMenuHandle::default(),
-                ask_ai_task: None,
+                ask_ai_tasks: Vec::new(),
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
                 current_session_name: None,
+                current_session_goal: None,
                 is_owner: false,
                 has_leader: true,
                 leader_id: None,
@@ -695,6 +704,7 @@ impl BlueprintPanel {
                 generate_reference_task: None,
                 last_broadcast_path: None,
                 collab_replica_id: None,
+                next_buffer_id: 1,
                 tracked_files: HashMap::new(),
                 pending_editor_for_join: HashMap::new(),
                 presence: HashMap::new(),
@@ -711,18 +721,17 @@ impl BlueprintPanel {
         })
     }
 
-    fn push_feed_entry(&mut self, origin: FeedOrigin, text: SharedString, cx: &mut Context<Self>) {
-        self.feed.push(FeedEntry { origin, text });
+    fn push_conversation(&mut self, entry: ConversationEntry, cx: &mut Context<Self>) {
+        self.conversation.push(entry);
         cx.notify();
     }
 
     fn push_system_message(&mut self, text: SharedString, cx: &mut Context<Self>) {
-        self.push_feed_entry(FeedOrigin::System, text, cx);
+        self.push_conversation(ConversationEntry::System(text), cx);
     }
 
     fn push_chat_entry(&mut self, sender: String, text: SharedString, cx: &mut Context<Self>) {
-        self.chat_messages.push(ChatEntry { sender, text });
-        cx.notify();
+        self.push_conversation(ConversationEntry::Chat { sender, text }, cx);
     }
 
     /// Flips `collab_mode` between single/multi immediately. Unlike the
@@ -898,12 +907,14 @@ impl BlueprintPanel {
         self.connection = ConnectionState::Disconnected;
         self.current_session_id = None;
         self.current_session_name = None;
+        self.current_session_goal = None;
         self.is_owner = false;
         // A reconnect re-joins fresh: the server keeps this user's replica id
         // stable, but the local buffers need re-seeding from whatever the
         // server's merged text is by then, not whatever we had before we
         // dropped off.
         self.collab_replica_id = None;
+        self.next_buffer_id = 1;
         self.clear_sync_indicators(cx);
         self.tracked_files.clear();
         self.pending_editor_for_join.clear();
@@ -1039,18 +1050,21 @@ impl BlueprintPanel {
         let name = self.session_name_editor.read(cx).text(cx).trim().to_string();
         let name = if name.is_empty() { "New Session".to_string() } else { name };
         let display_name = name.clone();
+        let goal = self.session_goal_editor.read(cx).text(cx).trim().to_string();
+        let display_goal = if goal.is_empty() { None } else { Some(SharedString::from(goal.clone())) };
         let has_leader = self.leader_mode_choice;
 
         self.push_system_message("Creating session…".into(), cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = create_and_join_session(&this, cx, token.clone(), name, has_leader).await;
+            let result = create_and_join_session(&this, cx, token.clone(), name, goal, has_leader).await;
             match result {
                 Ok(session_id) => {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
                         panel.current_session_id = Some(session_id.clone().into());
                         panel.current_session_name = Some(display_name.into());
+                        panel.current_session_goal = display_goal;
                         // Whoever's `create_session` call this is becomes the
                         // session owner server-side too (see
                         // blueprint-server's `create_session` handler) — this
@@ -1330,8 +1344,11 @@ impl BlueprintPanel {
             this.update_in(cx, |panel, _window, cx| {
                 panel.connection = ConnectionState::Disconnected;
                 panel.current_session_id = None;
+                panel.current_session_name = None;
+                panel.current_session_goal = None;
                 panel.is_owner = false;
                 panel.collab_replica_id = None;
+                panel.next_buffer_id = 1;
                 panel.clear_sync_indicators(cx);
                 panel.tracked_files.clear();
                 panel.pending_editor_for_join.clear();
@@ -1395,9 +1412,6 @@ impl BlueprintPanel {
     /// use it, so there's nothing worth surfacing an error for here beyond
     /// an actual in-flight request failing.
     fn ask_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ask_ai_task.is_some() {
-            return;
-        }
         if !matches!(self.auth, AuthState::LoggedIn { .. }) || self.current_session_id.is_none() {
             return;
         }
@@ -1412,11 +1426,16 @@ impl BlueprintPanel {
         let mode = self.chat_mode;
         let reasoning_effort = self.reasoning_effort;
         let mut context: Vec<String> = self
-            .chat_messages
+            .conversation
             .iter()
+            .filter_map(|entry| match entry {
+                ConversationEntry::Chat { sender, text } => {
+                    Some(format!("[{}] {}", sender, text))
+                }
+                _ => None,
+            })
             .rev()
             .take(12)
-            .map(|entry| format!("[{}] {}", entry.sender, entry.text))
             .collect();
         context.reverse();
         let context = context.join("\n");
@@ -1475,7 +1494,6 @@ impl BlueprintPanel {
                             Ok(chunk) => text.push_str(&chunk),
                             Err(error) => {
                                 this.update(cx, |panel, cx| {
-                                    panel.ask_ai_task = None;
                                     panel.push_system_message(
                                         format!("AI reply failed: {error}").into(),
                                         cx,
@@ -1491,7 +1509,6 @@ impl BlueprintPanel {
                 }
                 Err(error) => {
                     this.update(cx, |panel, cx| {
-                        panel.ask_ai_task = None;
                         panel.push_system_message(format!("AI reply failed: {error}").into(), cx);
                     })
                     .log_err();
@@ -1500,7 +1517,6 @@ impl BlueprintPanel {
             };
 
             this.update(cx, |panel, cx| {
-                panel.ask_ai_task = None;
                 panel.local_usage_tokens += usage.total_tokens();
                 if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
                     panel.local_usage_cost_usd += cost;
@@ -1511,7 +1527,7 @@ impl BlueprintPanel {
             })
             .log_err();
         });
-        self.ask_ai_task = Some(task);
+        self.ask_ai_tasks.push(task);
     }
 
     /// Manual "sync now" for whichever file is active. Every open file
@@ -1789,9 +1805,14 @@ impl BlueprintPanel {
         participants.dedup();
 
         let chat_context = self
-            .chat_messages
+            .conversation
             .iter()
-            .map(|entry| format!("[{}] {}", entry.sender, entry.text))
+            .filter_map(|entry| match entry {
+                ConversationEntry::Chat { sender, text } => {
+                    Some(format!("[{}] {}", sender, text))
+                }
+                _ => None,
+            })
             .collect::<Vec<_>>()
             .join("\n");
         // Every synced file, not just whichever one happens to be
@@ -2095,48 +2116,51 @@ impl BlueprintPanel {
                     has_leader,
                     leader_id,
                     name,
+                    goal,
                 } => {
                     self.has_leader = has_leader;
                     self.leader_id = leader_id;
-                    // Authoritative from the server, so this also corrects
-                    // a creator's own locally-typed name if it somehow
-                    // drifted, not just fills it in for joiners.
+                    // Authoritative from the server, so these also correct
+                    // a creator's own locally-typed values if they drifted,
+                    // not just fill them in for joiners.
                     if !name.is_empty() {
                         self.current_session_name = Some(name.into());
                     }
+                    if !goal.is_empty() {
+                        self.current_session_goal = Some(goal.into());
+                    }
                     self.write_reference_file(blueprint.clone(), cx);
                     self.blueprint = blueprint.into();
+                    // Restore presence and history first so that the
+                    // final cx.notify() (from push_system_message below)
+                    // renders the complete conversation in one pass, not
+                    // an empty list that only fills on the next event.
+                    self.presence = presence;
+                    self.metrics = metrics;
+                    for entry in chat_history {
+                        self.conversation.push(ConversationEntry::Chat {
+                            sender: entry.sender,
+                            text: entry.text.into(),
+                        });
+                    }
+                    if let Some(digest) = catch_up {
+                        self.conversation.push(ConversationEntry::System(digest.into()));
+                    }
                     let count = peers.len().max(1);
                     let noun = if count == 1 { "peer" } else { "peers" };
-                    self.push_feed_entry(
-                        FeedOrigin::System,
+                    self.push_system_message(
                         format!("Connected — {count} {noun} in session.").into(),
                         cx,
                     );
-                    // Phase 7 resume: restore the chat log and presence as
-                    // they stood server-side, so a reconnect doesn't start
-                    // from a blank feed.
-                    self.chat_messages = chat_history
-                        .into_iter()
-                        .map(|entry| ChatEntry {
-                            sender: entry.sender,
-                            text: entry.text.into(),
-                        })
-                        .collect();
-                    self.presence = presence;
-                    self.metrics = metrics;
-                    if let Some(digest) = catch_up {
-                        self.push_system_message(digest.into(), cx);
-                    }
                 }
                 ServerNotice::PeerJoined { user_id } => {
                     let display_text = format!("{} joined the session.", short_sender(&user_id));
-                    self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                    self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
                 }
                 ServerNotice::PeerLeft { user_id } => {
                     self.presence.remove(&user_id);
                     let display_text = format!("{} left the session.", short_sender(&user_id));
-                    self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                    self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
                 }
                 ServerNotice::MetricsUpdate { metrics } => {
                     self.metrics = metrics;
@@ -2161,7 +2185,7 @@ impl BlueprintPanel {
                         short_sender(&editor),
                         short_sender(&owner),
                     );
-                    self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                    self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
                 }
                 ServerNotice::PlanSubmitted { data } => {
                     let kind_label = if data.kind == "triage" {
@@ -2174,7 +2198,7 @@ impl BlueprintPanel {
                     } else {
                         format!("{} submitted a {kind_label}.", short_sender(&data.author_id))
                     };
-                    self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                    self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
                     // Only the owner can act on it — a non-owner still
                     // gets the feed message above, just no approve/reject
                     // UI, since approving would fail server-side anyway.
@@ -2207,7 +2231,9 @@ impl BlueprintPanel {
                         // in flight — nothing left to wire up.
                         return;
                     };
-                    match text::BufferId::new(1) {
+                    let buffer_id_value = self.next_buffer_id;
+                    self.next_buffer_id += 1;
+                    match text::BufferId::new(buffer_id_value) {
                         Ok(buffer_id) => {
                             let buffer = text::Buffer::new(replica_id, buffer_id, text);
                             let path_for_edits = path.clone();
@@ -2283,7 +2309,7 @@ impl BlueprintPanel {
                             .insert(sender.clone(), std::time::Instant::now());
                         let display_text =
                             format!("{} merged a change into {}.", short_sender(&sender), path);
-                        self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                        self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
                     }
                 }
             }
@@ -2296,7 +2322,7 @@ impl BlueprintPanel {
                 self.presence.insert(sender.clone(), path);
                 self.presence_activity
                     .insert(sender, std::time::Instant::now());
-                self.push_feed_entry(FeedOrigin::Incoming, display_text.into(), cx);
+                self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
             }
             Ok(BlueprintMessage::Chat { sender, text }) => {
                 self.push_chat_entry(sender, text.into(), cx);
@@ -2327,57 +2353,55 @@ impl BlueprintPanel {
         }
     }
 
-    fn render_feed_entry(entry: &FeedEntry) -> impl IntoElement {
-        let color = match entry.origin {
-            FeedOrigin::System => Color::Muted,
-            FeedOrigin::Incoming => Color::Default,
-        };
-        div()
-            .w_full()
-            .child(Label::new(entry.text.clone()).color(color))
-    }
-
-    /// Styled as an actual chat bubble (background, rounded corners, own
-    /// messages right-aligned and highlighted, a per-message copy button)
-    /// instead of a flat `[sender]: text` line — see problem.md #9/#11.
-    fn render_chat_entry(&self, index: usize, entry: &ChatEntry, _cx: &Context<Self>) -> impl IntoElement {
-        let label = chat_label(&entry.sender);
-        let is_agent = entry.sender == AGENT_SENDER_ID || entry.sender.starts_with("AI (");
-        let is_own_message =
-            matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if entry.sender == *user_id);
-
-        let sender_color = if is_agent {
-            Color::Accent
-        } else if is_own_message {
-            Color::Modified
-        } else {
-            Color::Muted
-        };
-
-        v_flex()
-            .id(SharedString::from(format!("blueprint_chat_entry_{index}")))
-            .w_full()
-            .gap_0p5()
-            .px_2()
-            .py_1()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap_2()
+    /// Renders a single entry from the unified conversation list.
+    fn render_conversation_entry(&self, index: usize, entry: &ConversationEntry) -> impl IntoElement {
+        match entry {
+            ConversationEntry::System(text) => div()
+                .id(SharedString::from(format!("blueprint_conv_{index}")))
+                .w_full()
+                .px_2()
+                .child(Label::new(text.clone()).color(Color::Muted).size(LabelSize::Small))
+                .into_any_element(),
+            ConversationEntry::Incoming(text) => div()
+                .id(SharedString::from(format!("blueprint_conv_{index}")))
+                .w_full()
+                .px_2()
+                .child(Label::new(text.clone()).color(Color::Default).size(LabelSize::Small))
+                .into_any_element(),
+            ConversationEntry::Chat { sender, text } => {
+                let label = chat_label(sender);
+                let is_agent = sender == AGENT_SENDER_ID || sender.starts_with("AI (");
+                let is_own_message = matches!(
+                    &self.auth,
+                    AuthState::LoggedIn { user_id, .. } if sender == user_id
+                );
+                let sender_color = if is_agent {
+                    Color::Accent
+                } else if is_own_message {
+                    Color::Modified
+                } else {
+                    Color::Muted
+                };
+                v_flex()
+                    .id(SharedString::from(format!("blueprint_conv_{index}")))
+                    .w_full()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
                     .child(
-                        Label::new(label)
-                            .size(LabelSize::XSmall)
-                            .color(sender_color),
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(Label::new(label).size(LabelSize::XSmall).color(sender_color))
+                            .child(CopyButton::new(
+                                SharedString::from(format!("blueprint_copy_conv_{index}")),
+                                text.clone(),
+                            )),
                     )
-                    .child(CopyButton::new(
-                        SharedString::from(format!("blueprint_copy_chat_{index}")),
-                        entry.text.clone(),
-                    )),
-            )
-            .child(
-                Label::new(entry.text.clone())
-                    .size(LabelSize::Small),
-            )
+                    .child(Label::new(text.clone()).size(LabelSize::Small))
+                    .into_any_element()
+            }
+        }
     }
 
     /// The panel's dedicated sign-in screen. This is the only thing the panel
@@ -2502,6 +2526,7 @@ impl BlueprintPanel {
                 v_flex()
                     .gap_2()
                     .child(div().w_full().child(self.session_name_editor.clone()))
+                    .child(div().w_full().child(self.session_goal_editor.clone()))
                     .child(
                         // Chosen once, at creation — a joiner inherits
                         // whatever the session already is (see the
@@ -2581,6 +2606,13 @@ impl BlueprintPanel {
                                 .gap_1()
                                 .child(Label::new("Session:").color(Color::Muted))
                                 .child(Label::new(title).truncate_middle())
+                                .when_some(self.current_session_goal.clone(), |this, goal| {
+                                    this.child(
+                                        Label::new(goal)
+                                            .color(Color::Muted)
+                                            .size(LabelSize::Small),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .w_full()
@@ -2682,14 +2714,7 @@ impl BlueprintPanel {
             .children(self.render_pending_plan(cx))
             .child(self.render_tracked_files(cx))
             .child(self.render_blueprint_section(cx))
-            .child(self.render_feed())
-            .child(
-                div()
-                    .h(gpui::px(1.))
-                    .w_full()
-                    .bg(cx.theme().colors().border),
-            )
-            .child(self.render_chat_list(cx))
+            .child(self.render_conversation_list(cx))
             .child(self.render_chat_composer(cx))
     }
 
@@ -2939,41 +2964,25 @@ impl BlueprintPanel {
             )
     }
 
-    fn render_feed(&self) -> impl IntoElement {
+    fn render_conversation_list(&self, _cx: &Context<Self>) -> impl IntoElement {
         v_flex()
-            .id("blueprint_feed")
+            .id("blueprint_conversation")
             .flex_1()
             .min_h(gpui::px(0.))
             .overflow_y_scroll()
             .gap_1()
             .p_2()
-            .when(self.feed.is_empty(), |this| {
+            .when(self.conversation.is_empty(), |this| {
                 this.child(
                     Label::new("No activity yet. Create or join a session to get started.")
                         .color(Color::Muted),
                 )
             })
-            .children(self.feed.iter().map(Self::render_feed_entry))
-    }
-
-    // Visually separate from the status feed above: its own scroll region and
-    // its own composer, so chat doesn't mix with connection/session status lines.
-    fn render_chat_list(&self, cx: &Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("blueprint_chat")
-            .flex_1()
-            .min_h(gpui::px(0.))
-            .overflow_y_scroll()
-            .gap_1()
-            .p_2()
-            .when(self.chat_messages.is_empty(), |this| {
-                this.child(Label::new("No chat messages yet.").color(Color::Muted))
-            })
             .children(
-                self.chat_messages
+                self.conversation
                     .iter()
                     .enumerate()
-                    .map(|(index, entry)| self.render_chat_entry(index, entry, cx)),
+                    .map(|(index, entry)| self.render_conversation_entry(index, entry)),
             )
     }
 
@@ -3204,24 +3213,6 @@ fn default_true() -> bool {
     true
 }
 
-/// Heuristic for "this Agent-mode message is asking for the reference doc
-/// to actually be written," not just discussed — a mention of making/
-/// saving/creating/generating plus some way of naming the reference doc
-/// (reference, md/markdown, or "file" on its own). Deliberately simple
-/// keyword matching rather than a second model call just to classify
-/// intent: false negatives just fall back to a normal chat reply (the
-/// existing, already-correct behavior), so the cost of missing an
-/// unusually-phrased request is low.
-fn wants_reference_file(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    let action = ["create", "generate", "make", "save", "write"]
-        .iter()
-        .any(|verb| lower.contains(verb));
-    let target = ["reference", "markdown", " md ", " md.", " md,", "md file", "file"]
-        .iter()
-        .any(|noun| lower.contains(noun));
-    action && target
-}
 
 fn short_sender(sender: &str) -> &str {
     sender
@@ -3511,6 +3502,7 @@ async fn create_and_join_session(
     cx: &mut AsyncWindowContext,
     token: String,
     name: String,
+    goal: String,
     has_leader: bool,
 ) -> anyhow::Result<String> {
     #[derive(Deserialize)]
@@ -3522,7 +3514,7 @@ async fn create_and_join_session(
         session: SessionInfo,
     }
 
-    let body = serde_json::json!({ "name": name, "has_leader": has_leader });
+    let body = serde_json::json!({ "name": name, "goal": goal, "has_leader": has_leader });
     let response: CreateSessionResponse = blueprint_request(
         cx,
         reqwest::Method::POST,
