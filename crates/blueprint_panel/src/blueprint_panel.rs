@@ -280,6 +280,8 @@ enum ServerNotice {
         goal: String,
     },
     PeerJoined {
+        // Kept for protocol compatibility — not read by this handler.
+        #[allow(dead_code)]
         user_id: String,
     },
     PeerLeft {
@@ -548,6 +550,11 @@ pub struct BlueprintPanel {
     // disconnect/log_out.
     local_usage_tokens: u64,
     local_usage_cost_usd: f64,
+    // Live count of peers in the session (including self). Set from the
+    // Snapshot's `peers` list and incremented/decremented on PeerJoined /
+    // PeerLeft so the presence header shows a single updating count instead
+    // of appending a new conversation line per event.
+    peer_count: usize,
     // The one plan currently awaiting *this owner's* review, if any — see
     // `PendingPlan`'s doc comment. `None` for a non-owner viewer; they
     // still see a feed message when one is submitted, just no
@@ -715,6 +722,7 @@ impl BlueprintPanel {
                 local_usage_tokens: 0,
                 local_usage_cost_usd: 0.0,
                 pending_plan: None,
+                peer_count: 0,
                 reference_scoping: false,
                 _workspace_subscription: workspace_subscription,
             }
@@ -926,6 +934,7 @@ impl BlueprintPanel {
         self.leader_id = None;
         self.metrics = SessionMetrics::default();
         self.pending_plan = None;
+        self.peer_count = 0;
         self.push_system_message("Disconnected.".into(), cx);
     }
 
@@ -1360,6 +1369,7 @@ impl BlueprintPanel {
                 panel.leader_id = None;
                 panel.metrics = SessionMetrics::default();
                 panel.pending_plan = None;
+                panel.peer_count = 0;
                 panel.outgoing = None;
                 match result {
                     Ok(()) => panel.push_system_message("Connection closed.".into(), cx),
@@ -2146,21 +2156,17 @@ impl BlueprintPanel {
                     if let Some(digest) = catch_up {
                         self.conversation.push(ConversationEntry::System(digest.into()));
                     }
-                    let count = peers.len().max(1);
-                    let noun = if count == 1 { "peer" } else { "peers" };
-                    self.push_system_message(
-                        format!("Connected — {count} {noun} in session.").into(),
-                        cx,
-                    );
+                    self.peer_count = peers.len().max(1);
+                    self.push_system_message("Connected.".into(), cx);
                 }
-                ServerNotice::PeerJoined { user_id } => {
-                    let display_text = format!("{} joined the session.", short_sender(&user_id));
-                    self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
+                ServerNotice::PeerJoined { .. } => {
+                    self.peer_count = self.peer_count.saturating_add(1);
+                    cx.notify();
                 }
                 ServerNotice::PeerLeft { user_id } => {
                     self.presence.remove(&user_id);
-                    let display_text = format!("{} left the session.", short_sender(&user_id));
-                    self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
+                    self.peer_count = self.peer_count.saturating_sub(1);
+                    cx.notify();
                 }
                 ServerNotice::MetricsUpdate { metrics } => {
                     self.metrics = metrics;
@@ -2535,7 +2541,7 @@ impl BlueprintPanel {
                         h_flex()
                             .gap_2()
                             .child(
-                                Button::new("blueprint_leader_mode", "This session has a leader (you)")
+                                Button::new("blueprint_leader_mode", "You're the leader")
                                     .toggle_state(self.leader_mode_choice)
                                     .disabled(pending)
                                     .on_click(cx.listener(|panel, _, _window, cx| {
@@ -2544,7 +2550,7 @@ impl BlueprintPanel {
                                     })),
                             )
                             .child(
-                                Button::new("blueprint_flat_mode", "No leader — everyone equal")
+                                Button::new("blueprint_flat_mode", "No leader")
                                     .toggle_state(!self.leader_mode_choice)
                                     .disabled(pending)
                                     .on_click(cx.listener(|panel, _, _window, cx| {
@@ -2690,31 +2696,33 @@ impl BlueprintPanel {
     /// the blueprint section, the status feed, and chat. No auth fields live
     /// here — those only ever appear in `render_login_view`.
     fn render_session_view(&self, cx: &Context<Self>) -> impl IntoElement {
-        // `size_full()` alone doesn't clip: if the sections above the chat
-        // composer (presence, pending plan, tracked files, blueprint,
-        // feed) grow taller than the panel — e.g. once an agent response
-        // or a triage run adds enough content — the composer at the
-        // bottom gets pushed past the panel's visible bounds with no way
-        // to scroll back to it. `overflow_y_scroll()` here guarantees the
-        // whole view becomes scrollable as a fallback, so the composer is
-        // always reachable even when the sections above it don't fit.
+        // Two-layer layout: an inner scrollable area takes up all remaining
+        // space and holds every section above the composer; the composer
+        // itself lives outside that scroll region so it stays pinned at the
+        // bottom even when the sections above it overflow.
         v_flex()
             .id("blueprint_session_view")
             .size_full()
-            .overflow_y_scroll()
             .child(
                 v_flex()
-                    .p_2()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .child(self.render_session_area(cx)),
+                    .id("blueprint_session_content")
+                    .flex_1()
+                    .min_h(gpui::px(0.))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .p_2()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(cx.theme().colors().border)
+                            .child(self.render_session_area(cx)),
+                    )
+                    .child(self.render_presence_and_metrics(cx))
+                    .children(self.render_pending_plan(cx))
+                    .child(self.render_tracked_files(cx))
+                    .child(self.render_blueprint_section(cx))
+                    .child(self.render_conversation_list(cx)),
             )
-            .child(self.render_presence_and_metrics(cx))
-            .children(self.render_pending_plan(cx))
-            .child(self.render_tracked_files(cx))
-            .child(self.render_blueprint_section(cx))
-            .child(self.render_conversation_list(cx))
             .child(self.render_chat_composer(cx))
     }
 
@@ -2729,7 +2737,18 @@ impl BlueprintPanel {
             .p_2()
             .border_b_1()
             .border_color(cx.theme().colors().border)
-            .child(Label::new("Collaborators").color(Color::Muted))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Label::new("Collaborators").color(Color::Muted))
+                    .when(self.peer_count > 0, |this| {
+                        this.child(
+                            Label::new(format!("{}", self.peer_count))
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                        )
+                    }),
+            )
             .child(
                 // A per-row "(Leader)" badge isn't reliable here: presence
                 // (below) is keyed by each connection's ephemeral agent_id,
@@ -2953,9 +2972,11 @@ impl BlueprintPanel {
                     .overflow_y_scroll()
                     .when(self.blueprint.is_empty(), |this| {
                         this.child(
-                            Label::new("No reference yet — click  to start.")
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
+                            Label::new(
+                                "No reference yet — type @agent blueprint in chat to generate one.",
+                            )
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
                         )
                     })
                     .when(!self.blueprint.is_empty(), |this| {
@@ -2967,9 +2988,6 @@ impl BlueprintPanel {
     fn render_conversation_list(&self, _cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .id("blueprint_conversation")
-            .flex_1()
-            .min_h(gpui::px(0.))
-            .overflow_y_scroll()
             .gap_1()
             .p_2()
             .when(self.conversation.is_empty(), |this| {
