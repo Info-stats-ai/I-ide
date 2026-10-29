@@ -34,7 +34,6 @@ use ui::{
 };
 use url::Url;
 use util::ResultExt;
-use uuid::Uuid;
 use workspace::{
     Workspace,
     collab_sync_indicator::{self, CollabSyncState},
@@ -318,6 +317,13 @@ enum ServerNotice {
         path: String,
         replica_id: u16,
         text: String,
+        // The shared buffer's original text and every operation since, so
+        // this replica reproduces the server's exact CRDT state (including
+        // deleted fragments that later edits' offsets account for).
+        #[serde(default)]
+        base_text: Option<String>,
+        #[serde(default)]
+        operations: Vec<WireOperation>,
     },
     // A peer's merge operation, relayed to everyone in the session
     // (including the sender, who skips re-applying its own echo).
@@ -523,7 +529,6 @@ struct TrackedFile {
 pub struct BlueprintPanel {
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
-    agent_id: String,
     auth: AuthState,
     auth_error: Option<SharedString>,
     join_session_editor: Entity<Editor>,
@@ -747,7 +752,6 @@ impl BlueprintPanel {
             let mut panel = Self {
                 focus_handle,
                 workspace: workspace_entity.downgrade(),
-                agent_id: Uuid::new_v4().to_string(),
                 auth: AuthState::LoggedOut,
                 auth_error: None,
                 join_session_editor,
@@ -854,6 +858,9 @@ impl BlueprintPanel {
             .read_with(cx, |workspace, cx| workspace.project().read(cx).languages().clone())
             .ok();
         let markdown = cx.new(|cx| Markdown::new(text.clone(), language_registry, None, cx));
+        // Markdown parses in the background; without this the bubble stays
+        // blank until something unrelated re-renders the panel.
+        cx.observe(&markdown, |_, _, cx| cx.notify()).detach();
         ConversationEntry::Chat {
             sender,
             text,
@@ -1352,7 +1359,6 @@ impl BlueprintPanel {
         // was just noise.
         self.start_presence_refresh(cx);
 
-        let agent_id = self.agent_id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             // The outgoing channel is created here, inside the task, rather than
             // in `open_websocket` before spawning it. That way `self.outgoing`
@@ -1363,7 +1369,6 @@ impl BlueprintPanel {
             let result = run_blueprint_connection(
                 session_id.clone(),
                 token,
-                agent_id,
                 outgoing_tx,
                 outgoing_rx,
                 &this,
@@ -1405,7 +1410,7 @@ impl BlueprintPanel {
     }
 
     fn broadcast_file_open(&mut self, path: String, cx: &mut Context<Self>) {
-        let sender = self.agent_id.clone();
+        let sender = self.local_sender_id();
         self.send_wire_message(BlueprintMessage::FileOpen { sender, path }, cx);
     }
 
@@ -1466,6 +1471,10 @@ impl BlueprintPanel {
             return name.clone();
         }
         chat_label(user_id)
+    }
+
+    fn has_other_presence(&self) -> bool {
+        self.presence.keys().any(|user_id| !self.is_own_sender(user_id))
     }
 
     fn may_share_files(&self) -> bool {
@@ -1987,7 +1996,7 @@ impl BlueprintPanel {
                 editor.selections.newest::<text::Point>(&snapshot).head().row
             });
             this.update(cx, |panel, cx| {
-                let sender = panel.agent_id.clone();
+                let sender = panel.local_sender_id();
                 panel.send_wire_message(
                     BlueprintMessage::CursorMoved { sender, path, row },
                     cx,
@@ -2007,7 +2016,7 @@ impl BlueprintPanel {
     /// their connection id) — the same mechanism Zed's native multiplayer
     /// uses for remote cursors, not a one-off color picked for this feature.
     fn handle_remote_cursor(&mut self, sender: String, path: String, row: u32, cx: &mut Context<Self>) {
-        if sender == self.agent_id {
+        if self.is_own_sender(&sender) {
             return;
         }
         let Some(tracked) = self.tracked_files.get_mut(&path) else {
@@ -2053,6 +2062,25 @@ impl BlueprintPanel {
     /// only the delta as a merge operation — shared by the automatic
     /// (debounced) and manual sync paths, so neither can drift from the
     /// other's behavior.
+    /// Makes the open editor match the shared copy of `path`, as an ordinary
+    /// (undoable) edit to the buffer.
+    fn adopt_shared_text(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(tracked) = self.tracked_files.get(path) else {
+            return;
+        };
+        let shared_text = tracked.buffer.text();
+        let editor = tracked.editor.clone();
+        let edits = edits_for_diff(&editor.read(cx).text(cx), &shared_text);
+        if edits.is_empty() {
+            return;
+        }
+        editor.update(cx, |editor, cx| {
+            if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+            }
+        });
+    }
+
     fn sync_tracked_file(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(tracked) = self.tracked_files.get(path) else {
             return;
@@ -2733,6 +2761,9 @@ impl BlueprintPanel {
                     cx.notify();
                 }
                 ServerNotice::CursorMoved { sender, path, row } => {
+                    if self.is_own_sender(&sender) {
+                        return;
+                    }
                     // Recorded for the Collaborators list's "path : line N"
                     // display regardless of whether we have that file open
                     // locally; the in-editor highlight (which does need the
@@ -2788,6 +2819,8 @@ impl BlueprintPanel {
                     path,
                     replica_id,
                     text,
+                    base_text,
+                    operations,
                 } => {
                     let replica_id = ReplicaId::new(replica_id);
                     self.collab_replica_id.get_or_insert(replica_id);
@@ -2801,7 +2834,8 @@ impl BlueprintPanel {
                     self.next_buffer_id += 1;
                     match text::BufferId::new(buffer_id_value) {
                         Ok(buffer_id) => {
-                            let buffer = text::Buffer::new(replica_id, buffer_id, text);
+                            let shared_text_is_empty = text.is_empty();
+                            let buffer = replay_shared_buffer(replica_id, buffer_id, base_text, operations, text);
                             let path_for_edits = path.clone();
                             let path_for_cursor = path.clone();
                             let edited_subscription = cx.subscribe(
@@ -2831,13 +2865,16 @@ impl BlueprintPanel {
                                     _edited_subscription: edited_subscription,
                                 },
                             );
-                            self.push_system_message(
-                                format!("Now merging live changes to {path}.").into(),
-                                cx,
-                            );
-                            // Covers any local edits made while the join
-                            // round trip was in flight.
-                            self.sync_tracked_file(&path, cx);
+                            if shared_text_is_empty {
+                                // First one here: our copy seeds the session.
+                                self.sync_tracked_file(&path, cx);
+                            } else {
+                                // The session's copy wins. Pushing our local
+                                // text instead would turn a stale or offline
+                                // buffer into deletions of teammates' work.
+                                self.adopt_shared_text(&path, cx);
+                            }
+                            cx.notify();
                         }
                         Err(error) => self.push_system_message(
                             format!("Failed to start collaborative editing on {path}: {error}")
@@ -2852,31 +2889,29 @@ impl BlueprintPanel {
                         // Already applied locally before sending it.
                         return;
                     }
-                    if let Some(tracked) = self.tracked_files.get_mut(&path) {
-                        tracked.buffer.apply_ops([text::Operation::from(op)]);
-                        let merged_text = tracked.buffer.text();
-                        tracked.last_synced_at = Some(std::time::Instant::now());
-                        // Deliberately a disk write, not a live merge into
-                        // the open editor buffer: applying a remote op
-                        // straight onto Zed's real buffer risks colliding
-                        // with its own internal replica-id scheme (see
-                        // `TrackedFile`'s doc comment). A disk write lets
-                        // Zed's existing, already-safe external-change
-                        // reload pick it up instead — it already handles
-                        // "don't clobber unsaved local edits" correctly, so
-                        // this doesn't have to.
-                        self.write_project_file(path.clone(), merged_text, cx);
-                        // A merge is also activity on `path`, independent of
-                        // whether `sender` had already sent a `FileOpen` for
-                        // it — keeps the Editing badge accurate even if they
-                        // reopened a tab that was already tracked.
-                        self.presence.insert(sender.clone(), path.clone());
-                        self.presence_activity
-                            .insert(sender.clone(), std::time::Instant::now());
-                        let display_text =
-                            format!("{} merged a change into {}.", self.display_name(&sender), path);
-                        self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
+                    if !self.tracked_files.contains_key(&path) {
+                        return;
                     }
+                    // Our own not-yet-sent edits go into the mirror first, so
+                    // the editor and the mirror agree before the remote op
+                    // lands and the diff below is exactly the peer's change.
+                    self.sync_tracked_file(&path, cx);
+                    let Some(tracked) = self.tracked_files.get_mut(&path) else {
+                        return;
+                    };
+                    tracked.buffer.apply_ops([text::Operation::from(op)]);
+                    tracked.last_synced_at = Some(std::time::Instant::now());
+                    // Applied to the open buffer as an ordinary edit (not a
+                    // disk write): Zed won't reload a dirty buffer from disk,
+                    // so in a live session a peer's edits would otherwise
+                    // never show up until you saved. Our auto-sync then sees
+                    // the editor already matching the mirror and sends
+                    // nothing back.
+                    self.adopt_shared_text(&path, cx);
+                    self.presence.insert(sender.clone(), path.clone());
+                    self.presence_activity
+                        .insert(sender, std::time::Instant::now());
+                    cx.notify();
                 }
             }
             return;
@@ -2884,6 +2919,9 @@ impl BlueprintPanel {
 
         match serde_json::from_str::<BlueprintMessage>(&text) {
             Ok(BlueprintMessage::FileOpen { sender, path }) => {
+                if self.is_own_sender(&sender) {
+                    return;
+                }
                 let display_text = format!("{} opened {}", self.display_name(&sender), path);
                 self.presence.insert(sender.clone(), path);
                 self.presence_activity
@@ -3423,12 +3461,6 @@ impl BlueprintPanel {
                     }),
             )
             .child(
-                // A per-row "(Leader)" badge isn't reliable here: presence
-                // (below) is keyed by each connection's ephemeral agent_id,
-                // not the stable user_id the server's leader_id actually
-                // names — the two id spaces don't line up. A single correct
-                // status line beats a badge that would sometimes land on
-                // the wrong row.
                 Label::new(if !self.has_leader {
                     "No leader — everyone has equal access.".to_string()
                 } else {
@@ -3446,17 +3478,21 @@ impl BlueprintPanel {
                 })
                 .color(Color::Muted),
             )
-            .when(self.presence.is_empty(), |this| {
+            .when(!self.has_other_presence(), |this| {
                 this.child(Label::new("No one else here yet.").color(Color::Muted))
             })
-            .when(!self.presence.is_empty(), |this| {
+            .when(self.has_other_presence(), |this| {
                 // Sorted by user_id — `HashMap` iteration order isn't
                 // stable across renders, which would otherwise make the
                 // list visibly reshuffle itself on every unrelated
                 // re-render. `start_presence_refresh`'s periodic
                 // `cx.notify()` is what makes the Editing→Idle transition
                 // below actually show up without needing another event.
-                let mut entries: Vec<_> = self.presence.iter().collect();
+                let mut entries: Vec<_> = self
+                    .presence
+                    .iter()
+                    .filter(|(user_id, _)| !self.is_own_sender(user_id))
+                    .collect();
                 entries.sort_by_key(|(user_id, _)| user_id.as_str());
                 this.children(entries.into_iter().map(|(user_id, path)| {
                     let editing = self
@@ -4343,6 +4379,27 @@ async fn run_shell_command(
     )
 }
 
+/// Rebuilds the server's CRDT buffer locally. Falls back to the visible text
+/// when the server didn't send history (an older server) or the replay
+/// doesn't reproduce it, which keeps editing possible rather than broken.
+fn replay_shared_buffer(
+    replica_id: ReplicaId,
+    buffer_id: text::BufferId,
+    base_text: Option<String>,
+    operations: Vec<WireOperation>,
+    visible_text: String,
+) -> text::Buffer {
+    if let Some(base_text) = base_text {
+        let mut buffer = text::Buffer::new(replica_id, buffer_id, base_text);
+        buffer.apply_ops(operations.into_iter().map(text::Operation::from));
+        if buffer.text() == visible_text {
+            return buffer;
+        }
+        log::warn!("I-mode: replaying shared history did not reproduce the shared text; using the text alone");
+    }
+    text::Buffer::new(replica_id, buffer_id, visible_text)
+}
+
 /// Estimates the USD cost of `usage` using `model`'s own advertised pricing
 /// (`LanguageModel::cost_info`) rather than a hand-maintained rate table —
 /// this is the same pricing data the model picker UI already shows the
@@ -4735,7 +4792,6 @@ async fn reject_plan_request(
 async fn run_blueprint_connection(
     session_id: String,
     token: String,
-    agent_id: String,
     outgoing_tx: mpsc::UnboundedSender<String>,
     mut outgoing_rx: mpsc::UnboundedReceiver<String>,
     this: &WeakEntity<BlueprintPanel>,
@@ -4779,7 +4835,6 @@ async fn run_blueprint_connection(
     })?;
 
     let (mut write, mut read) = ws_stream.split();
-    let _ = agent_id;
 
     loop {
         futures::select_biased! {
@@ -5078,6 +5133,40 @@ mod tests {
             resolve_project_path(root, "demo-project/src/main.py").expect("prefixed path");
         assert_eq!(absolute, root.join("src/main.py"));
         assert_eq!(relative, "src/main.py");
+    }
+
+    #[test]
+    fn replayed_buffer_matches_the_shared_one_and_merges_back() {
+        let buffer_id = text::BufferId::new(1).expect("valid buffer id");
+        let mut shared = text::Buffer::new(ReplicaId::new(1), buffer_id, "hello world");
+        let mut peer = text::Buffer::new(ReplicaId::new(8), buffer_id, "hello world");
+        let deletion = peer.edit([(0..6, "")]);
+        shared.apply_ops([deletion]);
+
+        let operations: Vec<WireOperation> = shared
+            .operations()
+            .iter()
+            .map(|(_, operation)| WireOperation::from(operation))
+            .collect();
+        let mut joined = replay_shared_buffer(
+            ReplicaId::new(9),
+            buffer_id,
+            Some(shared.base_text().to_string()),
+            operations,
+            shared.text(),
+        );
+        assert_eq!(joined.text(), "world");
+
+        let append = joined.edit([(5..5, "!")]);
+        shared.apply_ops([append]);
+        assert_eq!(shared.text(), "world!");
+    }
+
+    #[test]
+    fn replay_falls_back_to_visible_text_without_history() {
+        let buffer_id = text::BufferId::new(1).expect("valid buffer id");
+        let buffer = replay_shared_buffer(ReplicaId::new(9), buffer_id, None, Vec::new(), "abc".into());
+        assert_eq!(buffer.text(), "abc");
     }
 
     #[test]

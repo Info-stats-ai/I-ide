@@ -39,7 +39,6 @@ tokio.workspace = true
 ui.workspace = true
 url.workspace = true
 util.workspace = true
-uuid.workspace = true
 workspace.workspace = true
 
 [dev-dependencies]
