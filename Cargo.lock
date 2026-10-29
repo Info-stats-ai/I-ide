@@ -2369,7 +2369,6 @@ dependencies = [
  "ui",
  "url",
  "util",
- "uuid",
  "workspace",
  "zed-reqwest",
 ]
