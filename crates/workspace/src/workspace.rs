@@ -625,7 +625,9 @@ actions!(
         /// whatever panel actually implements collaboration, and that panel
         /// registers a handler for it without `workspace` needing to know
         /// it exists.
-        ToggleCollabSession
+        ToggleCollabSession,
+        /// Sends the active file to everyone in the collaborative session.
+        SyncFileToTeam
     ]
 );
 

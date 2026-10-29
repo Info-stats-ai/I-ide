@@ -217,6 +217,11 @@ pub fn init(cx: &mut App) {
                 cx,
             );
         });
+        workspace.register_action(|workspace, _: &workspace::SyncFileToTeam, window, cx| {
+            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+                panel.update(cx, |panel, cx| panel.sync_active_file_to_team(window, cx));
+            }
+        });
         workspace.register_action(|workspace, _: &LogOut, _window, cx| {
             if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
                 panel.update(cx, |panel, cx| panel.log_out(cx));
@@ -237,22 +242,99 @@ enum BlueprintMessage {
         // client can skip the echo of a reply it already shows locally.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         author: Option<String>,
+        // The server's stored-message id, the cursor for paging back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<i64>,
     },
     // A model reply produced on this client, shared so the whole session
     // sees one conversation. The server re-broadcasts it as `chat`.
     AiReply { label: String, text: String },
-    FileSave { path: String, content: String },
+    // `origin` says why: "share" (seeding files, not a change), "agent" (an
+    // AI agent wrote it), or a human edit.
+    FileSave {
+        path: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+    },
     // Requests a CRDT replica id and the current merged text for `path`, so
     // future syncs can send real merge operations instead of overwriting
     // the whole file. See `BlueprintPanel::join_collab_buffer`.
     BufferJoin { path: String },
     // A locally-generated edit operation to merge into the shared buffer.
-    BufferOp { path: String, op: WireOperation },
+    BufferOp {
+        path: String,
+        op: WireOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+    },
     // This connection's current caret row in `path`, broadcast (debounced)
     // whenever the local selection moves. Purely ephemeral — see the
     // matching `ClientMessage::CursorMoved` doc comment server-side.
     CursorMoved { sender: String, path: String, row: u32 },
+    // Older chat messages than `before_id`, answered with `chat_page`.
+    ChatHistory { before_id: i64, limit: Option<i64> },
+    // Asks the server's planner to turn the discussion into a task board.
+    AssignTasks,
+    TaskUpdate { id: String, status: String },
+    // What this user's AI agent is doing; no status means it's idle.
+    AgentActivity {
+        status: Option<String>,
+        detail: Option<String>,
+        task_id: Option<String>,
+    },
 }
+
+/// Mirrors `blueprint-server`'s `team::TaskBoard`.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct TaskBoard {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    tasks: Vec<TeamTask>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TeamTask {
+    id: String,
+    title: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    assignee: Option<String>,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    status: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AgentActivity {
+    status: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+/// Mirrors `blueprint-server`'s `ws::FileChange`: everything changed in one
+/// file during the session.
+#[derive(Debug, Clone, Deserialize)]
+struct FileChangeSummary {
+    path: String,
+    added: usize,
+    removed: usize,
+    #[serde(default)]
+    authors: Vec<ChangeAuthor>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ChangeAuthor {
+    user_id: String,
+    origin: String,
+}
+
+const ORIGIN_AGENT: &str = "agent";
+const ORIGIN_SHARE: &str = "share";
 
 /// Mirrors `blueprint-server`'s `ws::SessionMetrics` — the running totals
 /// behind the "conflicts avoided" overlay (Phase 6). Field names must match
@@ -317,6 +399,37 @@ enum ServerNotice {
         goal: String,
         #[serde(default)]
         peer_names: HashMap<String, String>,
+        #[serde(default)]
+        has_more_history: bool,
+        #[serde(default)]
+        digest: String,
+        #[serde(default)]
+        tasks: TaskBoard,
+        #[serde(default)]
+        changes: Vec<FileChangeSummary>,
+        #[serde(default)]
+        agent_activity: HashMap<String, AgentActivity>,
+    },
+    ChatPage {
+        messages: Vec<ChatHistoryEntry>,
+        has_more: bool,
+    },
+    // The observer's rolling summary of the discussion was updated.
+    DigestUpdate {
+        content: String,
+    },
+    TaskBoard {
+        board: TaskBoard,
+    },
+    TaskPlanning {
+        active: bool,
+    },
+    FileChange {
+        change: FileChangeSummary,
+    },
+    AgentActivity {
+        user_id: String,
+        activity: Option<AgentActivity>,
     },
     PeerJoined {
         user_id: String,
@@ -383,6 +496,8 @@ enum ServerNotice {
     FileSaved {
         path: String,
         sender: String,
+        #[serde(default)]
+        origin: Option<String>,
         content: String,
     },
 }
@@ -401,9 +516,28 @@ struct PendingPlan {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ChatHistoryEntry {
+    #[serde(default)]
+    id: i64,
     sender: String,
     text: String,
 }
+
+/// One file a teammate (or their agent) synced, kept so every local agent
+/// prompt can say what changed around it.
+#[derive(Clone)]
+struct TeamChange {
+    sender: String,
+    origin: Option<String>,
+    path: String,
+    added: usize,
+    removed: usize,
+    created: bool,
+    diff_excerpt: String,
+}
+
+const TEAM_CHANGE_LOG_LIMIT: usize = 40;
+const TEAM_CHANGES_IN_PROMPT: usize = 12;
+const DIFF_EXCERPT_LINES: usize = 40;
 
 /// The sender id the server uses for AI agent chat replies.
 const AGENT_SENDER_ID: &str = "agent";
@@ -440,6 +574,23 @@ enum ConversationEntry {
     // A running tally of files a peer shared, updated in place instead of
     // adding one feed line per file.
     SharedFiles { sender: String, created: usize, kept_local: usize },
+    // A file someone pushed to the team with Sync — shown like a chat
+    // message, with what changed and a way to see it.
+    FileSync {
+        sender: String,
+        origin: Option<String>,
+        path: String,
+        added: usize,
+        removed: usize,
+        created: bool,
+        // False when we kept our own differing copy instead.
+        applied: bool,
+        // What the file looked like here before, for the diff view.
+        previous: Option<Arc<str>>,
+        content: Arc<str>,
+    },
+    // Files this user's agent wrote that the team doesn't have yet.
+    UnsyncedAgentFiles { paths: Vec<String> },
     // The agent's prompt carries peers' messages and files, so a shell
     // command it proposes may have been planted by someone else and must
     // not run on this machine until the local user says so.
@@ -568,7 +719,6 @@ pub struct BlueprintPanel {
     pending_command_approvals: HashMap<usize, futures::channel::oneshot::Sender<bool>>,
     next_command_approval_id: usize,
     show_session_tools: bool,
-    conversation_scroll: gpui::ScrollHandle,
     blueprint: SharedString,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
@@ -668,7 +818,39 @@ pub struct BlueprintPanel {
     // multiple concurrent file-read jobs.
     pending_attachments: Vec<PendingAttachment>,
     attachment_task: Option<Task<()>>,
+    // path -> the last version the team has (what was last synced either
+    // way), so an incoming sync can tell "you haven't touched this since"
+    // (safe to update) from "you have your own edits" (keep them).
+    team_versions: HashMap<String, Arc<str>>,
+    // Files this user's agent wrote since they were last synced, so a sync
+    // is attributed to the agent and the user is reminded to share them.
+    agent_written_paths: HashSet<String>,
+    team_changes: Vec<TeamChange>,
+    // Editors currently showing a teammate's change as an inline diff.
+    reviews: HashMap<String, ChangeReview>,
+    has_more_history: bool,
+    loading_history: bool,
+    digest: String,
+    task_board: TaskBoard,
+    task_planning: bool,
+    session_changes: Vec<FileChangeSummary>,
+    peer_agent_activity: HashMap<String, AgentActivity>,
+    session_tab: SessionTab,
+    conversation_list: gpui::ListState,
+    oldest_chat_id: Option<i64>,
     _workspace_subscription: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionTab {
+    Chat,
+    Tasks,
+    Team,
+}
+
+struct ChangeReview {
+    editor: WeakEntity<Editor>,
+    _diff: Entity<buffer_diff::BufferDiff>,
 }
 
 impl BlueprintPanel {
@@ -782,7 +964,6 @@ impl BlueprintPanel {
                 pending_command_approvals: HashMap::default(),
                 next_command_approval_id: 0,
                 show_session_tools: false,
-                conversation_scroll: gpui::ScrollHandle::new(),
                 blueprint: "".into(),
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
@@ -816,6 +997,20 @@ impl BlueprintPanel {
                 reference_scoping: false,
                 pending_attachments: Vec::new(),
                 attachment_task: None,
+                team_versions: HashMap::default(),
+                agent_written_paths: HashSet::default(),
+                team_changes: Vec::new(),
+                reviews: HashMap::default(),
+                has_more_history: false,
+                loading_history: false,
+                digest: String::new(),
+                task_board: TaskBoard::default(),
+                task_planning: false,
+                session_changes: Vec::new(),
+                peer_agent_activity: HashMap::default(),
+                session_tab: SessionTab::Chat,
+                oldest_chat_id: None,
+                conversation_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(1024.)),
                 _workspace_subscription: workspace_subscription,
             };
             if let Some(auth) = dev_auth_from_env() {
@@ -847,8 +1042,23 @@ impl BlueprintPanel {
     }
 
     fn push_conversation(&mut self, entry: ConversationEntry, cx: &mut Context<Self>) {
+        self.append_conversation(entry);
+        cx.notify();
+    }
+
+    /// Every change to `conversation` has to be mirrored into
+    /// `conversation_list`, which only renders the entries on screen.
+    fn append_conversation(&mut self, entry: ConversationEntry) {
+        let index = self.conversation.len();
         self.conversation.push(entry);
-        self.conversation_scroll.scroll_to_bottom();
+        self.conversation_list.splice(index..index, 1);
+    }
+
+    /// Re-measures an entry that changed in place.
+    fn conversation_entry_changed(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.conversation.len() {
+            self.conversation_list.splice(index..index + 1, 1);
+        }
         cx.notify();
     }
 
@@ -951,8 +1161,16 @@ impl BlueprintPanel {
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.connection_task.take();
-        self.outgoing.take();
+        self.reset_session_state(cx);
+        self.push_system_message("Disconnected.".into(), cx);
+    }
+
+    /// Drops everything scoped to the session that just ended, so nothing
+    /// stale (sync dots, cursors, review diffs, tasks) outlives it.
+    fn reset_session_state(&mut self, cx: &mut Context<Self>) {
+        self.outgoing = None;
         self.connection = ConnectionState::Disconnected;
+        collab_sync_indicator::set_session_active(cx, false);
         self.current_session_id = None;
         self.current_session_name = None;
         self.current_session_goal = None;
@@ -963,6 +1181,12 @@ impl BlueprintPanel {
         self.next_buffer_id = 1;
         self.clear_sync_indicators(cx);
         self.clear_remote_cursors(None, cx);
+        for path in self.reviews.keys().cloned().collect::<Vec<_>>() {
+            self.finish_change_review(&path, cx);
+        }
+        for path in &self.agent_written_paths {
+            collab_sync_indicator::clear_status(cx, path);
+        }
         self.tracked_files.clear();
         self.pending_editor_for_join.clear();
         self.presence.clear();
@@ -975,7 +1199,19 @@ impl BlueprintPanel {
         self.pending_plan = None;
         self.peer_count = 0;
         self.connected_peers.clear();
-        self.push_system_message("Disconnected.".into(), cx);
+        self.team_versions.clear();
+        self.team_changes.clear();
+        self.has_more_history = false;
+        self.loading_history = false;
+        self.oldest_chat_id = None;
+        self.digest.clear();
+        self.task_board = TaskBoard::default();
+        self.task_planning = false;
+        self.session_changes.clear();
+        self.peer_agent_activity.clear();
+        self.session_tab = SessionTab::Chat;
+        collab_sync_indicator::clear_file_editors(cx);
+        cx.refresh_windows();
     }
 
     /// A snapshot of "who's working on what file right now," in the same
@@ -1076,6 +1312,7 @@ impl BlueprintPanel {
                     if panel.connection == ConnectionState::Disconnected {
                         false
                     } else {
+                        panel.refresh_file_editors(cx);
                         cx.notify();
                         true
                     }
@@ -1271,6 +1508,7 @@ impl BlueprintPanel {
                                 BlueprintMessage::FileSave {
                                     path: path.clone(),
                                     content,
+                                    origin: Some(ORIGIN_SHARE.to_string()),
                                 },
                                 cx,
                             );
@@ -1388,28 +1626,7 @@ impl BlueprintPanel {
             )
             .await;
             this.update_in(cx, |panel, _window, cx| {
-                panel.connection = ConnectionState::Disconnected;
-                panel.current_session_id = None;
-                panel.current_session_name = None;
-                panel.current_session_goal = None;
-                panel.is_owner = false;
-                panel.collab_replica_id = None;
-                panel.next_buffer_id = 1;
-                panel.clear_sync_indicators(cx);
-                panel.clear_remote_cursors(None, cx);
-                panel.tracked_files.clear();
-                panel.pending_editor_for_join.clear();
-                panel.presence.clear();
-                panel.presence_activity.clear();
-                panel.presence_row.clear();
-                panel.presence_refresh_task = None;
-                panel.has_leader = true;
-                panel.leader_id = None;
-                panel.metrics = SessionMetrics::default();
-                panel.pending_plan = None;
-                panel.peer_count = 0;
-                panel.connected_peers.clear();
-                panel.outgoing = None;
+                panel.reset_session_state(cx);
                 match result {
                     Ok(()) => panel.push_system_message("Connection closed.".into(), cx),
                     Err(error) => {
@@ -1458,6 +1675,7 @@ impl BlueprintPanel {
                         sender,
                         text: text.clone(),
                         author: None,
+                        id: None,
                     },
                     cx,
                 );
@@ -1546,7 +1764,7 @@ impl BlueprintPanel {
             // there's nothing left to tell in that case.
             sender.send(approved).ok();
         }
-        for entry in &mut self.conversation {
+        let changed = self.conversation.iter_mut().position(|entry| {
             if let ConversationEntry::CommandApproval {
                 id: entry_id,
                 decision,
@@ -1556,9 +1774,15 @@ impl BlueprintPanel {
                 && decision.is_none()
             {
                 *decision = Some(approved);
+                true
+            } else {
+                false
             }
+        });
+        match changed {
+            Some(index) => self.conversation_entry_changed(index, cx),
+            None => cx.notify(),
         }
-        cx.notify();
     }
 
     /// The project's root folder, the file in the active tab (with its
@@ -1649,12 +1873,21 @@ impl BlueprintPanel {
         let reference = self.blueprint.to_string();
         let project_overview = self.project_overview(cx);
         let session_section = if in_session {
+            // The agent can read any file itself, so it gets paths rather
+            // than every open file's full text on every turn.
+            let open_files = if mode == ChatMode::Agent {
+                let mut paths: Vec<&String> = self.tracked_files.keys().collect();
+                paths.sort();
+                paths.into_iter().cloned().collect::<Vec<_>>().join("\n")
+            } else {
+                self.tracked_files_context()
+            };
             format!(
-                "\n\nShared reference doc:\n{}\n\nWho's working on what right now:\n{}\n\nPending plan awaiting approval:\n{}\n\nFiles synced into the session:\n{}",
+                "\n\nShared reference doc:\n{}\n\nWho's working on what right now:\n{}\n\nPending plan awaiting approval:\n{}\n\nFiles open in the session:\n{}",
                 if reference.is_empty() { "(none yet)" } else { reference.as_str() },
                 self.live_activity_summary(),
                 self.pending_plan_summary(),
-                self.tracked_files_context(),
+                open_files,
             )
         } else {
             "\n\n(Working solo — no collaboration session is active.)".to_string()
@@ -1671,6 +1904,21 @@ impl BlueprintPanel {
             })
             .ok()
             .flatten();
+        // Changes slowly, so it goes in the system message where the
+        // provider can cache it across turns and requests.
+        let system_prompt = match self.team_context() {
+            team if in_session && !team.is_empty() => format!(
+                "{}\n\nYou are one of several AI agents working for a team, each on a different person's machine. \
+                 Here is what the team and the other agents are doing — build on it and don't redo or collide with it:\n\n{team}",
+                mode.system_prompt()
+            ),
+            _ => mode.system_prompt().to_string(),
+        };
+        let reports_activity = in_session && mode == ChatMode::Agent;
+        if reports_activity {
+            let detail: String = prompt.chars().take(120).collect();
+            self.report_agent_activity(Some("working".to_string()), Some(detail), cx);
+        }
         let attachments: Vec<PendingAttachment> = std::mem::take(&mut self.pending_attachments);
         let agent_tools = if mode == ChatMode::Agent {
             agent_tool_definitions()
@@ -1686,7 +1934,7 @@ impl BlueprintPanel {
         cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome: anyhow::Result<(String, TokenUsage)> = async {
+            let outcome: anyhow::Result<(String, TokenUsage, Vec<String>)> = async {
                 let mut file_context = String::new();
                 let mut user_content: Vec<MessageContent> = Vec::new();
                 for attachment in attachments {
@@ -1708,8 +1956,8 @@ impl BlueprintPanel {
                 let mut messages = vec![
                     LanguageModelRequestMessage {
                         role: Role::System,
-                        content: vec![mode.system_prompt().into()],
-                        cache: false,
+                        content: vec![system_prompt.into()],
+                        cache: true,
                         reasoning_details: None,
                     },
                     LanguageModelRequestMessage {
@@ -1721,6 +1969,7 @@ impl BlueprintPanel {
                 ];
                 let mut total_usage = TokenUsage::default();
                 let mut full_reply = String::new();
+                let mut written_this_run: Vec<String> = Vec::new();
 
                 for turn in 0..AGENT_MAX_TURNS {
                     let request = LanguageModelRequest {
@@ -1825,8 +2074,9 @@ impl BlueprintPanel {
                                 },
                                 cx,
                             );
-                            if let Some((path, content)) = result.written_file.clone() {
-                                panel.share_written_file(path, content, cx);
+                            if let Some((path, _)) = &result.written_file {
+                                panel.note_agent_wrote(path.clone(), cx);
+                                written_this_run.push(path.clone());
                             }
                         })?;
 
@@ -1845,14 +2095,18 @@ impl BlueprintPanel {
                         reasoning_details: None,
                     });
                 }
-                Ok((full_reply.trim().to_string(), total_usage))
+                Ok((full_reply.trim().to_string(), total_usage, written_this_run))
             }
             .await;
 
             this.update(cx, |panel, cx| {
                 panel.ai_replies_pending = panel.ai_replies_pending.saturating_sub(1);
+                if reports_activity && panel.ai_replies_pending == 0 {
+                    panel.report_agent_activity(None, None, cx);
+                }
                 match outcome {
-                    Ok((reply, usage)) => {
+                    Ok((reply, usage, written_this_run)) => {
+                        panel.remind_to_sync(written_this_run, cx);
                         panel.local_usage_tokens += usage.total_tokens();
                         if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
                             panel.local_usage_cost_usd += cost;
@@ -1883,16 +2137,610 @@ impl BlueprintPanel {
         self.ask_ai_tasks.push(task);
     }
 
-    /// Pushes a file the agent just wrote to everyone else in the session,
-    /// so an agent-created file doesn't exist only on one machine. Respects
-    /// the same leader rule as the Share button.
-    fn share_written_file(&mut self, path: String, content: String, cx: &mut Context<Self>) {
-        if !self.may_share_files() || self.tracked_files.contains_key(&path) {
-            // Open, tracked files already propagate through the CRDT once
-            // Zed reloads them from disk.
+    /// The agent wrote `path`: the team doesn't have it until it's synced,
+    /// so the tab shows it as pending and the next sync says the agent did it.
+    fn note_agent_wrote(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.connection == ConnectionState::Connected {
+            collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Pending);
+        }
+        self.agent_written_paths.insert(path);
+    }
+
+    fn remind_to_sync(&mut self, written: Vec<String>, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
             return;
         }
-        self.send_wire_message(BlueprintMessage::FileSave { path, content }, cx);
+        let mut paths: Vec<String> = written
+            .into_iter()
+            .filter(|path| self.agent_written_paths.contains(path))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if !paths.is_empty() {
+            self.push_conversation(ConversationEntry::UnsyncedAgentFiles { paths }, cx);
+        }
+    }
+
+    fn report_agent_activity(&mut self, status: Option<String>, detail: Option<String>, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        self.send_wire_message(
+            BlueprintMessage::AgentActivity {
+                status,
+                detail,
+                task_id: None,
+            },
+            cx,
+        );
+    }
+
+    fn project_root(&self, cx: &App) -> Option<(Arc<dyn fs::Fs>, std::path::PathBuf)> {
+        self.workspace
+            .read_with(cx, |workspace, cx| {
+                let fs = workspace.app_state().fs.clone();
+                let root = workspace
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .next()?
+                    .read(cx)
+                    .abs_path()
+                    .to_path_buf();
+                Some((fs, root))
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn open_editor_for(&self, path: &str, cx: &App) -> Option<Entity<Editor>> {
+        self.workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.items(cx).find_map(|item| {
+                    let project_path = item.project_path(cx)?;
+                    (project_path.path.as_unix_str() == path).then(|| item.act_as::<Editor>(cx))?
+                })
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// "You", "Your agent", "bob", or "bob's agent".
+    fn author_label(&self, sender: &str, origin: Option<&str>) -> String {
+        let name = self.display_name(sender);
+        match (origin == Some(ORIGIN_AGENT), self.is_own_sender(sender)) {
+            (true, true) => "Your agent".to_string(),
+            (true, false) => format!("{name}'s agent"),
+            (false, _) => name,
+        }
+    }
+
+    /// The Sync button in the tab bar: sends the active file, as it is in
+    /// the editor right now, to everyone in the session.
+    fn sync_active_file_to_team(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.workspace.read_with(cx, |workspace, cx| {
+            let item = workspace.active_item(cx)?;
+            let project_path = item.project_path(cx)?;
+            let text = item.act_as::<Editor>(cx).map(|editor| editor.read(cx).text(cx));
+            Some((project_path.path.as_unix_str().to_string(), text))
+        });
+        let Ok(Some((path, text))) = active else {
+            self.push_system_message("Open a file to sync it.".into(), cx);
+            return;
+        };
+        match text {
+            Some(text) => self.send_file_to_team(path, text, cx),
+            None => self.sync_files_from_disk(vec![path], window, cx),
+        }
+    }
+
+    fn sync_files_from_disk(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            for path in paths {
+                // An open editor may hold edits that aren't on disk yet.
+                let open_text = this.read_with(cx, |panel, cx| {
+                    panel
+                        .open_editor_for(&path, cx)
+                        .map(|editor| editor.read(cx).text(cx))
+                })?;
+                let content = match open_text {
+                    Some(text) => text,
+                    None => match fs.load(&root.join(&path)).await {
+                        Ok(content) => content,
+                        Err(error) => {
+                            this.update(cx, |panel, cx| {
+                                panel.push_system_message(format!("Couldn't read {path} to sync it: {error}").into(), cx)
+                            })?;
+                            continue;
+                        }
+                    },
+                };
+                this.update(cx, |panel, cx| panel.send_file_to_team(path, content, cx))?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn send_file_to_team(&mut self, path: String, content: String, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            self.push_system_message("Join a session to sync files with your team.".into(), cx);
+            return;
+        }
+        let origin = self
+            .agent_written_paths
+            .remove(&path)
+            .then(|| ORIGIN_AGENT.to_string());
+        let content: Arc<str> = content.into();
+        let previous = self.team_versions.insert(path.clone(), content.clone());
+        if previous.as_deref() == Some(content.as_ref()) {
+            self.push_system_message(format!("{path} is already up to date for everyone.").into(), cx);
+            return;
+        }
+        let (added, removed) = line_change_counts(previous.as_deref().unwrap_or_default(), &content);
+        self.send_wire_message(
+            BlueprintMessage::FileSave {
+                path: path.clone(),
+                content: content.to_string(),
+                origin: origin.clone(),
+            },
+            cx,
+        );
+        collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Synced);
+        self.push_conversation(
+            ConversationEntry::FileSync {
+                sender: self.local_sender_id(),
+                origin,
+                path,
+                added,
+                removed,
+                created: previous.is_none(),
+                applied: true,
+                previous,
+                content,
+            },
+            cx,
+        );
+    }
+
+    /// A teammate synced a file. It lands here unless that would lose work:
+    /// unsaved edits in an open editor, or edits made since the last version
+    /// the team had. Either way the card in the feed shows what changed and
+    /// lets the user switch versions.
+    fn receive_team_file(
+        &mut self,
+        sender: String,
+        origin: Option<String>,
+        path: String,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        if origin.as_deref() == Some(ORIGIN_SHARE) {
+            self.team_versions
+                .entry(path.clone())
+                .or_insert_with(|| content.as_str().into());
+            self.receive_shared_file(sender, path, content, cx);
+            return;
+        }
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let abs_path = match resolve_project_path(&root, &path) {
+            Ok((abs_path, _)) => abs_path,
+            Err(error) => {
+                log::warn!("ignoring synced file from {sender}: {error}");
+                return;
+            }
+        };
+        let content: Arc<str> = content.into();
+        let last_team_version = self.team_versions.insert(path.clone(), content.clone());
+        let open_editor = self.open_editor_for(&path, cx);
+        let has_unsaved_edits = open_editor
+            .as_ref()
+            .is_some_and(|editor| editor.read(cx).buffer().read(cx).is_dirty(cx));
+        let open_text = open_editor.map(|editor| editor.read(cx).text(cx));
+
+        cx.spawn(async move |this, cx| {
+            let local = match open_text {
+                Some(text) => Some(text),
+                None if fs.is_file(&abs_path).await => Some(fs.load(&abs_path).await?),
+                None => None,
+            };
+            let keeps_local = keeps_local_copy(
+                local.as_deref(),
+                &content,
+                last_team_version.as_deref(),
+                has_unsaved_edits,
+            );
+            let needs_write = !keeps_local && local.as_deref() != Some(content.as_ref());
+            if needs_write {
+                let parent = abs_path.parent().context("file path has no parent")?;
+                fs.create_dir(parent).await?;
+                fs.write(&abs_path, content.as_bytes()).await?;
+            }
+            this.update(cx, |panel, cx| {
+                let previous: Option<Arc<str>> = local.map(Into::into);
+                let (added, removed) =
+                    line_change_counts(previous.as_deref().unwrap_or_default(), &content);
+                panel.record_team_change(TeamChange {
+                    sender: sender.clone(),
+                    origin: origin.clone(),
+                    path: path.clone(),
+                    added,
+                    removed,
+                    created: previous.is_none(),
+                    diff_excerpt: diff_excerpt(previous.as_deref().unwrap_or_default(), &content),
+                });
+                panel.push_conversation(
+                    ConversationEntry::FileSync {
+                        sender,
+                        origin,
+                        path,
+                        added,
+                        removed,
+                        created: previous.is_none(),
+                        applied: !keeps_local,
+                        previous,
+                        content,
+                    },
+                    cx,
+                );
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Mirrors who is changing which file into the project panel's chips:
+    /// everyone with changes to it this session, newest first, plus anyone
+    /// typing in it right now.
+    fn refresh_file_editors(&self, cx: &mut Context<Self>) {
+        const MAX_CHIPS_PER_FILE: usize = 3;
+        collab_sync_indicator::clear_file_editors(cx);
+        if self.connection != ConnectionState::Connected {
+            cx.refresh_windows();
+            return;
+        }
+        let mut editors: HashMap<String, Vec<(String, Option<String>)>> = HashMap::default();
+        for change in &self.session_changes {
+            let entry = editors.entry(change.path.clone()).or_default();
+            for author in &change.authors {
+                let is_agent = author.origin == ORIGIN_AGENT;
+                // Your own typing is already obvious; your agent's isn't.
+                if self.is_own_sender(&author.user_id) && !is_agent {
+                    continue;
+                }
+                let key = (author.user_id.clone(), is_agent.then(|| ORIGIN_AGENT.to_string()));
+                if !entry.contains(&key) {
+                    entry.push(key);
+                }
+            }
+        }
+        for (user_id, path) in &self.presence {
+            let typing = self
+                .presence_activity
+                .get(user_id)
+                .is_some_and(|last| last.elapsed() < PRESENCE_ACTIVE_WINDOW);
+            if typing && !self.is_own_sender(user_id) {
+                let entry = editors.entry(path.clone()).or_default();
+                let key = (user_id.clone(), None);
+                if !entry.contains(&key) {
+                    entry.insert(0, key);
+                }
+            }
+        }
+        for (path, authors) in editors {
+            let chips = authors
+                .into_iter()
+                .take(MAX_CHIPS_PER_FILE)
+                .map(|(user_id, origin)| collab_sync_indicator::CollabFileEditor {
+                    label: self.author_label(&user_id, origin.as_deref()).into(),
+                    color: remote_cursor_color(&user_id)(cx),
+                })
+                .collect();
+            collab_sync_indicator::set_file_editors(cx, path, chips);
+        }
+        cx.refresh_windows();
+    }
+
+    fn record_team_change(&mut self, change: TeamChange) {
+        self.team_changes.push(change);
+        if self.team_changes.len() > TEAM_CHANGE_LOG_LIMIT {
+            let excess = self.team_changes.len() - TEAM_CHANGE_LOG_LIMIT;
+            self.team_changes.drain(0..excess);
+        }
+    }
+
+    /// Writes one side of a synced file's card to disk — "Use theirs" or
+    /// "Restore mine" — and flips the card to match.
+    fn switch_synced_version(&mut self, index: usize, use_theirs: bool, cx: &mut Context<Self>) {
+        let Some(ConversationEntry::FileSync {
+            path,
+            previous,
+            content,
+            ..
+        }) = self.conversation.get(index)
+        else {
+            return;
+        };
+        let text = if use_theirs {
+            content.clone()
+        } else {
+            match previous {
+                Some(previous) => previous.clone(),
+                None => return,
+            }
+        };
+        let path = path.clone();
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let abs_path = match resolve_project_path(&root, &path) {
+            Ok((abs_path, _)) => abs_path,
+            Err(error) => {
+                self.push_system_message(format!("Can't write {path}: {error}").into(), cx);
+                return;
+            }
+        };
+        if let Some(editor) = self.open_editor_for(&path, cx)
+            && editor.read(cx).buffer().read(cx).is_dirty(cx)
+        {
+            // Unsaved edits can't be reloaded over, so the switch goes
+            // straight into the editor as an ordinary (undoable) edit.
+            let edits = edits_for_diff(&editor.read(cx).text(cx), &text);
+            editor.update(cx, |editor, cx| {
+                if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                    buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                }
+            });
+        } else {
+            cx.background_spawn(async move {
+                let parent = abs_path.parent().context("file path has no parent")?;
+                fs.create_dir(parent).await?;
+                fs.write(&abs_path, text.as_bytes()).await
+            })
+            .detach_and_log_err(cx);
+        }
+        if let Some(ConversationEntry::FileSync { applied, .. }) = self.conversation.get_mut(index) {
+            *applied = use_theirs;
+        }
+        self.conversation_entry_changed(index, cx);
+    }
+
+    /// Opens `path` and shows how it differs from `base` inline, the way the
+    /// agent panel shows its own edits: removed lines in red, added in green,
+    /// each hunk labelled with who made the change.
+    fn open_change_review(
+        &mut self,
+        path: String,
+        base: Arc<str>,
+        label: String,
+        color: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let abs_path = match resolve_project_path(&root, &path) {
+            Ok((abs_path, _)) => abs_path,
+            Err(error) => {
+                self.push_system_message(format!("Can't open {path}: {error}").into(), cx);
+                return;
+            }
+        };
+        let open = self.workspace.update(cx, |workspace, cx| {
+            workspace.open_abs_path(abs_path, workspace::OpenOptions::default(), window, cx)
+        });
+        let Ok(open) = open else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let item = open.await?;
+            let editor = cx
+                .update(|_, cx| item.act_as::<Editor>(cx))?
+                .context("the file didn't open in a text editor")?;
+            let (diff, buffer_snapshot) = cx.update(|_, cx| {
+                let buffer = editor
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .context("the file isn't a single buffer")?;
+                let buffer = buffer.read(cx);
+                let snapshot = buffer.text_snapshot();
+                let language = buffer.language().cloned();
+                let language_registry = buffer.language_registry();
+                let diff = cx.new(|cx| {
+                    buffer_diff::BufferDiff::new(&snapshot, language, language_registry, cx)
+                });
+                anyhow::Ok((diff, snapshot))
+            })??;
+            diff.update(cx, |diff, cx| diff.set_base_text(Some(base), buffer_snapshot, cx))
+                .await;
+            this.update_in(cx, |panel, window, cx| {
+                panel.finish_change_review(&path, cx);
+                let renderer = Arc::new(TeamChangeRenderer {
+                    label: label.into(),
+                    color,
+                    path: path.clone(),
+                    panel: cx.entity().downgrade(),
+                });
+                editor.update(cx, |editor, cx| {
+                    editor.buffer().update(cx, |buffer, cx| buffer.add_diff(diff.clone(), cx));
+                    editor.set_diff_hunk_renderer(Some(renderer), cx);
+                    editor.set_expand_all_diff_hunks(cx);
+                });
+                window.refresh();
+                panel.reviews.insert(
+                    path,
+                    ChangeReview {
+                        editor: editor.downgrade(),
+                        _diff: diff,
+                    },
+                );
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Puts the editor back to its normal git diff.
+    fn finish_change_review(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(review) = self.reviews.remove(path) else {
+            return;
+        };
+        review
+            .editor
+            .update(cx, |editor, cx| editor.set_diff_hunk_renderer(None, cx))
+            .ok();
+    }
+
+    /// The shared picture of the team every local agent prompt carries: the
+    /// plan, the discussion so far, what other agents are doing, and what
+    /// changed recently. All of it comes from data already on this client,
+    /// so sharing context between agents costs no extra model calls.
+    fn team_context(&self) -> String {
+        let mut sections = Vec::new();
+        if !self.task_board.tasks.is_empty() {
+            let tasks = self
+                .task_board
+                .tasks
+                .iter()
+                .map(|task| {
+                    let owner = task
+                        .assignee
+                        .as_deref()
+                        .map(|assignee| self.display_name(assignee))
+                        .unwrap_or_else(|| "unassigned".to_string());
+                    let files = if task.files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — files: {}", task.files.join(", "))
+                    };
+                    format!("- [{}] {} ({owner}){files}", task.status, task.title)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!("Task board ({}):\n{tasks}", self.task_board.summary));
+        }
+        if !self.digest.is_empty() {
+            sections.push(format!("Summary of the team discussion so far:\n{}", self.digest));
+        }
+        let mut working: Vec<String> = self
+            .peer_agent_activity
+            .iter()
+            .filter(|(user_id, _)| !self.is_own_sender(user_id))
+            .map(|(user_id, activity)| {
+                format!(
+                    "- {}'s agent is {}: {}",
+                    self.display_name(user_id),
+                    activity.status,
+                    activity.detail.as_deref().unwrap_or("(no details)")
+                )
+            })
+            .collect();
+        working.sort();
+        if !working.is_empty() {
+            sections.push(format!("Other agents right now:\n{}", working.join("\n")));
+        }
+        let recent: Vec<String> = self
+            .team_changes
+            .iter()
+            .rev()
+            .take(TEAM_CHANGES_IN_PROMPT)
+            .map(|change| {
+                let verb = if change.created { "created" } else { "changed" };
+                format!(
+                    "- {} {verb} {} (+{} −{}):\n```diff\n{}\n```",
+                    self.author_label(&change.sender, change.origin.as_deref()),
+                    change.path,
+                    change.added,
+                    change.removed,
+                    change.diff_excerpt
+                )
+            })
+            .collect();
+        if !recent.is_empty() {
+            sections.push(format!("Files teammates synced recently (newest first):\n{}", recent.join("\n")));
+        }
+        if !self.session_changes.is_empty() {
+            let changed = self
+                .session_changes
+                .iter()
+                .take(30)
+                .map(|change| {
+                    let authors = change
+                        .authors
+                        .iter()
+                        .map(|author| self.author_label(&author.user_id, Some(author.origin.as_str())))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("- {} (+{} −{}) by {authors}", change.path, change.added, change.removed)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!("Every file changed this session:\n{changed}"));
+        }
+        sections.join("\n\n")
+    }
+
+    fn load_older_messages(&mut self, cx: &mut Context<Self>) {
+        let Some(before_id) = self.oldest_chat_id else {
+            return;
+        };
+        if self.loading_history || !self.has_more_history {
+            return;
+        }
+        self.loading_history = true;
+        self.send_wire_message(
+            BlueprintMessage::ChatHistory {
+                before_id,
+                limit: Some(100),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn assign_tasks(&mut self, cx: &mut Context<Self>) {
+        self.task_planning = true;
+        self.send_wire_message(BlueprintMessage::AssignTasks, cx);
+        cx.notify();
+    }
+
+    fn set_task_status(&mut self, id: String, status: &str, cx: &mut Context<Self>) {
+        self.send_wire_message(
+            BlueprintMessage::TaskUpdate {
+                id,
+                status: status.to_string(),
+            },
+            cx,
+        );
+    }
+
+    /// Hands one of your tasks to your agent, with the whole team picture
+    /// in its prompt so it builds on (and doesn't collide with) everyone
+    /// else's work.
+    fn start_task_with_agent(&mut self, task_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task_board.tasks.iter().find(|task| task.id == task_id).cloned() else {
+            return;
+        };
+        let files = if task.files.is_empty() {
+            "Pick sensible files; stay out of files other tasks list.".to_string()
+        } else {
+            format!("Work in: {}. Avoid files other tasks own.", task.files.join(", "))
+        };
+        let prompt = format!(
+            "Do my task from the team plan: {}\n\n{}\n\n{files}\nWhen you're done, summarize what you built so my teammates know.",
+            task.title, task.detail
+        );
+        self.set_task_status(task.id, "in_progress", cx);
+        self.chat_mode = ChatMode::Agent;
+        self.session_tab = SessionTab::Chat;
+        self.push_chat_entry(self.local_sender_id(), prompt.clone().into(), cx);
+        self.ask_ai(prompt, window, cx);
     }
 
     /// Manual "sync now" for whichever file is active. Every open file
@@ -2140,12 +2988,17 @@ impl BlueprintPanel {
         }
         let operation = tracked.buffer.edit(edits);
         tracked.last_synced_at = Some(std::time::Instant::now());
+        let origin = self
+            .agent_written_paths
+            .contains(path)
+            .then(|| ORIGIN_AGENT.to_string());
         let wire_op: WireOperation = (&operation).into();
         collab_sync_indicator::set_status(cx, path.to_string(), CollabSyncState::Synced);
         self.send_wire_message(
             BlueprintMessage::BufferOp {
                 path: path.to_string(),
                 op: wire_op,
+                origin,
             },
             cx,
         );
@@ -2370,6 +3223,7 @@ impl BlueprintPanel {
                 sender,
                 text: "@agent triage".to_string(),
                 author: None,
+                id: None,
             },
             cx,
         );
@@ -2690,7 +3544,8 @@ impl BlueprintPanel {
             } else {
                 *kept_local += 1;
             }
-            cx.notify();
+            let index = self.conversation.len() - 1;
+            self.conversation_entry_changed(index, cx);
             return;
         }
         self.push_conversation(
@@ -2725,8 +3580,19 @@ impl BlueprintPanel {
                     name,
                     goal,
                     peer_names,
+                    has_more_history,
+                    digest,
+                    tasks,
+                    changes,
+                    agent_activity,
                 } => {
                     self.peer_names.extend(peer_names);
+                    self.has_more_history = has_more_history;
+                    self.digest = digest;
+                    self.task_board = tasks;
+                    self.session_changes = changes;
+                    self.peer_agent_activity = agent_activity;
+                    self.refresh_file_editors(cx);
                     self.has_leader = has_leader;
                     self.leader_id = leader_id;
                     // Authoritative from the server, so these also correct
@@ -2746,13 +3612,15 @@ impl BlueprintPanel {
                     // an empty list that only fills on the next event.
                     self.presence = presence;
                     self.metrics = metrics;
+                    self.oldest_chat_id = chat_history.first().map(|entry| entry.id);
                     for entry in chat_history {
                         let entry = self.chat_entry(entry.sender, entry.text.into(), cx);
-                        self.conversation.push(entry);
+                        self.append_conversation(entry);
                     }
                     if let Some(digest) = catch_up {
-                        self.conversation.push(ConversationEntry::System(digest.into()));
+                        self.append_conversation(ConversationEntry::System(digest.into()));
                     }
+                    self.conversation_list.scroll_to_end();
                     self.connected_peers = peers.into_iter().collect();
                     self.peer_count = self.connected_peers.len().max(1);
                     let session_name = self
@@ -2781,6 +3649,7 @@ impl BlueprintPanel {
                 }
                 ServerNotice::PeerLeft { user_id } => {
                     self.presence.remove(&user_id);
+                    self.peer_agent_activity.remove(&user_id);
                     self.clear_remote_cursors(Some(&user_id), cx);
                     let was_present = self.connected_peers.remove(&user_id);
                     self.peer_count = self.connected_peers.len().max(1);
@@ -2794,11 +3663,56 @@ impl BlueprintPanel {
                 ServerNotice::FileSaved {
                     path,
                     sender,
+                    origin,
                     content,
                 } => {
-                    if !self.is_own_sender(&sender) && !self.tracked_files.contains_key(&path) {
-                        self.receive_shared_file(sender, path, content, cx);
+                    if !self.is_own_sender(&sender) {
+                        self.receive_team_file(sender, origin, path, content, cx);
                     }
+                }
+                ServerNotice::ChatPage { messages, has_more } => {
+                    self.loading_history = false;
+                    self.has_more_history = has_more;
+                    if let Some(first) = messages.first() {
+                        self.oldest_chat_id = Some(first.id);
+                    }
+                    let entries: Vec<ConversationEntry> = messages
+                        .into_iter()
+                        .map(|entry| self.chat_entry(entry.sender, entry.text.into(), cx))
+                        .collect();
+                    let count = entries.len();
+                    self.conversation.splice(0..0, entries);
+                    self.conversation_list.splice(0..0, count);
+                    cx.notify();
+                }
+                ServerNotice::DigestUpdate { content } => {
+                    self.digest = content;
+                    cx.notify();
+                }
+                ServerNotice::TaskBoard { board } => {
+                    self.task_board = board;
+                    cx.notify();
+                }
+                ServerNotice::TaskPlanning { active } => {
+                    self.task_planning = active;
+                    cx.notify();
+                }
+                ServerNotice::FileChange { change } => {
+                    self.session_changes.retain(|existing| existing.path != change.path);
+                    self.session_changes.insert(0, change);
+                    self.refresh_file_editors(cx);
+                    cx.notify();
+                }
+                ServerNotice::AgentActivity { user_id, activity } => {
+                    match activity {
+                        Some(activity) => {
+                            self.peer_agent_activity.insert(user_id, activity);
+                        }
+                        None => {
+                            self.peer_agent_activity.remove(&user_id);
+                        }
+                    }
+                    cx.notify();
                 }
                 ServerNotice::MetricsUpdate { metrics } => {
                     self.metrics = metrics;
@@ -2955,6 +3869,7 @@ impl BlueprintPanel {
                     self.presence.insert(sender.clone(), path.clone());
                     self.presence_activity
                         .insert(sender, std::time::Instant::now());
+                    self.refresh_file_editors(cx);
                     cx.notify();
                 }
             }
@@ -2976,7 +3891,11 @@ impl BlueprintPanel {
                 sender,
                 text,
                 author,
+                id,
             }) => {
+                if self.oldest_chat_id.is_none() {
+                    self.oldest_chat_id = id;
+                }
                 if author.is_some_and(|author| self.is_own_sender(&author)) {
                     return;
                 }
@@ -2990,7 +3909,11 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::AiReply { .. })
             | Ok(BlueprintMessage::BufferJoin { .. })
             | Ok(BlueprintMessage::BufferOp { .. })
-            | Ok(BlueprintMessage::CursorMoved { .. }) => {}
+            | Ok(BlueprintMessage::CursorMoved { .. })
+            | Ok(BlueprintMessage::ChatHistory { .. })
+            | Ok(BlueprintMessage::AssignTasks)
+            | Ok(BlueprintMessage::TaskUpdate { .. })
+            | Ok(BlueprintMessage::AgentActivity { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
             // into the feed as raw JSON.
             Err(_) => {}
@@ -3055,6 +3978,148 @@ impl BlueprintPanel {
                     text.push_str(&format!(" · kept your own copy of {kept_local} that differ"));
                 }
                 status_line(IconName::FileTree, Color::Accent, text.into())
+            }
+            ConversationEntry::FileSync {
+                sender,
+                origin,
+                path,
+                added,
+                removed,
+                created,
+                applied,
+                previous,
+                content,
+            } => {
+                let colors = cx.theme().colors();
+                let is_own = self.is_own_sender(sender);
+                let author = self.author_label(sender, origin.as_deref());
+                let headline = if *created && !is_own {
+                    format!("{author} created {path}")
+                } else {
+                    format!("{author} synced {path}")
+                };
+                let review_path = path.clone();
+                let review_base = previous.clone().unwrap_or_else(|| "".into());
+                let review_label = author;
+                let review_color = remote_cursor_color(sender)(cx);
+                let differs = previous.as_deref() != Some(content.as_ref());
+                v_flex()
+                    .id(id)
+                    .mx_2()
+                    .p_2()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.editor_background)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(if origin.as_deref() == Some(ORIGIN_AGENT) {
+                                    IconName::ZedAssistant
+                                } else {
+                                    IconName::FileCode
+                                })
+                                .size(IconSize::Small)
+                                .color(Color::Accent),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(gpui::px(0.))
+                                    .child(Label::new(headline).size(LabelSize::Small).truncate()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .when(*created, |this| {
+                                this.child(Label::new("new file").size(LabelSize::XSmall).color(Color::Muted))
+                            })
+                            .child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
+                            .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
+                            .when(!applied, |this| {
+                                this.child(
+                                    Label::new("kept your version — yours has edits")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Warning),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View changes")
+                                    .label_size(LabelSize::Small)
+                                    .disabled(!applied || !differs)
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        panel.open_change_review(
+                                            review_path.clone(),
+                                            review_base.clone(),
+                                            review_label.clone(),
+                                            review_color,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(!applied, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("blueprint_sync_take_{index}")), "Use theirs")
+                                        .label_size(LabelSize::Small)
+                                        .style(ButtonStyle::Filled)
+                                        .on_click(cx.listener(move |panel, _, _window, cx| {
+                                            panel.switch_synced_version(index, true, cx);
+                                        })),
+                                )
+                            })
+                            .when(*applied && !is_own && previous.is_some() && differs, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("blueprint_sync_restore_{index}")), "Restore mine")
+                                        .label_size(LabelSize::Small)
+                                        .on_click(cx.listener(move |panel, _, _window, cx| {
+                                            panel.switch_synced_version(index, false, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+            ConversationEntry::UnsyncedAgentFiles { paths } => {
+                let colors = cx.theme().colors();
+                let paths_to_sync = paths.clone();
+                let count = paths.len();
+                v_flex()
+                    .id(id)
+                    .mx_2()
+                    .p_2()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.editor_background)
+                    .child(
+                        Label::new(format!(
+                            "Your agent changed {count} file{} your team doesn't have yet",
+                            if count == 1 { "" } else { "s" }
+                        ))
+                        .size(LabelSize::Small),
+                    )
+                    .child(Label::new(paths.join(", ")).size(LabelSize::XSmall).color(Color::Muted).buffer_font(cx))
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new(SharedString::from(format!("blueprint_sync_agent_{index}")), "Sync to team")
+                                .start_icon(Icon::new(IconName::ArrowCircle))
+                                .style(ButtonStyle::Filled)
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.sync_files_from_disk(paths_to_sync.clone(), window, cx);
+                                })),
+                        ),
+                    )
+                    .into_any_element()
             }
             ConversationEntry::CommandApproval {
                 id: approval_id,
@@ -3194,8 +4259,6 @@ impl BlueprintPanel {
                     .id("blueprint_solo_content")
                     .flex_1()
                     .min_h(gpui::px(0.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.conversation_scroll)
                     .when(self.conversation.is_empty(), |this| {
                         this.child(
                             v_flex()
@@ -3452,33 +4515,277 @@ impl BlueprintPanel {
         // space and holds every section above the composer; the composer
         // itself lives outside that scroll region so it stays pinned at the
         // bottom even when the sections above it overflow.
+        let connected = self.connection == ConnectionState::Connected;
+        let tab = if connected { self.session_tab } else { SessionTab::Chat };
+        let body = match tab {
+            SessionTab::Chat => self.render_conversation_list(window, cx).into_any_element(),
+            SessionTab::Tasks => self.render_tasks_tab(cx).into_any_element(),
+            SessionTab::Team => self.render_team_tab(cx).into_any_element(),
+        };
         v_flex()
             .id("blueprint_session_view")
             .size_full()
             .child(
                 v_flex()
-                    .id("blueprint_session_content")
+                    .id("blueprint_session_header")
+                    .flex_shrink_0()
+                    .max_h(gpui::px(360.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(self.render_session_area(cx)),
+            )
+            .when(connected, |this| this.child(self.render_session_tabs(cx)))
+            .child(
+                v_flex()
+                    .id("blueprint_session_body")
                     .flex_1()
                     .min_h(gpui::px(0.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.conversation_scroll)
-                    .child(
-                        v_flex()
-                            .p_2()
-                            .gap_2()
-                            .border_b_1()
-                            .border_color(cx.theme().colors().border)
-                            .child(self.render_session_area(cx)),
-                    )
-                    .when(self.connection == ConnectionState::Connected, |this| {
-                        this.child(self.render_presence_and_metrics(cx))
-                            .children(self.render_pending_plan(cx))
-                            .child(self.render_tracked_files(cx))
-                            .child(self.render_blueprint_section(cx))
-                    })
-                    .child(self.render_conversation_list(window, cx)),
+                    .child(body),
             )
             .child(self.render_chat_composer(cx))
+    }
+
+    fn may_lead(&self) -> bool {
+        !self.has_leader
+            || matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if self.leader_id.as_deref() == Some(user_id.as_str()))
+    }
+
+    fn render_session_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
+        let open_tasks = self
+            .task_board
+            .tasks
+            .iter()
+            .filter(|task| task.status != "done")
+            .count();
+        let tab_button = |id: &'static str, label: String, tab: SessionTab| {
+            Button::new(id, label)
+                .label_size(LabelSize::Small)
+                .toggle_state(self.session_tab == tab)
+                .on_click(cx.listener(move |panel, _, _window, cx| {
+                    panel.session_tab = tab;
+                    cx.notify();
+                }))
+        };
+        h_flex()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(tab_button("blueprint_tab_chat", "Chat".to_string(), SessionTab::Chat))
+            .child(tab_button(
+                "blueprint_tab_tasks",
+                if open_tasks > 0 { format!("Tasks · {open_tasks}") } else { "Tasks".to_string() },
+                SessionTab::Tasks,
+            ))
+            .child(tab_button(
+                "blueprint_tab_team",
+                format!("Team · {}", self.peer_count.max(1)),
+                SessionTab::Team,
+            ))
+    }
+
+    fn render_tasks_tab(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let may_lead = self.may_lead();
+        let has_tasks = !self.task_board.tasks.is_empty();
+        v_flex()
+            .id("blueprint_tasks")
+            .size_full()
+            .overflow_y_scroll()
+            .p_2()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Label::new("Task board").color(Color::Muted)))
+                    .child(
+                        Button::new(
+                            "blueprint_assign_tasks",
+                            if self.task_planning {
+                                "Planning…"
+                            } else if has_tasks {
+                                "Re-plan"
+                            } else {
+                                "Assign tasks"
+                            },
+                        )
+                        .start_icon(Icon::new(if self.task_planning { IconName::ArrowCircle } else { IconName::ListTodo }))
+                        .style(ButtonStyle::Filled)
+                        .label_size(LabelSize::Small)
+                        .disabled(!may_lead || self.task_planning)
+                        .when(!may_lead, |this| this.tooltip(Tooltip::text("Only the session leader can assign tasks")))
+                        .on_click(cx.listener(|panel, _, _window, cx| panel.assign_tasks(cx))),
+                    ),
+            )
+            .when(!has_tasks, |this| {
+                this.child(
+                    Label::new(
+                        "Talk through the plan in Chat — what you're building and who's good at what.                          Then Assign tasks splits the work by role, one owner per task, with files kept apart                          so agents don't collide.",
+                    )
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                )
+            })
+            .when(!self.task_board.summary.is_empty(), |this| {
+                this.child(Label::new(self.task_board.summary.clone()).size(LabelSize::Small))
+            })
+            .children(self.task_board.tasks.iter().map(|task| {
+                let is_mine = task.assignee.as_deref().is_some_and(|assignee| self.is_own_sender(assignee));
+                let can_update = is_mine || may_lead;
+                let owner = task
+                    .assignee
+                    .as_deref()
+                    .map(|assignee| self.display_name(assignee))
+                    .unwrap_or_else(|| "Unassigned".to_string());
+                let (status_label, status_color) = match task.status.as_str() {
+                    "done" => ("Done", Color::Success),
+                    "in_progress" => ("In progress", Color::Accent),
+                    _ => ("To do", Color::Muted),
+                };
+                let depends = self
+                    .task_board
+                    .tasks
+                    .iter()
+                    .filter(|other| task.depends_on.contains(&other.id))
+                    .map(|other| other.title.clone())
+                    .collect::<Vec<_>>();
+                let start_id = task.id.clone();
+                let done_id = task.id.clone();
+                let reopen_id = task.id.clone();
+                v_flex()
+                    .id(SharedString::from(format!("blueprint_task_{}", task.id)))
+                    .p_2()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if is_mine { colors.border_focused } else { colors.border })
+                    .bg(colors.editor_background)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(task.title.clone())))
+                            .child(Label::new(status_label).size(LabelSize::XSmall).color(status_color)),
+                    )
+                    .child(
+                        Label::new(if is_mine { format!("{owner} (you)") } else { owner })
+                            .size(LabelSize::XSmall)
+                            .color(if is_mine { Color::Accent } else { Color::Muted }),
+                    )
+                    .when(!task.detail.is_empty(), |this| {
+                        this.child(Label::new(task.detail.clone()).size(LabelSize::Small).color(Color::Muted))
+                    })
+                    .when(!task.files.is_empty(), |this| {
+                        this.child(Label::new(task.files.join(", ")).size(LabelSize::XSmall).buffer_font(cx))
+                    })
+                    .when(!depends.is_empty(), |this| {
+                        this.child(
+                            Label::new(format!("After: {}", depends.join(", ")))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .when(can_update, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_1()
+                                .justify_end()
+                                .when(is_mine && task.status != "done", |this| {
+                                    this.child(
+                                        Button::new(SharedString::from(format!("blueprint_task_start_{}", task.id)), "Start with my agent")
+                                            .start_icon(Icon::new(IconName::ZedAssistant))
+                                            .label_size(LabelSize::Small)
+                                            .style(ButtonStyle::Filled)
+                                            .disabled(self.ai_replies_pending > 0)
+                                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                                panel.start_task_with_agent(&start_id, window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(task.status != "done", |this| {
+                                    this.child(
+                                        Button::new(SharedString::from(format!("blueprint_task_done_{}", task.id)), "Mark done")
+                                            .label_size(LabelSize::Small)
+                                            .on_click(cx.listener(move |panel, _, _window, cx| {
+                                                panel.set_task_status(done_id.clone(), "done", cx);
+                                            })),
+                                    )
+                                })
+                                .when(task.status == "done", |this| {
+                                    this.child(
+                                        Button::new(SharedString::from(format!("blueprint_task_reopen_{}", task.id)), "Reopen")
+                                            .label_size(LabelSize::Small)
+                                            .on_click(cx.listener(move |panel, _, _window, cx| {
+                                                panel.set_task_status(reopen_id.clone(), "todo", cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+            }))
+    }
+
+    fn render_team_tab(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("blueprint_team")
+            .size_full()
+            .overflow_y_scroll()
+            .child(self.render_presence_and_metrics(cx))
+            .children(self.render_pending_plan(cx))
+            .child(self.render_session_changes(cx))
+            .when(!self.digest.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .gap_1()
+                        .p_2()
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border)
+                        .child(Label::new("Discussion summary").color(Color::Muted))
+                        .child(Label::new(self.digest.clone()).size(LabelSize::Small)),
+                )
+            })
+            .child(self.render_tracked_files(cx))
+            .child(self.render_blueprint_section(cx))
+    }
+
+    /// Every file changed this session, by anyone, with who changed it —
+    /// including files this user doesn't have open.
+    fn render_session_changes(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("blueprint_session_changes")
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(Label::new("Changed this session").color(Color::Muted))
+            .when(self.session_changes.is_empty(), |this| {
+                this.child(Label::new("No changes yet.").size(LabelSize::Small).color(Color::Muted))
+            })
+            .children(self.session_changes.iter().map(|change| {
+                let authors = change
+                    .authors
+                    .iter()
+                    .map(|author| self.author_label(&author.user_id, Some(author.origin.as_str())))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                h_flex()
+                    .id(SharedString::from(format!("blueprint_change_{}", change.path)))
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(gpui::px(0.))
+                            .child(Label::new(change.path.clone()).size(LabelSize::Small).truncate()),
+                    )
+                    .child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
+                    .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
+                    .child(Label::new(authors).size(LabelSize::XSmall).color(Color::Muted))
+            }))
     }
 
     /// Phase 4 presence ("who's working on what") and Phase 6's "conflicts
@@ -3567,6 +4874,27 @@ impl BlueprintPanel {
                         )
                         .child(Label::new(status_label).color(status_color))
                 }))
+            })
+            .when(!self.peer_agent_activity.is_empty(), |this| {
+                let mut working: Vec<_> = self.peer_agent_activity.iter().collect();
+                working.sort_by_key(|(user_id, _)| user_id.as_str());
+                this.child(Label::new("Agents working").color(Color::Muted).size(LabelSize::Small))
+                    .children(working.into_iter().map(|(user_id, activity)| {
+                        h_flex()
+                            .id(SharedString::from(format!("blueprint_agent_{user_id}")))
+                            .w_full()
+                            .gap_1p5()
+                            .child(Indicator::dot().color(Color::Custom(remote_cursor_color(user_id)(cx))))
+                            .child(Label::new(self.author_label(user_id, Some(ORIGIN_AGENT))).size(LabelSize::Small))
+                            .child(
+                                div().flex_1().min_w(gpui::px(0.)).child(
+                                    Label::new(activity.detail.clone().unwrap_or_else(|| activity.status.clone()))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                            )
+                    }))
             })
             .when(
                 self.metrics.merges_applied > 0
@@ -3743,7 +5071,7 @@ impl BlueprintPanel {
             )
     }
 
-    fn render_conversation_list(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn render_conversation_list(&self, _window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let empty_hint = match (CollabModeSetting::is_multi_user(cx), self.connection) {
             (false, _) => None,
             (true, ConnectionState::Connected) => Some("No messages yet. Say hi, or ask the AI something."),
@@ -3751,23 +5079,46 @@ impl BlueprintPanel {
         };
         v_flex()
             .id("blueprint_conversation")
-            .gap_2()
-            .py_2()
+            .size_full()
+            .when(self.has_more_history && self.connection == ConnectionState::Connected, |this| {
+                this.child(
+                    h_flex().justify_center().py_1().child(
+                        Button::new(
+                            "blueprint_load_older",
+                            if self.loading_history { "Loading…" } else { "Load earlier messages" },
+                        )
+                        .label_size(LabelSize::Small)
+                        .disabled(self.loading_history)
+                        .on_click(cx.listener(|panel, _, _window, cx| panel.load_older_messages(cx))),
+                    ),
+                )
+            })
             .when(self.conversation.is_empty(), |this| {
                 this.children(empty_hint.map(|hint| {
-                    div().px_2().child(Label::new(hint).color(Color::Muted).size(LabelSize::Small))
+                    div().p_2().child(Label::new(hint).color(Color::Muted).size(LabelSize::Small))
                 }))
             })
-            .children(
-                self.conversation
-                    .iter()
-                    .enumerate()
-                    .map(|(index, entry)| self.render_conversation_entry(index, entry, window, cx)),
+            .child(
+                gpui::list(
+                    self.conversation_list.clone(),
+                    cx.processor(|panel, index: usize, window, cx| {
+                        match panel.conversation.get(index) {
+                            Some(entry) => div()
+                                .py_1()
+                                .child(panel.render_conversation_entry(index, entry, window, cx))
+                                .into_any_element(),
+                            None => gpui::Empty.into_any_element(),
+                        }
+                    }),
+                )
+                .flex_1()
+                .size_full(),
             )
             .when(self.ai_replies_pending > 0, |this| {
                 this.child(
                     h_flex()
                         .px_2()
+                        .py_1()
                         .gap_1p5()
                         .child(
                             Icon::new(IconName::ArrowCircle)
@@ -4187,6 +5538,106 @@ fn resolve_project_path(
     }
     anyhow::ensure!(!normalized.is_empty(), "missing path");
     Ok((resolved, normalized.join("/")))
+}
+
+/// Whether an incoming synced file should leave our copy alone: only when
+/// ours differs and holds work of our own — unsaved edits, or changes since
+/// the last version the team had. A copy that's simply behind gets updated.
+fn keeps_local_copy(
+    local: Option<&str>,
+    incoming: &str,
+    last_team_version: Option<&str>,
+    has_unsaved_edits: bool,
+) -> bool {
+    let Some(local) = local else {
+        return false;
+    };
+    local != incoming
+        && (has_unsaved_edits || last_team_version.is_some_and(|team_version| team_version != local))
+}
+
+/// Lines added and removed going from `old` to `new`.
+fn line_change_counts(old: &str, new: &str) -> (usize, usize) {
+    use similar::{ChangeTag, TextDiff};
+    let diff = TextDiff::from_lines(old, new);
+    diff.iter_all_changes()
+        .fold((0, 0), |(added, removed), change| match change.tag() {
+            ChangeTag::Insert => (added + 1, removed),
+            ChangeTag::Delete => (added, removed + 1),
+            ChangeTag::Equal => (added, removed),
+        })
+}
+
+/// The first changed lines of a unified diff, short enough to put several
+/// in an agent prompt.
+fn diff_excerpt(old: &str, new: &str) -> String {
+    let diff = similar::TextDiff::from_lines(old, new);
+    let unified = diff.unified_diff().context_radius(1).to_string();
+    let mut lines = unified.lines();
+    let mut excerpt: Vec<&str> = lines.by_ref().take(DIFF_EXCERPT_LINES).collect();
+    if lines.next().is_some() {
+        excerpt.push("… (more changes — read the file for the rest)");
+    }
+    excerpt.join("\n")
+}
+
+/// Labels each hunk of a teammate's change with who made it, and offers to
+/// put the editor back to normal.
+struct TeamChangeRenderer {
+    label: SharedString,
+    color: Hsla,
+    path: String,
+    panel: WeakEntity<BlueprintPanel>,
+}
+
+impl editor::DiffHunkRenderer for TeamChangeRenderer {
+    fn render_hunk_controls(
+        &self,
+        row: u32,
+        _status: &buffer_diff::DiffHunkStatus,
+        _hunk_range: std::ops::Range<Anchor>,
+        _is_created_file: bool,
+        line_height: gpui::Pixels,
+        _editor: &Entity<Editor>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> gpui::AnyElement {
+        let panel = self.panel.clone();
+        let path = self.path.clone();
+        h_flex()
+            .h(line_height)
+            .mr_1()
+            .gap_1()
+            .px_1()
+            .pb_1()
+            .border_x_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .rounded_b_lg()
+            .bg(cx.theme().colors().editor_background)
+            .block_mouse_except_scroll()
+            .child(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(self.color.opacity(0.2))
+                    .child(Label::new(self.label.clone()).size(LabelSize::Small).color(Color::Custom(self.color))),
+            )
+            .child(
+                Button::new(("blueprint_review_done", row as u64), "Done")
+                    .label_size(LabelSize::Small)
+                    .on_click(move |_, _window, cx| {
+                        panel
+                            .update(cx, |panel, cx| panel.finish_change_review(&path, cx))
+                            .ok();
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_hunk_as_staged(&self, _status: &buffer_diff::DiffHunkStatus, _cx: &App) -> bool {
+        false
+    }
 }
 
 fn truncate_for_model(mut text: String) -> String {
@@ -4874,6 +6325,7 @@ async fn run_blueprint_connection(
 
     this.update_in(cx, |panel, _window, cx| {
         panel.connection = ConnectionState::Connected;
+        collab_sync_indicator::set_session_active(cx, true);
         panel.outgoing = Some(outgoing_tx);
         panel.track_all_open_files(cx);
         // Tell the session what we're looking at right away, not only after
@@ -5227,6 +6679,36 @@ mod tests {
         let buffer_id = text::BufferId::new(1).expect("valid buffer id");
         let buffer = replay_shared_buffer(ReplicaId::new(9), buffer_id, None, Vec::new(), "abc".into());
         assert_eq!(buffer.text(), "abc");
+    }
+
+    #[test]
+    fn incoming_sync_only_keeps_a_local_copy_with_its_own_work() {
+        // Missing or identical locally: just take it.
+        assert!(!keeps_local_copy(None, "new", None, false));
+        assert!(!keeps_local_copy(Some("same"), "same", Some("old"), true));
+        // Behind the team but untouched: update it.
+        assert!(!keeps_local_copy(Some("v1"), "v2", None, false));
+        assert!(!keeps_local_copy(Some("v1"), "v2", Some("v1"), false));
+        // Unsaved edits, or edits since the last team version: keep ours.
+        assert!(keeps_local_copy(Some("mine"), "v2", None, true));
+        assert!(keeps_local_copy(Some("mine"), "v2", Some("v1"), false));
+    }
+
+    #[test]
+    fn line_change_counts_count_whole_lines() {
+        assert_eq!(line_change_counts("", "a\nb\n"), (2, 0));
+        assert_eq!(line_change_counts("a\nb\n", "a\nc\n"), (1, 1));
+        assert_eq!(line_change_counts("a\n", "a\n"), (0, 0));
+    }
+
+    #[test]
+    fn diff_excerpt_is_bounded() {
+        let old: String = (0..200).map(|n| format!("old {n}\n")).collect();
+        let new: String = (0..200).map(|n| format!("new {n}\n")).collect();
+        let excerpt = diff_excerpt(&old, &new);
+        assert!(excerpt.lines().count() <= DIFF_EXCERPT_LINES + 1);
+        assert!(excerpt.ends_with("read the file for the rest)"));
+        assert!(diff_excerpt("a\n", "a\nb\n").contains("+b"));
     }
 
     #[test]

@@ -6096,6 +6096,11 @@ impl ProjectPanel {
         let diagnostic_mark = details.diagnostic_mark;
         let reserves_chevron_slot = details.reserves_chevron_slot;
         let diagnostic_count = details.diagnostic_count;
+        let collab_editors = if kind.is_file() {
+            workspace::collab_sync_indicator::file_editors(cx, details.path.as_unix_str())
+        } else {
+            Vec::new()
+        };
         let item_colors = get_item_color(is_sticky, cx);
 
         let canonical_path = details.canonical_path.clone();
@@ -6591,7 +6596,8 @@ impl ProjectPanel {
                     .when(
                         canonical_path.is_some()
                             || diagnostic_count.is_some()
-                            || git_indicator.is_some(),
+                            || git_indicator.is_some()
+                            || !collab_editors.is_empty(),
                         |this| {
                             let symlink_element = canonical_path.map(|path| {
                                 div()
@@ -6649,6 +6655,17 @@ impl ProjectPanel {
                                         this.child(git_indicator)
                                     })
                                     .when_some(symlink_element, |this, el| this.child(el))
+                                    .children(collab_editors.iter().map(|editor| {
+                                        div()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(editor.color.opacity(0.2))
+                                            .child(
+                                                Label::new(editor.label.clone())
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Custom(editor.color)),
+                                            )
+                                    }))
                                     .into_any_element(),
                             )
                         },

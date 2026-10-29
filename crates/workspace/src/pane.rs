@@ -4323,9 +4323,27 @@ fn default_render_tab_bar_buttons(
     };
     // Ideally we would return a vec of elements here to pass directly to the [TabBar]'s
     // `end_slot`, but due to needing a view here that isn't possible.
+    let can_sync_to_team = crate::collab_sync_indicator::session_active(cx)
+        && pane
+            .active_item()
+            .is_some_and(|item| item.project_path(cx).is_some());
     let right_children = h_flex()
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
+        .when(can_sync_to_team, |this| {
+            this.child(
+                Button::new("sync_file_to_team", "Sync")
+                    .start_icon(Icon::new(IconName::ArrowCircle).size(IconSize::Small).color(Color::Accent))
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .tooltip(|_window, cx| {
+                        Tooltip::for_action("Sync This File to the Team", &crate::SyncFileToTeam, cx)
+                    })
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(crate::SyncFileToTeam.boxed_clone(), cx);
+                    }),
+            )
+        })
         .child(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(
