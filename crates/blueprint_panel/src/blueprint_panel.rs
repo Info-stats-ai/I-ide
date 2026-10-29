@@ -16,8 +16,9 @@ use gpui::{
 };
 use gpui_tokio::Tokio;
 use language_model::{
-    LanguageModel, LanguageModelCostInfo, LanguageModelRegistry, LanguageModelRequest,
-    LanguageModelRequestMessage, ReasoningEffort, Role, TokenUsage,
+    LanguageModel, LanguageModelCostInfo, LanguageModelImage, LanguageModelImageExt as _,
+    LanguageModelRegistry, LanguageModelRequest, LanguageModelRequestMessage, MessageContent,
+    ReasoningEffort, Role, TokenUsage,
 };
 use menu::Confirm;
 use serde::{Deserialize, Serialize};
@@ -377,6 +378,19 @@ enum ConversationEntry {
     Chat { sender: String, text: SharedString },
 }
 
+/// An image or file that the user has staged to attach to their next message.
+#[derive(Clone)]
+enum PendingAttachment {
+    Image {
+        name: SharedString,
+        image: LanguageModelImage,
+    },
+    File {
+        name: SharedString,
+        content: String,
+    },
+}
+
 /// The team chat's mode, mirroring the Agent panel's own Ask/Write-style
 /// profiles so the same mental model applies here. Each mode only changes
 /// the system prompt sent to the model when `ask_ai` runs alongside a sent
@@ -563,6 +577,11 @@ pub struct BlueprintPanel {
     // Two-phase reference generation: first R click enters scoping mode
     // (agent asks clarifying questions in chat), second R click generates.
     reference_scoping: bool,
+    // Images and files staged for the next outgoing chat message. Cleared
+    // after send. A single Task slot is kept so a slow picker can't stack
+    // multiple concurrent file-read jobs.
+    pending_attachments: Vec<PendingAttachment>,
+    attachment_task: Option<Task<()>>,
     _workspace_subscription: Subscription,
 }
 
@@ -629,7 +648,7 @@ impl BlueprintPanel {
             });
 
             let chat_input_editor = cx.new(|cx| {
-                let mut editor = Editor::single_line(window, cx);
+                let mut editor = Editor::auto_height(1, 5, window, cx);
                 editor.set_placeholder_text("Message the team…", window, cx);
                 editor
             });
@@ -724,6 +743,8 @@ impl BlueprintPanel {
                 pending_plan: None,
                 peer_count: 0,
                 reference_scoping: false,
+                pending_attachments: Vec::new(),
+                attachment_task: None,
                 _workspace_subscription: workspace_subscription,
             }
         })
@@ -1452,6 +1473,9 @@ impl BlueprintPanel {
         let reference = self.blueprint.to_string();
         let live_activity = self.live_activity_summary();
         let pending_plan = self.pending_plan_summary();
+        // Drain attachments so they're consumed by this send, not the next.
+        let attachments: Vec<PendingAttachment> =
+            std::mem::take(&mut self.pending_attachments);
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let reference_section = if reference.is_empty() {
@@ -1459,12 +1483,33 @@ impl BlueprintPanel {
             } else {
                 reference
             };
-            let user_content = format!(
-                "Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
+            // File attachments are prepended as text; images go as
+            // MessageContent::Image so vision-capable models can see them.
+            let mut file_context = String::new();
+            let mut image_parts: Vec<MessageContent> = Vec::new();
+            for attachment in attachments {
+                match attachment {
+                    PendingAttachment::Image { name, image } => {
+                        file_context
+                            .push_str(&format!("[Attached image: {name}]\n"));
+                        image_parts.push(MessageContent::Image(image));
+                    }
+                    PendingAttachment::File { name, content } => {
+                        file_context.push_str(&format!(
+                            "[Attached file: {name}]\n```\n{content}\n```\n\n"
+                        ));
+                    }
+                }
+            }
+            let user_text = format!(
+                "{file_context}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
                  Current reference doc:\n{reference_section}\n\n\
                  Who's working on what right now:\n{live_activity}\n\n\
                  Pending plan awaiting approval:\n{pending_plan}"
             );
+            // Images go first, then the text — models process content parts in order.
+            let mut user_content: Vec<MessageContent> = image_parts;
+            user_content.push(MessageContent::Text(user_text.into()));
             let request = LanguageModelRequest {
                 thread_id: None,
                 prompt_cache_key: None,
@@ -1479,7 +1524,7 @@ impl BlueprintPanel {
                     },
                     LanguageModelRequestMessage {
                         role: Role::User,
-                        content: vec![user_content.into()],
+                        content: user_content,
                         cache: false,
                         reasoning_details: None,
                     },
@@ -1978,6 +2023,127 @@ impl BlueprintPanel {
             },
             cx,
         );
+    }
+
+    /// Opens a file picker for image files, reads them in the background,
+    /// and stages them as `PendingAttachment::Image` for the next send.
+    fn pick_image_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select Images".into()),
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let paths = match paths_receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => return,
+            };
+            let images = cx
+                .background_spawn(async move {
+                    use base64::Engine as _;
+                    paths
+                        .into_iter()
+                        .filter_map(|path| {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image")
+                                .to_string();
+                            let bytes = std::fs::read(&path).ok()?;
+                            let mime = match path.extension().and_then(|e| e.to_str()) {
+                                Some("jpg") | Some("jpeg") => "image/jpeg",
+                                Some("png") => "image/png",
+                                Some("gif") => "image/gif",
+                                Some("webp") => "image/webp",
+                                _ => "image/png",
+                            };
+                            let encoded =
+                                base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            let lm_image =
+                                LanguageModelImage::from_base64_image(&encoded, mime).ok()??;
+                            Some((name, lm_image))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update_in(cx, |panel, _window, cx| {
+                for (name, image) in images {
+                    panel.pending_attachments.push(PendingAttachment::Image {
+                        name: name.into(),
+                        image,
+                    });
+                }
+                panel.attachment_task = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.attachment_task = Some(task);
+    }
+
+    /// Opens a file picker for any file, reads its text content in the
+    /// background, and stages it as `PendingAttachment::File` for the next send.
+    fn pick_file_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select Files".into()),
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let paths = match paths_receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => return,
+            };
+            let files = cx
+                .background_spawn(async move {
+                    paths
+                        .into_iter()
+                        .filter_map(|path| {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                                .to_string();
+                            let content = std::fs::read_to_string(&path).ok()?;
+                            Some((name, content))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update_in(cx, |panel, _window, cx| {
+                for (name, content) in files {
+                    panel.pending_attachments.push(PendingAttachment::File {
+                        name: name.into(),
+                        content,
+                    });
+                }
+                panel.attachment_task = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.attachment_task = Some(task);
+    }
+
+    /// Triggers macOS system dictation so the user can speak into the chat
+    /// input without a third-party speech service. On other platforms this
+    /// is a no-op — voice input there requires OS-level dictation enabled
+    /// separately.
+    fn trigger_voice_input(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            // Simulates the Globe-key tap that activates macOS dictation.
+            // key code 63 is the Globe/Fn key; this is the same trigger
+            // the system's own keyboard shortcut uses.
+            let _ = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"System Events\" to key code 63",
+                ])
+                .spawn();
+        }
     }
 
     /// R-button handler: first press enters scoping mode (agent asks
@@ -2969,12 +3135,13 @@ impl BlueprintPanel {
             )
     }
 
-    /// Top utility row, above the input box — currently just the
-    /// reasoning-effort picker, mirroring the left Agent panel's own
-    /// top-row placement for the same control.
+    /// Top utility row — reasoning picker, R/T/S session buttons, and the
+    /// three multimodal attachment buttons (image, file, mic).
     fn render_composer_utility_row(&self, cx: &Context<Self>) -> impl IntoElement {
         let is_generating = self.generate_reference_task.is_some();
         let is_scoping = self.reference_scoping;
+        let attachment_count = self.pending_attachments.len();
+        let picking = self.attachment_task.is_some();
         h_flex()
             .gap_1()
             .px_2()
@@ -3011,6 +3178,45 @@ impl BlueprintPanel {
                         panel.sync_active_file(cx);
                     })),
             )
+            // Multimodal attachment buttons — image, file, voice
+            .child(
+                IconButton::new("blueprint_attach_image", IconName::Image)
+                    .icon_size(IconSize::Small)
+                    .disabled(picking)
+                    .tooltip(Tooltip::text(if attachment_count > 0 {
+                        format!("{attachment_count} attachment(s) — add more images")
+                    } else {
+                        "Attach image".to_string()
+                    }))
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.pick_image_attachments(window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("blueprint_attach_file", IconName::Attach)
+                    .icon_size(IconSize::Small)
+                    .disabled(picking)
+                    .tooltip(Tooltip::text("Attach file"))
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.pick_file_attachments(window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("blueprint_voice_input", IconName::AudioOn)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Voice input (macOS dictation)"))
+                    .on_click(cx.listener(|panel, _, _window, _cx| {
+                        panel.trigger_voice_input();
+                    })),
+            )
+            // Badge showing staged attachment count
+            .when(attachment_count > 0, |this| {
+                this.child(
+                    Label::new(format!("{attachment_count}"))
+                        .color(Color::Accent)
+                        .size(LabelSize::XSmall),
+                )
+            })
     }
 
     /// Bottom row — mode (Ask/Plan/Agent) on the left, model picker and
