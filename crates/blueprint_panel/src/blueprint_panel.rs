@@ -60,6 +60,13 @@ const MAX_FILE_CONTEXT_CHARS: usize = 4_000;
 // `parse_work_split` still parses "## Work Split" out of whatever ends up
 // live, regardless of whether a client generated it (this path) or the
 // server's shared-key fallback did (the owner-only "@agent blueprint" path).
+const REFERENCE_SCOPING_PROMPT: &str = "\
+The team wants to generate a reference.md for their codebase. Ask them 2-3 short, \
+focused questions to understand: what modules or areas to prioritize, who the intended \
+audience is (new contributors vs. the existing team), and any specific contracts or \
+guardrails they want documented. Keep the questions brief. Once they have answered, \
+they will click the R button again to trigger the actual file generation.";
+
 const REFERENCE_SYSTEM_PROMPT_TEMPLATE: &str = "\
 From the conversation and the synced files' contents below, produce a structured reference.md for this team. \
 Use exactly these six '##' sections, in this order, every time, with these exact headings:\n\n\
@@ -544,6 +551,9 @@ pub struct BlueprintPanel {
     // still see a feed message when one is submitted, just no
     // approve/reject UI, since they have no authority to act on it.
     pending_plan: Option<PendingPlan>,
+    // Two-phase reference generation: first R click enters scoping mode
+    // (agent asks clarifying questions in chat), second R click generates.
+    reference_scoping: bool,
     _workspace_subscription: Subscription,
 }
 
@@ -663,7 +673,9 @@ impl BlueprintPanel {
                 feed: Vec::new(),
                 chat_messages: Vec::new(),
                 chat_mode: ChatMode::default(),
-                selected_model: None,
+                selected_model: LanguageModelRegistry::read_global(cx)
+                    .available_models(cx)
+                    .find(|m| m.name.0.to_lowercase().contains("opus")),
                 model_picker_handle: PopoverMenuHandle::default(),
                 reasoning_effort: None,
                 reasoning_effort_picker_handle: PopoverMenuHandle::default(),
@@ -693,6 +705,7 @@ impl BlueprintPanel {
                 local_usage_tokens: 0,
                 local_usage_cost_usd: 0.0,
                 pending_plan: None,
+                reference_scoping: false,
                 _workspace_subscription: workspace_subscription,
             }
         })
@@ -1370,17 +1383,7 @@ impl BlueprintPanel {
         );
         self.chat_input_editor
             .update(cx, |editor, cx| editor.clear(window, cx));
-        // In Agent mode, a request to actually create/save the reference
-        // doc should actually create it — `ask_ai` is a plain text reply
-        // with no file-write tool, so routing to the existing
-        // `generate_reference` flow (which really writes the file) instead
-        // of just describing what it would write is the correct behavior
-        // here, not a missing capability on the model's part.
-        if self.chat_mode == ChatMode::Agent && wants_reference_file(&text) {
-            self.generate_reference(window, cx);
-        } else {
-            self.ask_ai(text, window, cx);
-        }
+        self.ask_ai(text, window, cx);
     }
 
     /// Asks the model to weigh in on the team chat, in whatever
@@ -1916,6 +1919,7 @@ impl BlueprintPanel {
     ) {
         this.update_in(cx, |panel, _window, cx| {
             panel.generate_reference_task = None;
+            panel.reference_scoping = false;
             panel.push_system_message(message.into(), cx);
         })
         .log_err();
@@ -1942,6 +1946,22 @@ impl BlueprintPanel {
             },
             cx,
         );
+    }
+
+    /// R-button handler: first press enters scoping mode (agent asks
+    /// clarifying questions in chat), second press triggers generation.
+    fn handle_reference_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.generate_reference_task.is_some() {
+            return;
+        }
+        if self.reference_scoping {
+            self.reference_scoping = false;
+            self.generate_reference(window, cx);
+        } else {
+            self.reference_scoping = true;
+            self.ask_ai(REFERENCE_SCOPING_PROMPT.to_string(), window, cx);
+            cx.notify();
+        }
     }
 
     /// Approves `self.pending_plan`, publishing it if it's a reference
@@ -2320,46 +2340,43 @@ impl BlueprintPanel {
     /// Styled as an actual chat bubble (background, rounded corners, own
     /// messages right-aligned and highlighted, a per-message copy button)
     /// instead of a flat `[sender]: text` line — see problem.md #9/#11.
-    fn render_chat_entry(&self, index: usize, entry: &ChatEntry, cx: &Context<Self>) -> impl IntoElement {
+    fn render_chat_entry(&self, index: usize, entry: &ChatEntry, _cx: &Context<Self>) -> impl IntoElement {
         let label = chat_label(&entry.sender);
         let is_agent = entry.sender == AGENT_SENDER_ID || entry.sender.starts_with("AI (");
         let is_own_message =
             matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if entry.sender == *user_id);
 
-        let bubble_bg = if is_own_message {
-            cx.theme().colors().element_selected
-        } else if is_agent {
-            cx.theme().colors().editor_background
+        let sender_color = if is_agent {
+            Color::Accent
+        } else if is_own_message {
+            Color::Modified
         } else {
-            cx.theme().colors().surface_background
+            Color::Muted
         };
 
-        h_flex()
+        v_flex()
+            .id(SharedString::from(format!("blueprint_chat_entry_{index}")))
             .w_full()
-            .when(is_own_message, |this| this.justify_end())
+            .gap_0p5()
+            .px_2()
+            .py_1()
             .child(
-                v_flex()
-                    .id(SharedString::from(format!("blueprint_chat_entry_{index}")))
-                    .max_w(gpui::relative(0.85))
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(bubble_bg)
+                h_flex()
+                    .justify_between()
+                    .gap_2()
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                Label::new(label)
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(CopyButton::new(
-                                SharedString::from(format!("blueprint_copy_chat_{index}")),
-                                entry.text.clone(),
-                            )),
+                        Label::new(label)
+                            .size(LabelSize::XSmall)
+                            .color(sender_color),
                     )
-                    .child(Label::new(entry.text.clone())),
+                    .child(CopyButton::new(
+                        SharedString::from(format!("blueprint_copy_chat_{index}")),
+                        entry.text.clone(),
+                    )),
+            )
+            .child(
+                Label::new(entry.text.clone())
+                    .size(LabelSize::Small),
             )
     }
 
@@ -2899,59 +2916,22 @@ impl BlueprintPanel {
     fn render_blueprint_section(&self, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .id("blueprint_doc")
-            .gap_2()
+            .gap_1()
             .p_2()
             .border_b_1()
             .border_color(cx.theme().colors().border)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(Label::new("Reference").color(Color::Muted))
-                    .child(
-                        Button::new("blueprint_generate", "Generate Reference").on_click(
-                            cx.listener(|panel, _, window, cx| {
-                                panel.generate_reference(window, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        Button::new("blueprint_sync_file", "Sync file").on_click(cx.listener(
-                            |panel, _, _window, cx| {
-                                panel.sync_active_file(cx);
-                            },
-                        )),
-                    )
-                    .when(self.is_owner, |this| {
-                        // Owner-only in the UI too, not just enforced
-                        // server-side — showing it to a non-owner who'd
-                        // just get rejected on click is worse than not
-                        // showing it at all.
-                        this.child(Button::new("blueprint_triage", "Run Triage").on_click(
-                            cx.listener(|panel, _, _window, cx| {
-                                panel.run_triage(cx);
-                            }),
-                        ))
-                    }),
-            )
-            .child(
-                // "Generate Reference" uses your own locally-configured AI
-                // model (BYOK) so it never costs the session owner anything
-                // server-side. No local model configured? "@agent blueprint"
-                // in chat does the same thing using the session's shared
-                // key instead — no local setup needed.
-                Label::new(
-                    "No local AI model set up? Type \"@agent blueprint\" in chat instead — it uses the session's shared key, no setup needed.",
-                )
-                .color(Color::Muted)
-                .size(LabelSize::Small),
-            )
+            .child(Label::new("Reference").color(Color::Muted))
             .child(
                 div()
                     .id("blueprint_doc_body")
                     .max_h(BLUEPRINT_MAX_HEIGHT)
                     .overflow_y_scroll()
                     .when(self.blueprint.is_empty(), |this| {
-                        this.child(Label::new("No reference yet.").color(Color::Muted))
+                        this.child(
+                            Label::new("No reference yet — click  to start.")
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                        )
                     })
                     .when(!self.blueprint.is_empty(), |this| {
                         this.child(Label::new(self.blueprint.clone()))
@@ -3001,11 +2981,44 @@ impl BlueprintPanel {
     /// reasoning-effort picker, mirroring the left Agent panel's own
     /// top-row placement for the same control.
     fn render_composer_utility_row(&self, cx: &Context<Self>) -> impl IntoElement {
+        let is_generating = self.generate_reference_task.is_some();
+        let is_scoping = self.reference_scoping;
         h_flex()
             .gap_1()
             .px_2()
             .pt_2()
             .child(self.render_reasoning_effort_picker(cx))
+            .child(
+                IconButton::new("blueprint_r_btn", IconName::FileDoc)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(is_scoping)
+                    .disabled(is_generating)
+                    .tooltip(Tooltip::text(if is_scoping {
+                        "Click to generate reference now"
+                    } else {
+                        "Scope & generate reference (R)"
+                    }))
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.handle_reference_button(window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("blueprint_t_btn", IconName::ListTree)
+                    .icon_size(IconSize::Small)
+                    .disabled(!self.is_owner)
+                    .tooltip(Tooltip::text("Run triage (owner only)"))
+                    .on_click(cx.listener(|panel, _, _window, cx| {
+                        panel.run_triage(cx);
+                    })),
+            )
+            .child(
+                IconButton::new("blueprint_s_btn", IconName::ArrowCircle)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Sync active file"))
+                    .on_click(cx.listener(|panel, _, _window, cx| {
+                        panel.sync_active_file(cx);
+                    })),
+            )
     }
 
     /// Bottom row — mode (Ask/Plan/Agent) on the left, model picker and
