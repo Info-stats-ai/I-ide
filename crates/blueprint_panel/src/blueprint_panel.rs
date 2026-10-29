@@ -166,7 +166,22 @@ fn open_or_toggle_panel(workspace: &mut Workspace, window: &mut Window, cx: &mut
 }
 
 pub fn init(cx: &mut App) {
-    cx.observe_new(|workspace: &mut Workspace, _, _| {
+    cx.observe_new(|workspace: &mut Workspace, window, cx| {
+        // Someone who turned I-mode on expects the panel back after a
+        // restart; solo setups keep the stock layout until it's asked for.
+        if let Some(window) = window
+            && CollabModeSetting::is_multi_user(cx)
+        {
+            cx.spawn_in(window, async move |this, cx| {
+                let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
+                this.update_in(cx, |workspace, window, cx| {
+                    if workspace.panel::<BlueprintPanel>(cx).is_none() {
+                        workspace.add_panel(panel, window, cx);
+                    }
+                })
+            })
+            .detach_and_log_err(cx);
+        }
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             open_or_toggle_panel(workspace, window, cx);
         });
@@ -723,13 +738,7 @@ impl BlueprintPanel {
                                 .and_then(|item| item.project_path(cx));
                             if let Some(project_path) = project_path {
                                 let path = project_path.path.as_unix_str().to_string();
-                                // Some workspace actions fire ActiveItemChanged more than
-                                // once for what is logically a single focus change; skip
-                                // re-broadcasting the same path back to back.
-                                if panel.last_broadcast_path.as_deref() != Some(path.as_str()) {
-                                    panel.last_broadcast_path = Some(path.clone());
-                                    panel.broadcast_file_open(path, cx);
-                                }
+                                panel.broadcast_file_open(path, cx);
                             }
                         }
                         // Fires for a file opened in *any* tab, including a
@@ -948,13 +957,12 @@ impl BlueprintPanel {
         self.current_session_name = None;
         self.current_session_goal = None;
         self.is_owner = false;
-        // A reconnect re-joins fresh: the server keeps this user's replica id
-        // stable, but the local buffers need re-seeding from whatever the
-        // server's merged text is by then, not whatever we had before we
-        // dropped off.
+        // A reconnect re-joins fresh: the server hands out a new replica and
+        // the shared history, and local buffers are rebuilt from those.
         self.collab_replica_id = None;
         self.next_buffer_id = 1;
         self.clear_sync_indicators(cx);
+        self.clear_remote_cursors(None, cx);
         self.tracked_files.clear();
         self.pending_editor_for_join.clear();
         self.presence.clear();
@@ -1245,13 +1253,14 @@ impl BlueprintPanel {
         }
 
         let already_tracked: HashSet<String> = self.tracked_files.keys().cloned().collect();
-        self.push_system_message(format!("Sharing {} file(s)…", paths.len()).into(), cx);
 
         cx.spawn(async move |this, cx| {
             let mut shared = 0usize;
             let mut skipped = 0usize;
+            let mut already_live = 0usize;
             for path in paths {
                 if already_tracked.contains(&path) {
+                    already_live += 1;
                     continue;
                 }
                 let abs_path = root.join(&path);
@@ -1278,11 +1287,14 @@ impl BlueprintPanel {
                 }
             }
             this.update(cx, |panel, cx| {
-                let summary = if skipped > 0 {
-                    format!("Shared {shared} file(s), skipped {skipped} (binary or unreadable).")
-                } else {
-                    format!("Shared {shared} file(s).")
-                };
+                let plural = |count: usize| if count == 1 { "file" } else { "files" };
+                let mut summary = format!("Shared {shared} {} with the session.", plural(shared));
+                if already_live > 0 {
+                    summary.push_str(&format!(" {already_live} open {} already live.", plural(already_live)));
+                }
+                if skipped > 0 {
+                    summary.push_str(&format!(" Skipped {skipped} binary or unreadable {}.", plural(skipped)));
+                }
                 panel.push_system_message(summary.into(), cx);
             })
             .log_err();
@@ -1384,6 +1396,7 @@ impl BlueprintPanel {
                 panel.collab_replica_id = None;
                 panel.next_buffer_id = 1;
                 panel.clear_sync_indicators(cx);
+                panel.clear_remote_cursors(None, cx);
                 panel.tracked_files.clear();
                 panel.pending_editor_for_join.clear();
                 panel.presence.clear();
@@ -1410,6 +1423,16 @@ impl BlueprintPanel {
     }
 
     fn broadcast_file_open(&mut self, path: String, cx: &mut Context<Self>) {
+        // Fires on every tab switch; outside a session there's no one to tell.
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        // Some workspace actions fire ActiveItemChanged more than once for
+        // what is logically a single focus change.
+        if self.last_broadcast_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        self.last_broadcast_path = Some(path.clone());
         let sender = self.local_sender_id();
         self.send_wire_message(BlueprintMessage::FileOpen { sender, path }, cx);
     }
@@ -1919,6 +1942,24 @@ impl BlueprintPanel {
     /// in-flight-join paths. Called right before a disconnect wipes
     /// `tracked_files`/`pending_editor_for_join`, so a stale dot never
     /// lingers on a tab claiming to be synced to a session that's gone.
+    /// Removes in-editor cursor highlights for `sender`, or for everyone when
+    /// `None` — a highlight for someone who left would point at a line no
+    /// one is on.
+    fn clear_remote_cursors(&mut self, sender: Option<&str>, cx: &mut Context<Self>) {
+        for tracked in self.tracked_files.values_mut() {
+            let ranges: Vec<_> = match sender {
+                Some(sender) => tracked.remote_cursor_ranges.remove(sender).into_iter().collect(),
+                None => tracked.remote_cursor_ranges.drain().map(|(_, range)| range).collect(),
+            };
+            if ranges.is_empty() {
+                continue;
+            }
+            tracked.editor.update(cx, |editor, cx| {
+                editor.remove_highlighted_rows::<RemoteCursorHighlight>(ranges, cx);
+            });
+        }
+    }
+
     fn clear_sync_indicators(&self, cx: &mut Context<Self>) {
         for path in self
             .tracked_files
@@ -2065,9 +2106,11 @@ impl BlueprintPanel {
     /// Makes the open editor match the shared copy of `path`, as an ordinary
     /// (undoable) edit to the buffer.
     fn adopt_shared_text(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(tracked) = self.tracked_files.get(path) else {
+        let Some(tracked) = self.tracked_files.get_mut(path) else {
             return;
         };
+        tracked.last_synced_at = Some(std::time::Instant::now());
+        collab_sync_indicator::set_status(cx, path.to_string(), CollabSyncState::Synced);
         let shared_text = tracked.buffer.text();
         let editor = tracked.editor.clone();
         let edits = edits_for_diff(&editor.read(cx).text(cx), &shared_text);
@@ -2738,6 +2781,7 @@ impl BlueprintPanel {
                 }
                 ServerNotice::PeerLeft { user_id } => {
                     self.presence.remove(&user_id);
+                    self.clear_remote_cursors(Some(&user_id), cx);
                     let was_present = self.connected_peers.remove(&user_id);
                     self.peer_count = self.connected_peers.len().max(1);
                     if was_present && !self.is_own_sender(&user_id) {
@@ -4832,6 +4876,22 @@ async fn run_blueprint_connection(
         panel.connection = ConnectionState::Connected;
         panel.outgoing = Some(outgoing_tx);
         panel.track_all_open_files(cx);
+        // Tell the session what we're looking at right away, not only after
+        // the next tab switch.
+        panel.last_broadcast_path = None;
+        let active_path = panel
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .active_item(cx)
+                    .and_then(|item| item.project_path(cx))
+                    .map(|project_path| project_path.path.as_unix_str().to_string())
+            })
+            .ok()
+            .flatten();
+        if let Some(path) = active_path {
+            panel.broadcast_file_open(path, cx);
+        }
     })?;
 
     let (mut write, mut read) = ws_stream.split();
