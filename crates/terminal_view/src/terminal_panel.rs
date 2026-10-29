@@ -125,6 +125,7 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let assistant_enabled = self.assistant_enabled;
+        let fs = self.fs.clone();
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
                 let split_context = pane
@@ -202,6 +203,36 @@ impl TerminalPanel {
                                 }
                             }),
                     )
+                    .child({
+                        // Where the terminal docks is otherwise only reachable
+                        // by right-clicking its status-bar icon.
+                        let fs = fs.clone();
+                        PopoverMenu::new("terminal-pane-dock-position")
+                            .trigger_with_tooltip(
+                                IconButton::new("terminal-dock-position", IconName::ArrowRightLeft)
+                                    .icon_size(IconSize::Small),
+                                Tooltip::text("Move Terminal"),
+                            )
+                            .anchor(Anchor::TopRight)
+                            .menu(move |window, cx| {
+                                let fs = fs.clone();
+                                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                                    for (label, dock) in [
+                                        ("Dock at Bottom", TerminalDockPosition::Bottom),
+                                        ("Dock Left", TerminalDockPosition::Left),
+                                        ("Dock Right (beside chat)", TerminalDockPosition::Right),
+                                    ] {
+                                        let fs = fs.clone();
+                                        menu = menu.entry(label, None, move |_window, cx| {
+                                            settings::update_settings_file(fs.clone(), cx, move |settings, _| {
+                                                settings.terminal.get_or_insert_default().dock = Some(dock);
+                                            });
+                                        });
+                                    }
+                                    menu
+                                }))
+                            })
+                    })
                     .child({
                         let zoomed = pane.is_zoomed();
                         IconButton::new("toggle_zoom", IconName::Maximize)
