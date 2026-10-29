@@ -1320,7 +1320,17 @@ impl AgentDiff {
 
         let action_log_subscription = cx.observe_in(&action_log, window, {
             let workspace = workspace.clone();
-            move |this, _action_log, window, cx| {
+            move |this, action_log, window, cx| {
+                let edited_paths: Vec<String> = action_log
+                    .read(cx)
+                    .changed_buffers(cx)
+                    .filter_map(|(buffer, _)| {
+                        Some(buffer.read(cx).file()?.path().as_unix_str().to_string())
+                    })
+                    .collect();
+                for path in edited_paths {
+                    workspace::collab_sync_indicator::mark_agent_edited(cx, path);
+                }
                 this.update_reviewing_editors(&workspace, window, cx);
             }
         });

@@ -7,6 +7,7 @@
 //! writes into this; nothing in `workspace` or `editor` depends on it.
 
 use gpui::{App, Global, Hsla, SharedString};
+use std::collections::HashSet;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,4 +89,30 @@ pub fn file_editors(cx: &App, path: &str) -> Vec<CollabFileEditor> {
     cx.try_global::<CollabFileEditors>()
         .and_then(|editors| editors.0.get(path).cloned())
         .unwrap_or_default()
+}
+
+/// Project-relative paths an AI agent (the Agent panel's, say) has edited
+/// and nobody has shared yet. Whatever runs the agent records them; a
+/// collaboration feature can then credit the agent when the file is shared.
+#[derive(Default)]
+struct AgentEditedPaths(HashSet<String>);
+
+impl Global for AgentEditedPaths {}
+
+pub fn mark_agent_edited(cx: &mut App, path: String) {
+    cx.default_global::<AgentEditedPaths>().0.insert(path);
+}
+
+/// Returns whether `path` was agent-edited, and forgets it.
+pub fn take_agent_edited(cx: &mut App, path: &str) -> bool {
+    cx.default_global::<AgentEditedPaths>().0.remove(path)
+}
+
+pub fn agent_edited_paths(cx: &App) -> Vec<String> {
+    let mut paths: Vec<String> = cx
+        .try_global::<AgentEditedPaths>()
+        .map(|paths| paths.0.iter().cloned().collect())
+        .unwrap_or_default();
+    paths.sort();
+    paths
 }

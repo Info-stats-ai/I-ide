@@ -886,8 +886,9 @@
     "title_tooltip_delay": "default",
     // Default width of the project panel.
     "default_width": 240,
-    // Where to dock the project panel. Can be 'left' or 'right'.
-    "dock": "right",
+    // Where to dock the project panel. Can be 'left' or 'right'. The right
+    // dock belongs to the I-mode panel, so files stay visible beside it.
+    "dock": "left",
     // Spacing between worktree entries in the project panel. Can be 'comfortable' or 'standard'.
     "entry_spacing": "comfortable",
     // Whether to show file icons in the project panel.
@@ -1073,7 +1074,9 @@
   },
   "collaboration_panel": {
     // Whether to show the collaboration panel button in the status bar.
-    "button": true,
+    // Off by default: I-mode is this app's collaboration, and two
+    // look-alike people icons side by side confused people.
+    "button": false,
     // Where to dock the collaboration panel. Can be 'left' or 'right'.
     "dock": "right",
     // Default width of the collaboration panel.
