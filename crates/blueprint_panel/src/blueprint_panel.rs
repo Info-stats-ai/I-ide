@@ -2444,14 +2444,6 @@ impl BlueprintPanel {
     /// while logged out — no feed, no blueprint section, no chat.
     fn render_login_view(&self, cx: &Context<Self>) -> impl IntoElement {
         let pending = matches!(self.auth, AuthState::LoggingIn | AuthState::Registering);
-        let login_label = match self.auth {
-            AuthState::LoggingIn => "Logging in…",
-            _ => "Log in",
-        };
-        let register_label = match self.auth {
-            AuthState::Registering => "Registering…",
-            _ => "Register",
-        };
 
         div()
             .size_full()
@@ -2477,53 +2469,24 @@ impl BlueprintPanel {
                     .gap_2()
                     .w(BLUEPRINT_LOGIN_WIDTH)
                     .child(
-                        // Stacked, not side-by-side: `BLUEPRINT_LOGIN_WIDTH`
-                        // is 260px, narrower than "Sign in with GitHub" and
-                        // "Sign in with Google" would fit two-across with
-                        // any padding to spare.
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("blueprint_login_github", "Sign in with GitHub")
-                                    .full_width()
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|panel, _, window, cx| {
-                                        panel.login_with_provider("github", window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("blueprint_login_google", "Sign in with Google")
-                                    .full_width()
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|panel, _, window, cx| {
-                                        panel.login_with_provider("google", window, cx);
-                                    })),
-                            ),
+                        Button::new("blueprint_login_github", "Sign in with GitHub")
+                            .full_width()
+                            .disabled(pending)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.login_with_provider("github", window, cx);
+                            })),
                     )
-                    .child(Label::new("or use email/password").color(Color::Muted))
-                    .child(div().w_full().child(self.email_editor.clone()))
-                    .child(div().w_full().child(self.password_editor.clone()))
+                    .child(
+                        Button::new("blueprint_login_google", "Sign in with Google")
+                            .full_width()
+                            .disabled(pending)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.login_with_provider("google", window, cx);
+                            })),
+                    )
                     .when_some(self.auth_error.as_ref(), |this, error| {
                         this.child(Label::new(error.clone()).color(Color::Error))
-                    })
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("blueprint_login", login_label)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|panel, _, window, cx| {
-                                        panel.login(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("blueprint_register", register_label)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|panel, _, window, cx| {
-                                        panel.register(window, cx);
-                                    })),
-                            ),
-                    ),
+                    }),
             )
     }
 
