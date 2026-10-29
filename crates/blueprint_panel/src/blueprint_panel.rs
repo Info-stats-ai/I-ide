@@ -115,6 +115,15 @@ fn blueprint_http_base_url() -> String {
     std::env::var("BLUEPRINT_HTTP_URL").unwrap_or_else(|_| BLUEPRINT_HTTP_BASE_URL.to_string())
 }
 
+// Same override pattern, for multi-user testing against a local server where
+// the OAuth providers aren't configured: starts the panel already signed in
+// with a token minted by that server's /auth/register.
+fn dev_auth_from_env() -> Option<AuthState> {
+    let token = std::env::var("BLUEPRINT_DEV_TOKEN").ok()?;
+    let user_id = std::env::var("BLUEPRINT_DEV_USER_ID").ok()?;
+    Some(AuthState::LoggedIn { token, user_id })
+}
+
 /// Whether "I" currently runs single-user (collaboration dormant) or
 /// multi-user (login, peers, shared blueprint).
 #[derive(Copy, Clone, Debug, settings::RegisterSetting)]
@@ -292,11 +301,13 @@ enum ServerNotice {
         // sessions created before this field was added.
         #[serde(default)]
         goal: String,
+        #[serde(default)]
+        peer_names: HashMap<String, String>,
     },
     PeerJoined {
-        // Kept for protocol compatibility — not read by this handler.
-        #[allow(dead_code)]
         user_id: String,
+        #[serde(default)]
+        name: Option<String>,
     },
     PeerLeft {
         user_id: String,
@@ -618,6 +629,12 @@ pub struct BlueprintPanel {
     // PeerLeft so the presence header shows a single updating count instead
     // of appending a new conversation line per event.
     peer_count: usize,
+    // Everyone currently connected, by user id. The count shown is this set's
+    // size, so a user's own join event (also listed in the Snapshot) or a
+    // second connection can't inflate it.
+    connected_peers: HashSet<String>,
+    // user id -> human-readable name, from the server.
+    peer_names: HashMap<String, String>,
     // The one plan currently awaiting *this owner's* review, if any — see
     // `PendingPlan`'s doc comment. `None` for a non-owner viewer; they
     // still see a feed message when one is submitted, just no
@@ -727,7 +744,7 @@ impl BlueprintPanel {
                 },
             );
 
-            Self {
+            let mut panel = Self {
                 focus_handle,
                 workspace: workspace_entity.downgrade(),
                 agent_id: Uuid::new_v4().to_string(),
@@ -781,11 +798,38 @@ impl BlueprintPanel {
                 local_usage_cost_usd: 0.0,
                 pending_plan: None,
                 peer_count: 0,
+                connected_peers: HashSet::default(),
+                peer_names: HashMap::default(),
                 reference_scoping: false,
                 pending_attachments: Vec::new(),
                 attachment_task: None,
                 _workspace_subscription: workspace_subscription,
+            };
+            if let Some(auth) = dev_auth_from_env() {
+                panel.set_auth(auth, cx);
             }
+            // The model picker only lists providers that have authenticated,
+            // which otherwise only happens once the Agent panel initializes —
+            // so a window where it was never opened would show "No model".
+            let authentications: Vec<_> = LanguageModelRegistry::global(cx)
+                .read(cx)
+                .visible_providers()
+                .iter()
+                .map(|provider| (provider.name(), provider.authenticate(cx)))
+                .collect();
+            cx.spawn(async move |this, cx| {
+                for (provider_name, authentication) in authentications {
+                    // Missing credentials or a local server that isn't
+                    // running are normal here; they just leave that
+                    // provider out of the picker.
+                    if let Err(error) = authentication.await {
+                        log::debug!("I-mode: {} not available: {error}", provider_name.0);
+                    }
+                }
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+            panel
         })
     }
 
@@ -915,6 +959,7 @@ impl BlueprintPanel {
         self.metrics = SessionMetrics::default();
         self.pending_plan = None;
         self.peer_count = 0;
+        self.connected_peers.clear();
         self.push_system_message("Disconnected.".into(), cx);
     }
 
@@ -943,7 +988,7 @@ impl BlueprintPanel {
                     Some(row) => format!("{path}:{}", row + 1),
                     None => path.clone(),
                 };
-                format!("{} — {location} ({status})", short_sender(user_id))
+                format!("{} — {location} ({status})", self.display_name(user_id))
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -962,7 +1007,7 @@ impl BlueprintPanel {
             Some(plan) => format!(
                 "A {} plan from {} is awaiting approval:\n{}",
                 plan.kind,
-                short_sender(&plan.author_id),
+                self.display_name(&plan.author_id),
                 plan.content
             ),
             None => "(none)".to_string(),
@@ -1043,10 +1088,9 @@ impl BlueprintPanel {
         let display_goal = if goal.is_empty() { None } else { Some(SharedString::from(goal.clone())) };
         let has_leader = self.leader_mode_choice;
 
-        self.push_system_message("Creating session…".into(), cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = create_and_join_session(&this, cx, token.clone(), name, goal, has_leader).await;
+            let result = create_and_join_session(cx, token.clone(), name, goal, has_leader).await;
             match result {
                 Ok(session_id) => {
                     this.update_in(cx, |panel, window, cx| {
@@ -1101,10 +1145,6 @@ impl BlueprintPanel {
             return;
         }
 
-        self.push_system_message(
-            format!("Joining session {}…", short_sender(&session_id)).into(),
-            cx,
-        );
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = join_session_request(cx, token.clone(), &session_id).await;
@@ -1350,6 +1390,7 @@ impl BlueprintPanel {
                 panel.metrics = SessionMetrics::default();
                 panel.pending_plan = None;
                 panel.peer_count = 0;
+                panel.connected_peers.clear();
                 panel.outgoing = None;
                 match result {
                     Ok(()) => panel.push_system_message("Connection closed.".into(), cx),
@@ -1413,6 +1454,18 @@ impl BlueprintPanel {
     fn is_own_sender(&self, sender: &str) -> bool {
         sender == LOCAL_SENDER_ID
             || matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if sender == user_id)
+    }
+
+    /// How a user is shown: "You" for this user, their name when the server
+    /// sent one, otherwise a short form of the id.
+    fn display_name(&self, user_id: &str) -> String {
+        if self.is_own_sender(user_id) {
+            return "You".to_string();
+        }
+        if let Some(name) = self.peer_names.get(user_id) {
+            return name.clone();
+        }
+        chat_label(user_id)
     }
 
     fn may_share_files(&self) -> bool {
@@ -1552,7 +1605,7 @@ impl BlueprintPanel {
             .conversation
             .iter()
             .filter_map(|entry| match entry {
-                ConversationEntry::Chat { sender, text, .. } => Some(format!("[{}] {}", chat_label(sender), text)),
+                ConversationEntry::Chat { sender, text, .. } => Some(format!("[{}] {}", self.display_name(sender), text)),
                 _ => None,
             })
             .rev()
@@ -2545,7 +2598,7 @@ impl BlueprintPanel {
                 Ok(Some(false)) => panel.note_shared_file(sender, false, cx),
                 Ok(Some(true)) => {}
                 Err(error) => panel.push_system_message(
-                    format!("Couldn't save {path} shared by {}: {error}", short_sender(&sender)).into(),
+                    format!("Couldn't save {path} shared by {}: {error}", panel.display_name(&sender)).into(),
                     cx,
                 ),
             })
@@ -2600,7 +2653,9 @@ impl BlueprintPanel {
                     leader_id,
                     name,
                     goal,
+                    peer_names,
                 } => {
+                    self.peer_names.extend(peer_names);
                     self.has_leader = has_leader;
                     self.leader_id = leader_id;
                     // Authoritative from the server, so these also correct
@@ -2627,17 +2682,42 @@ impl BlueprintPanel {
                     if let Some(digest) = catch_up {
                         self.conversation.push(ConversationEntry::System(digest.into()));
                     }
-                    self.peer_count = peers.len().max(1);
-                    self.push_system_message("Connected.".into(), cx);
+                    self.connected_peers = peers.into_iter().collect();
+                    self.peer_count = self.connected_peers.len().max(1);
+                    let session_name = self
+                        .current_session_name
+                        .clone()
+                        .unwrap_or_else(|| "the session".into());
+                    let message = if self.is_owner {
+                        format!("You started “{session_name}”. Invite teammates from the ▾ menu above.")
+                    } else {
+                        format!("You joined “{session_name}”.")
+                    };
+                    self.push_system_message(message.into(), cx);
                 }
-                ServerNotice::PeerJoined { .. } => {
-                    self.peer_count = self.peer_count.saturating_add(1);
-                    cx.notify();
+                ServerNotice::PeerJoined { user_id, name } => {
+                    if let Some(name) = name {
+                        self.peer_names.insert(user_id.clone(), name);
+                    }
+                    let is_new = self.connected_peers.insert(user_id.clone());
+                    self.peer_count = self.connected_peers.len().max(1);
+                    if is_new && !self.is_own_sender(&user_id) {
+                        let text = format!("{} joined.", self.display_name(&user_id));
+                        self.push_conversation(ConversationEntry::Incoming(text.into()), cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
                 ServerNotice::PeerLeft { user_id } => {
                     self.presence.remove(&user_id);
-                    self.peer_count = self.peer_count.saturating_sub(1);
-                    cx.notify();
+                    let was_present = self.connected_peers.remove(&user_id);
+                    self.peer_count = self.connected_peers.len().max(1);
+                    if was_present && !self.is_own_sender(&user_id) {
+                        let text = format!("{} left.", self.display_name(&user_id));
+                        self.push_conversation(ConversationEntry::Incoming(text.into()), cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
                 ServerNotice::FileSaved {
                     path,
@@ -2668,8 +2748,8 @@ impl BlueprintPanel {
                 } => {
                     let display_text = format!(
                         "{} just edited {path}, which the reference assigns to {}.",
-                        short_sender(&editor),
-                        short_sender(&owner),
+                        self.display_name(&editor),
+                        self.display_name(&owner),
                     );
                     self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
                 }
@@ -2682,7 +2762,7 @@ impl BlueprintPanel {
                     let display_text = if data.author_id == AGENT_SENDER_ID {
                         format!("Agent posted a {kind_label}.")
                     } else {
-                        format!("{} submitted a {kind_label}.", short_sender(&data.author_id))
+                        format!("{} submitted a {kind_label}.", self.display_name(&data.author_id))
                     };
                     self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
                     // Only the owner can act on it — a non-owner still
@@ -2794,7 +2874,7 @@ impl BlueprintPanel {
                         self.presence_activity
                             .insert(sender.clone(), std::time::Instant::now());
                         let display_text =
-                            format!("{} merged a change into {}.", short_sender(&sender), path);
+                            format!("{} merged a change into {}.", self.display_name(&sender), path);
                         self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
                     }
                 }
@@ -2804,7 +2884,7 @@ impl BlueprintPanel {
 
         match serde_json::from_str::<BlueprintMessage>(&text) {
             Ok(BlueprintMessage::FileOpen { sender, path }) => {
-                let display_text = format!("{} opened {}", short_sender(&sender), path);
+                let display_text = format!("{} opened {}", self.display_name(&sender), path);
                 self.presence.insert(sender.clone(), path);
                 self.presence_activity
                     .insert(sender, std::time::Instant::now());
@@ -2886,7 +2966,7 @@ impl BlueprintPanel {
             } => {
                 let mut text = format!(
                     "{} shared {created} new file{}",
-                    short_sender(sender),
+                    self.display_name(sender),
                     if *created == 1 { "" } else { "s" }
                 );
                 if *kept_local > 0 {
@@ -2946,7 +3026,7 @@ impl BlueprintPanel {
             } => {
                 let is_agent = sender == AGENT_SENDER_ID || sender.starts_with("AI (");
                 let is_own_message = self.is_own_sender(sender);
-                let label = if is_own_message { "You".to_string() } else { chat_label(sender) };
+                let label = self.display_name(sender);
                 let sender_color = if is_agent {
                     Color::Accent
                 } else if is_own_message {
@@ -3150,8 +3230,11 @@ impl BlueprintPanel {
                             ),
                     )
                     .child(
-                        Button::new("blueprint_create_session", "Create Session")
-                            .start_icon(Icon::new(IconName::Plus))
+                        Button::new(
+                            "blueprint_create_session",
+                            if pending { "Working…" } else { "Create Session" },
+                        )
+                            .start_icon(Icon::new(if pending { IconName::ArrowCircle } else { IconName::Plus }))
                             .disabled(pending)
                             .on_click(cx.listener(|panel, _, window, cx| {
                                 panel.create_session(window, cx);
@@ -3356,7 +3439,7 @@ impl BlueprintPanel {
                             "You are the leader — you control file sharing.".to_string()
                         }
                         (_, Some(leader_id)) => {
-                            format!("Leader: {}", short_sender(leader_id))
+                            format!("Leader: {}", self.display_name(leader_id))
                         }
                         (_, None) => "Leader: unknown".to_string(),
                     }
@@ -3395,7 +3478,7 @@ impl BlueprintPanel {
                         .id(SharedString::from(format!("blueprint_collaborator_{user_id}")))
                         .w_full()
                         .gap_2()
-                        .child(Label::new(short_sender(user_id).to_string()))
+                        .child(Label::new(self.display_name(user_id)))
                         .child(
                             div()
                                 .flex_1()
@@ -3469,7 +3552,7 @@ impl BlueprintPanel {
                 .child(
                     Label::new(format!(
                         "{kind_label} from {}",
-                        short_sender(&plan.author_id)
+                        self.display_name(&plan.author_id)
                     ))
                     .color(Color::Warning),
                 )
@@ -4283,13 +4366,6 @@ fn default_true() -> bool {
 }
 
 
-fn short_sender(sender: &str) -> &str {
-    sender
-        .split_once('-')
-        .map(|(prefix, _)| prefix)
-        .unwrap_or(sender)
-}
-
 /// Marker type for `Editor::highlight_rows`/`remove_highlighted_rows` — a
 /// private, zero-sized tag that namespaces this panel's remote-cursor row
 /// highlights from every other feature using the same generic API (git
@@ -4546,7 +4622,6 @@ fn receive_oauth_callback(server: tiny_http::Server) -> anyhow::Result<RawOAuthC
 }
 
 async fn create_and_join_session(
-    this: &WeakEntity<BlueprintPanel>,
     cx: &mut AsyncWindowContext,
     token: String,
     name: String,
@@ -4572,10 +4647,6 @@ async fn create_and_join_session(
     )
     .await?;
     let session_id = response.session.id;
-
-    this.update_in(cx, |panel, _window, cx| {
-        panel.push_system_message(format!("Session {session_id} created. Joining…").into(), cx);
-    })?;
 
     join_session_request(cx, token, &session_id).await?;
 
@@ -4704,10 +4775,6 @@ async fn run_blueprint_connection(
     this.update_in(cx, |panel, _window, cx| {
         panel.connection = ConnectionState::Connected;
         panel.outgoing = Some(outgoing_tx);
-        panel.push_system_message(
-            format!("Connected to session {}.", short_sender(&session_id)).into(),
-            cx,
-        );
         panel.track_all_open_files(cx);
     })?;
 
@@ -4849,18 +4916,6 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn short_sender_truncates_at_first_dash() {
-        assert_eq!(short_sender("alice-a1b2c3"), "alice");
-        assert_eq!(short_sender("no-dashes-here"), "no");
-    }
-
-    #[test]
-    fn short_sender_returns_whole_string_without_a_dash() {
-        assert_eq!(short_sender("agent123"), "agent123");
-        assert_eq!(short_sender(""), "");
-    }
 
     #[test]
     fn chat_label_truncates_raw_user_ids_but_not_ai_mode_labels() {
