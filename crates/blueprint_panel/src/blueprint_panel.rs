@@ -428,10 +428,20 @@ impl ChatMode {
                  bulleted list. Be concise."
             }
             ChatMode::Agent => {
-                "You are helping this software team get work done. Given the recent \
-                 conversation and reference doc, suggest concrete next actions and call out \
-                 risks or blockers. You cannot run commands or edit files yourself — only \
-                 suggest. Be concise."
+                "You are an AI coding agent helping a software team. You have full access to \
+                 their codebase (synced files shown in context) and can create or update files \
+                 directly.\n\n\
+                 To write a file, emit one or more file blocks in your response using this \
+                 exact syntax (no extra spaces in the delimiters):\n\
+                 <<<FILE: path/to/file.ext>>>\n\
+                 …full file content…\n\
+                 <<<END_FILE>>>\n\n\
+                 Rules:\n\
+                 - Use paths relative to the project root.\n\
+                 - Emit the entire file content — never partial snippets.\n\
+                 - You may emit multiple file blocks in one reply.\n\
+                 - After the file blocks, add a short explanation of what you did.\n\
+                 - If no file needs writing, just answer the question concisely."
             }
         }
     }
@@ -1473,6 +1483,21 @@ impl BlueprintPanel {
         let reference = self.blueprint.to_string();
         let live_activity = self.live_activity_summary();
         let pending_plan = self.pending_plan_summary();
+        // For Agent mode, include all synced file contents so it can read the codebase.
+        let file_context_for_agent = if mode == ChatMode::Agent {
+            self.tracked_files_context()
+        } else {
+            String::new()
+        };
+        // Workspace root for writing files the agent generates.
+        let workspace_root = self.workspace.read_with(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            project
+                .visible_worktrees(cx)
+                .next()
+                .map(|wt| wt.read(cx).abs_path().to_path_buf())
+        });
+        let workspace_root = workspace_root.ok().flatten();
         // Drain attachments so they're consumed by this send, not the next.
         let attachments: Vec<PendingAttachment> =
             std::mem::take(&mut self.pending_attachments);
@@ -1501,11 +1526,16 @@ impl BlueprintPanel {
                     }
                 }
             }
+            let codebase_section = if !file_context_for_agent.is_empty() {
+                format!("\n\nCurrent codebase files:\n{file_context_for_agent}")
+            } else {
+                String::new()
+            };
             let user_text = format!(
                 "{file_context}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
                  Current reference doc:\n{reference_section}\n\n\
                  Who's working on what right now:\n{live_activity}\n\n\
-                 Pending plan awaiting approval:\n{pending_plan}"
+                 Pending plan awaiting approval:\n{pending_plan}{codebase_section}"
             );
             // Images go first, then the text — models process content parts in order.
             let mut user_content: Vec<MessageContent> = image_parts;
@@ -1571,13 +1601,79 @@ impl BlueprintPanel {
                 }
             };
 
+            // Parse and write any <<<FILE: path>>>...<<<END_FILE>>> blocks the agent emitted.
+            let mut written_files: Vec<String> = Vec::new();
+            if mode == ChatMode::Agent {
+                if let Some(root) = &workspace_root {
+                    let mut remaining = content.as_str();
+                    while let Some(start) = remaining.find("<<<FILE: ") {
+                        let header_start = start + "<<<FILE: ".len();
+                        if let Some(header_end) = remaining[header_start..].find(">>>") {
+                            let file_path = remaining[header_start..header_start + header_end].trim();
+                            let body_start = header_start + header_end + ">>>".len();
+                            let body = remaining[body_start..].trim_start_matches('\n');
+                            if let Some(end) = body.find("<<<END_FILE>>>") {
+                                let file_content = &body[..end];
+                                let abs_path = root.join(file_path);
+                                if let Some(parent) = abs_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                match std::fs::write(&abs_path, file_content) {
+                                    Ok(()) => written_files.push(file_path.to_string()),
+                                    Err(error) => {
+                                        this.update(cx, |panel, cx| {
+                                            panel.push_system_message(
+                                                format!("Failed to write {file_path}: {error}").into(),
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
+                                    }
+                                }
+                                remaining = &body[end + "<<<END_FILE>>>".len()..];
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
             this.update(cx, |panel, cx| {
                 panel.local_usage_tokens += usage.total_tokens();
                 if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
                     panel.local_usage_cost_usd += cost;
                 }
+                if !written_files.is_empty() {
+                    panel.push_system_message(
+                        format!("Agent wrote {} file(s): {}", written_files.len(), written_files.join(", ")).into(),
+                        cx,
+                    );
+                }
                 if !content.is_empty() {
-                    panel.push_chat_entry(format!("AI ({})", mode.label()), content.into(), cx);
+                    // Strip the raw <<<FILE:...<<<END_FILE>>> blocks from the displayed text
+                    // so the conversation only shows the explanation part.
+                    let display_content = if mode == ChatMode::Agent && !written_files.is_empty() {
+                        let mut cleaned = String::new();
+                        let mut remaining = content.as_str();
+                        while let Some(start) = remaining.find("<<<FILE: ") {
+                            cleaned.push_str(&remaining[..start]);
+                            if let Some(end_pos) = remaining[start..].find("<<<END_FILE>>>") {
+                                remaining = &remaining[start + end_pos + "<<<END_FILE>>>".len()..];
+                            } else {
+                                break;
+                            }
+                        }
+                        cleaned.push_str(remaining);
+                        cleaned.trim().to_string()
+                    } else {
+                        content.clone()
+                    };
+                    if !display_content.is_empty() {
+                        panel.push_chat_entry(format!("AI ({})", mode.label()), display_content.into(), cx);
+                    }
                 }
             })
             .log_err();
@@ -3141,7 +3237,6 @@ impl BlueprintPanel {
         let is_generating = self.generate_reference_task.is_some();
         let is_scoping = self.reference_scoping;
         let attachment_count = self.pending_attachments.len();
-        let picking = self.attachment_task.is_some();
         h_flex()
             .gap_1()
             .px_2()
@@ -3182,9 +3277,8 @@ impl BlueprintPanel {
             .child(
                 IconButton::new("blueprint_attach_image", IconName::Image)
                     .icon_size(IconSize::Small)
-                    .disabled(picking)
                     .tooltip(Tooltip::text(if attachment_count > 0 {
-                        format!("{attachment_count} attachment(s) — add more images")
+                        format!("{attachment_count} image(s) — add more")
                     } else {
                         "Attach image".to_string()
                     }))
@@ -3195,7 +3289,6 @@ impl BlueprintPanel {
             .child(
                 IconButton::new("blueprint_attach_file", IconName::Attach)
                     .icon_size(IconSize::Small)
-                    .disabled(picking)
                     .tooltip(Tooltip::text("Attach file"))
                     .on_click(cx.listener(|panel, _, window, cx| {
                         panel.pick_file_attachments(window, cx);
@@ -3219,28 +3312,47 @@ impl BlueprintPanel {
             })
     }
 
-    /// Bottom row — mode (Ask/Plan/Agent) on the left, model picker and
-    /// send button on the right.
+    /// Bottom row — mode picker (popup) on the left, model picker and send button on the right.
     fn render_chat_mode_selector(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current_mode = self.chat_mode;
+        let weak_panel = cx.entity().downgrade();
         h_flex()
             .gap_1()
             .px_2()
             .py_1()
             .justify_between()
             .child(
-                h_flex().gap_1().children(
-                    [ChatMode::Ask, ChatMode::Plan, ChatMode::Agent].map(|mode| {
-                        Button::new(
-                            SharedString::from(format!("blueprint_chat_mode_{}", mode.label())),
-                            mode.label(),
-                        )
-                        .toggle_state(self.chat_mode == mode)
-                        .on_click(cx.listener(move |panel, _, _window, cx| {
-                            panel.chat_mode = mode;
-                            cx.notify();
+                PopoverMenu::new("blueprint_chat_mode_popup")
+                    .trigger(
+                        Button::new("blueprint_chat_mode_trigger", current_mode.label())
+                            .style(ButtonStyle::Subtle)
+                            .label_size(LabelSize::Small),
+                    )
+                    .menu(move |window, cx| {
+                        let weak = weak_panel.clone();
+                        Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                            let weak2 = weak.clone();
+                            let weak3 = weak.clone();
+                            menu.entry("Ask", None, move |_window, cx| {
+                                weak.update(cx, |panel, cx| {
+                                    panel.chat_mode = ChatMode::Ask;
+                                    cx.notify();
+                                }).log_err();
+                            })
+                            .entry("Plan", None, move |_window, cx| {
+                                weak2.update(cx, |panel, cx| {
+                                    panel.chat_mode = ChatMode::Plan;
+                                    cx.notify();
+                                }).log_err();
+                            })
+                            .entry("Agent", None, move |_window, cx| {
+                                weak3.update(cx, |panel, cx| {
+                                    panel.chat_mode = ChatMode::Agent;
+                                    cx.notify();
+                                }).log_err();
+                            })
                         }))
                     }),
-                ),
             )
             .child(
                 h_flex()
