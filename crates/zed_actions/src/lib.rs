@@ -653,6 +653,17 @@ pub mod agent {
         /// File paths with unresolved conflicts (for project-wide resolution).
         pub conflicted_file_paths: Vec<String>,
     }
+
+    /// Opens a new agent thread with `prompt`, sending it right away when
+    /// `auto_submit` is set — for features that hand work to the agent.
+    #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent)]
+    #[serde(deny_unknown_fields)]
+    pub struct StartThreadWithPrompt {
+        pub prompt: String,
+        #[serde(default)]
+        pub auto_submit: bool,
+    }
 }
 
 pub mod assistant {

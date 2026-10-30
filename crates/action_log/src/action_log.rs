@@ -1,3 +1,5 @@
+pub mod file_claims;
+
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use clock;

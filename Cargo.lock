@@ -2343,6 +2343,7 @@ dependencies = [
 name = "blueprint_panel"
 version = "0.1.0"
 dependencies = [
+ "action_log",
  "anyhow",
  "async-tungstenite",
  "base64 0.22.1",
@@ -2373,6 +2374,7 @@ dependencies = [
  "util",
  "workspace",
  "zed-reqwest",
+ "zed_actions",
 ]
 
 [[package]]

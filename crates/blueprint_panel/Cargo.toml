@@ -13,6 +13,7 @@ path = "src/blueprint_panel.rs"
 doctest = false
 
 [dependencies]
+action_log.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 buffer_diff.workspace = true
@@ -42,6 +43,7 @@ ui.workspace = true
 url.workspace = true
 util.workspace = true
 workspace.workspace = true
+zed_actions.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

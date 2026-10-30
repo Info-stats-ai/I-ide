@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use clock::ReplicaId;
+use action_log::file_claims;
 use crdt_wire::{WireOperation, edits_for_diff};
 use editor::{Anchor, Editor, EditorEvent, RowHighlightOptions};
 use futures::{StreamExt, channel::mpsc, pin_mut};
@@ -290,6 +291,8 @@ enum BlueprintMessage {
     // whenever the local selection moves. Purely ephemeral — see the
     // matching `ClientMessage::CursorMoved` doc comment server-side.
     CursorMoved { sender: String, path: String, row: u32 },
+    // The files this user's agents hold right now; replaces the last set.
+    SetClaims { claims: Vec<WireClaim> },
     // Older chat messages than `before_id`, answered with `chat_page`.
     ChatHistory { before_id: i64, limit: Option<i64> },
     // Asks the server's planner to turn the discussion into a task board.
@@ -301,6 +304,15 @@ enum BlueprintMessage {
         detail: Option<String>,
         task_id: Option<String>,
     },
+}
+
+/// An agent's claim on a file. `user_id` is filled in by the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct WireClaim {
+    path: String,
+    holder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
 }
 
 /// Mirrors `blueprint-server`'s `team::TaskBoard`.
@@ -427,6 +439,8 @@ enum ServerNotice {
         changes: Vec<FileChangeSummary>,
         #[serde(default)]
         agent_activity: HashMap<String, AgentActivity>,
+        #[serde(default)]
+        claims: Vec<WireClaim>,
     },
     ChatPage {
         messages: Vec<ChatHistoryEntry>,
@@ -450,6 +464,9 @@ enum ServerNotice {
     AgentActivity {
         user_id: String,
         activity: Option<AgentActivity>,
+    },
+    Claims {
+        claims: Vec<WireClaim>,
     },
     PeerJoined {
         user_id: String,
@@ -880,6 +897,8 @@ pub struct BlueprintPanel {
     planning_error: Option<String>,
     // Agent-panel edits already offered for syncing, so each is offered once.
     reminded_agent_paths: HashSet<String>,
+    last_sent_claims: Vec<(String, file_claims::LocalAgent)>,
+    team_claims: Vec<WireClaim>,
     conversation_list: gpui::ListState,
     oldest_chat_id: Option<i64>,
     _workspace_subscription: Subscription,
@@ -1072,6 +1091,8 @@ impl BlueprintPanel {
                 send_to_ai: false,
                 planning_error: None,
                 reminded_agent_paths: HashSet::default(),
+                last_sent_claims: Vec::new(),
+                team_claims: Vec::new(),
                 oldest_chat_id: None,
                 conversation_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(1024.)),
                 _workspace_subscription: workspace_subscription,
@@ -1299,6 +1320,9 @@ impl BlueprintPanel {
         self.task_planning = false;
         self.planning_error = None;
         self.reminded_agent_paths.clear();
+        self.last_sent_claims.clear();
+        self.team_claims.clear();
+        file_claims::clear_claims(cx);
         self.session_changes.clear();
         self.peer_agent_activity.clear();
         self.session_tab = SessionTab::Chat;
@@ -1406,6 +1430,7 @@ impl BlueprintPanel {
                         false
                     } else {
                         panel.notice_agent_panel_edits(cx);
+                        panel.sync_claims(cx);
                         panel.refresh_file_editors(cx);
                         cx.notify();
                         true
@@ -2243,7 +2268,14 @@ impl BlueprintPanel {
                         } else {
                             true
                         };
-                        let result = if approved {
+                        let written_in_editor = if approved && matches!(tool_use.name.as_ref(), "create_file" | "edit_file") {
+                            this.update(cx, |panel, cx| panel.write_through_editor(tool_use.name.as_ref(), &input, cx))?
+                        } else {
+                            None
+                        };
+                        let result = if let Some(result) = written_in_editor {
+                            result
+                        } else if approved {
                             let executor = cx.background_executor().clone();
                             cx.background_spawn({
                                 let name = tool_use.name.to_string();
@@ -2491,6 +2523,8 @@ impl BlueprintPanel {
             return;
         }
         // Either this panel's agent or the Agent panel's wrote it.
+        // Shared means done with: the file is free for the next agent.
+        file_claims::release_local(cx, &path);
         let written_by_agent = self.agent_written_paths.remove(&path);
         let edited_by_agent = collab_sync_indicator::take_agent_edited(cx, &path);
         let origin = (written_by_agent || edited_by_agent).then(|| ORIGIN_AGENT.to_string());
@@ -2651,18 +2685,138 @@ impl BlueprintPanel {
                 }
             }
         }
+        // An agent holding a file right now leads its chips, marked as
+        // editing, so nobody steers a second agent into it.
+        let mut claimed: HashMap<String, Vec<collab_sync_indicator::CollabFileEditor>> = HashMap::default();
+        for claim in &self.team_claims {
+            let Some(user_id) = claim.user_id.as_deref() else {
+                continue;
+            };
+            let label = if self.is_own_sender(user_id) {
+                format!("✎ your {}", claim.holder)
+            } else {
+                format!("✎ {}", self.author_label(user_id, Some(ORIGIN_AGENT)))
+            };
+            claimed.entry(claim.path.clone()).or_default().push(collab_sync_indicator::CollabFileEditor {
+                label: label.into(),
+                color: self.person_color(user_id, cx),
+            });
+            editors.entry(claim.path.clone()).or_default();
+        }
         for (path, authors) in editors {
-            let chips = authors
-                .into_iter()
-                .take(MAX_CHIPS_PER_FILE)
-                .map(|(user_id, origin)| collab_sync_indicator::CollabFileEditor {
-                    label: self.author_label(&user_id, origin.as_deref()).into(),
-                    color: self.person_color(&user_id, cx),
-                })
-                .collect();
+            let mut chips = claimed.remove(&path).unwrap_or_default();
+            chips.extend(authors.into_iter().map(|(user_id, origin)| collab_sync_indicator::CollabFileEditor {
+                label: self.author_label(&user_id, origin.as_deref()).into(),
+                color: self.person_color(&user_id, cx),
+            }));
+            chips.truncate(MAX_CHIPS_PER_FILE);
             collab_sync_indicator::set_file_editors(cx, path, chips);
         }
         cx.refresh_windows();
+    }
+
+    /// Runs a create/edit tool call for this panel's agent on the
+    /// foreground: refuses files another agent holds, claims the file, and
+    /// when it's open edits the open buffer — undoable and visible, never a
+    /// disk write behind unsaved changes. `None` means the file isn't open
+    /// and the background tool should write it to disk as usual.
+    fn write_through_editor(
+        &mut self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> Option<AgentToolResult> {
+        let (_, root) = self.project_root(cx)?;
+        let requested = input["path"].as_str().unwrap_or_default();
+        let (_, path) = resolve_project_path(&root, requested).ok()?;
+        if let Some(holder) =
+            file_claims::claim_conflict(cx, &path, file_claims::LocalAgent::TeamAgent)
+        {
+            return Some(AgentToolResult::failure(
+                format!(
+                    "{path} is being edited right now by {holder}. Don't change it: work on other files, \
+                     or tell your user it's taken and ask whether to wait."
+                ),
+                format!("{path} is taken by {holder}"),
+            ));
+        }
+        file_claims::claim_locally(cx, path.clone(), file_claims::LocalAgent::TeamAgent);
+        let editor = self.open_editor_for(&path, cx)?;
+        let current = editor.read(cx).text(cx);
+        let updated = match tool_name {
+            "create_file" => input["content"].as_str().unwrap_or_default().to_string(),
+            _ => {
+                let old_str = input["old_str"].as_str().unwrap_or_default();
+                if old_str.is_empty() {
+                    return Some(AgentToolResult::failure(
+                        "Error: old_str is empty — use create_file to write a whole file.".into(),
+                        format!("empty old_str for {path}"),
+                    ));
+                }
+                match replace_once(&current, old_str, input["new_str"].as_str().unwrap_or_default(), &path) {
+                    Ok(updated) => updated,
+                    Err(failure) => return Some(failure),
+                }
+            }
+        };
+        let edits = edits_for_diff(&current, &updated);
+        editor.update(cx, |editor, cx| {
+            if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+            }
+        });
+        let verb = if tool_name == "create_file" { "Wrote" } else { "Edited" };
+        Some(AgentToolResult {
+            written_file: Some((path.clone(), updated)),
+            ..AgentToolResult::success(
+                format!("{verb} {path} in the open editor (unsaved, so the user can review it)"),
+                format!("{} {path}", verb.to_lowercase()),
+            )
+        })
+    }
+
+    /// Mirrors this user's agents' file claims to the session, and the
+    /// session's other claims into the local registry, whenever they change.
+    fn sync_claims(&mut self, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        let local = file_claims::local_claims(cx);
+        if local == self.last_sent_claims {
+            return;
+        }
+        self.last_sent_claims = local.clone();
+        let claims = local
+            .into_iter()
+            .map(|(path, agent)| WireClaim {
+                path,
+                holder: match agent {
+                    file_claims::LocalAgent::AgentPanel => "agent panel".to_string(),
+                    file_claims::LocalAgent::TeamAgent => "I-mode agent".to_string(),
+                },
+                user_id: None,
+            })
+            .collect();
+        self.send_wire_message(BlueprintMessage::SetClaims { claims }, cx);
+    }
+
+    fn apply_team_claims(&mut self, claims: Vec<WireClaim>, cx: &mut Context<Self>) {
+        let mut others = HashMap::default();
+        for claim in &claims {
+            let Some(user_id) = claim.user_id.as_deref() else {
+                continue;
+            };
+            if !self.is_own_sender(user_id) {
+                others.insert(
+                    claim.path.clone(),
+                    SharedString::from(self.author_label(user_id, Some(ORIGIN_AGENT))),
+                );
+            }
+        }
+        file_claims::set_team_claims(cx, others);
+        self.team_claims = claims;
+        self.refresh_file_editors(cx);
+        cx.notify();
     }
 
     fn record_team_change(&mut self, change: TeamChange) {
@@ -2957,11 +3111,34 @@ impl BlueprintPanel {
             "Do my task from the team plan: {}\n\n{}\n\n{files}\nWhen you're done, summarize what you built so my teammates know.",
             task.title, task.detail
         );
+        let task_title = task.title.clone();
         self.set_task_status(task.id, "in_progress", cx);
-        self.chat_mode = ChatMode::Agent;
-        self.session_tab = SessionTab::Chat;
-        self.push_chat_entry(self.local_sender_id(), prompt.clone().into(), cx);
-        self.ask_ai(prompt, window, cx);
+        // The Agent panel does the coding; this panel stays the team's
+        // brain. The prompt carries the team picture, since that agent has
+        // no other view of it.
+        let team = self.team_context();
+        let taken: Vec<String> = self
+            .team_claims
+            .iter()
+            .filter(|claim| claim.user_id.as_deref().is_some_and(|user_id| !self.is_own_sender(user_id)))
+            .map(|claim| claim.path.clone())
+            .collect();
+        let handoff = format!(
+            "{prompt}\n\nYou're working in a team session. Other people and their agents are working at the same time.\n             - Files other agents are editing right now (don't touch them): {}\n             - Stay within your task's files; if you must change someone else's, say so instead of doing it.\n\n             Team context:\n{team}",
+            if taken.is_empty() { "none".to_string() } else { taken.join(", ") },
+        );
+        self.report_agent_activity(Some("working".to_string()), Some(task_title.clone()), cx);
+        self.push_system_message(
+            format!("Handed “{task_title}” to your Agent panel (left). Its edits will show here for syncing.").into(),
+            cx,
+        );
+        window.dispatch_action(
+            Box::new(zed_actions::agent::StartThreadWithPrompt {
+                prompt: handoff,
+                auto_submit: true,
+            }),
+            cx,
+        );
     }
 
     /// Manual "sync now" for whichever file is active. Every open file
@@ -3830,6 +4007,7 @@ impl BlueprintPanel {
                     tasks,
                     changes,
                     agent_activity,
+                    claims,
                 } => {
                     self.peer_names.extend(peer_names);
                     if std::mem::take(&mut self.rejoining) {
@@ -3843,7 +4021,8 @@ impl BlueprintPanel {
                     self.task_board = tasks;
                     self.session_changes = changes;
                     self.peer_agent_activity = agent_activity;
-                    self.refresh_file_editors(cx);
+                    self.last_sent_claims.clear();
+                    self.apply_team_claims(claims, cx);
                     self.has_leader = has_leader;
                     self.leader_id = leader_id;
                     // Authoritative from the server, so these also correct
@@ -3952,6 +4131,9 @@ impl BlueprintPanel {
                     self.session_changes.insert(0, change);
                     self.refresh_file_editors(cx);
                     cx.notify();
+                }
+                ServerNotice::Claims { claims } => {
+                    self.apply_team_claims(claims, cx);
                 }
                 ServerNotice::AgentActivity { user_id, activity } => {
                     match activity {
@@ -4163,7 +4345,8 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::ChatHistory { .. })
             | Ok(BlueprintMessage::AssignTasks)
             | Ok(BlueprintMessage::TaskUpdate { .. })
-            | Ok(BlueprintMessage::AgentActivity { .. }) => {}
+            | Ok(BlueprintMessage::AgentActivity { .. })
+            | Ok(BlueprintMessage::SetClaims { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
             // into the feed as raw JSON.
             Err(_) => {}
@@ -6233,6 +6416,22 @@ impl editor::DiffHunkRenderer for TeamChangeRenderer {
     }
 }
 
+/// `current` with its single occurrence of `old` replaced by `new`, or the
+/// failure to hand back to the model when `old` is missing or ambiguous.
+fn replace_once(current: &str, old: &str, new: &str, path: &str) -> Result<String, AgentToolResult> {
+    match current.matches(old).count() {
+        0 => Err(AgentToolResult::failure(
+            format!("Error: old_str not found in {path}. Read the file and retry with exact text."),
+            format!("old_str not found in {path}"),
+        )),
+        1 => Ok(current.replacen(old, new, 1)),
+        count => Err(AgentToolResult::failure(
+            format!("Error: old_str matches {count} places in {path}; include more surrounding text so it is unique."),
+            format!("ambiguous edit in {path}"),
+        )),
+    }
+}
+
 fn truncate_for_model(mut text: String) -> String {
     if text.len() <= AGENT_TOOL_OUTPUT_LIMIT {
         return text;
@@ -6311,13 +6510,9 @@ async fn execute_agent_tool(
                     );
                 }
             };
-            match current.matches(old_str).count() {
-                0 => AgentToolResult::failure(
-                    format!("Error: old_str not found in {path}. Read the file and retry with exact text."),
-                    format!("old_str not found in {path}"),
-                ),
-                1 => {
-                    let updated = current.replacen(old_str, new_str, 1);
+            match replace_once(&current, old_str, new_str, &path) {
+                Err(failure) => failure,
+                Ok(updated) => {
                     match std::fs::write(&abs_path, &updated) {
                         Ok(()) => AgentToolResult {
                             written_file: Some((path.clone(), updated)),
@@ -6329,10 +6524,6 @@ async fn execute_agent_tool(
                         ),
                     }
                 }
-                count => AgentToolResult::failure(
-                    format!("Error: old_str matches {count} places in {path}; include more surrounding text so it is unique."),
-                    format!("ambiguous edit in {path}"),
-                ),
             }
         }
         "read_file" => {

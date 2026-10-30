@@ -696,6 +696,28 @@ impl EditSession {
             }
         } else {
             let project_path = cx.update(|cx| resolve_path(mode, &path, &context.project, cx))?;
+            // Several agents (a teammate's, or this user's other one) can
+            // be working at once; only one may edit a file at a time.
+            let relative_path = project_path.path.as_unix_str().to_string();
+            if let Some(holder) = cx.update(|cx| {
+                action_log::file_claims::claim_conflict(
+                    cx,
+                    &relative_path,
+                    action_log::file_claims::LocalAgent::AgentPanel,
+                )
+            }) {
+                return Err(format!(
+                    "{relative_path} is being edited right now by {holder}. Don't change it: work on other files, \
+                     or tell your user it's taken and ask whether to wait."
+                ));
+            }
+            cx.update(|cx| {
+                action_log::file_claims::claim_locally(
+                    cx,
+                    relative_path,
+                    action_log::file_claims::LocalAgent::AgentPanel,
+                )
+            });
 
             let Some(abs_path) =
                 cx.update(|cx| context.project.read(cx).absolute_path(&project_path, cx))

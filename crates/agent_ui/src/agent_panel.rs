@@ -602,6 +602,32 @@ pub fn init(cx: &mut App) {
                     },
                 )
                 .register_action(
+                    |workspace, action: &zed_actions::agent::StartThreadWithPrompt, window, cx| {
+                        let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+                            return;
+                        };
+                        workspace.focus_panel::<AgentPanel>(window, cx);
+                        panel.update(cx, |panel, cx| {
+                            panel.external_thread(
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(AgentInitialContent::ContentBlock {
+                                    blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                                        action.prompt.clone(),
+                                    ))],
+                                    auto_submit: action.auto_submit,
+                                }),
+                                true,
+                                AgentThreadSource::AgentPanel,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .register_action(
                     |workspace, action: &ResolveConflictedFilesWithAgent, window, cx| {
                         let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
                             return;
