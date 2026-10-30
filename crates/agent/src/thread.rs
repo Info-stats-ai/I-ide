@@ -2798,10 +2798,7 @@ impl Thread {
                     }
                 }
 
-                _ = this.update(cx, |this, cx| {
-                    this.running_turn.take();
-                    this.finish_file_claims(cx);
-                });
+                _ = this.update(cx, |this, _| this.running_turn.take());
             }
         });
         self.running_turn = Some(RunningTurn::new(
@@ -2928,7 +2925,10 @@ impl Thread {
                     }
                 }
 
-                _ = this.update(cx, |this, _| this.running_turn.take());
+                _ = this.update(cx, |this, cx| {
+                    this.running_turn.take();
+                    this.finish_file_claims(cx);
+                });
             }
         });
         self.running_turn = Some(RunningTurn::new(

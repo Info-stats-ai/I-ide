@@ -325,6 +325,50 @@ fn disable_sandboxing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_finished_turn_stops_blocking_other_threads(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+    let this_thread = action_log::file_claims::LocalAgent::AgentPanel {
+        thread: thread.entity_id().as_u64(),
+    };
+    let other_thread = action_log::file_claims::LocalAgent::AgentPanel { thread: u64::MAX };
+    cx.update(|cx| action_log::file_claims::claim_locally(cx, "app.js".to_string(), this_thread));
+
+    let events = thread
+        .update(cx, |thread, cx| {
+            thread.send(ClientUserMessageId::new(), ["Edit app.js"], cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            action_log::file_claims::claim_conflict(cx, "app.js", other_thread).is_some(),
+            "a thread mid-turn keeps its files"
+        );
+    });
+    fake.send_last_text(&model, "Done");
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+    );
+    fake.end_last(&model);
+    events.collect::<Vec<_>>().await;
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            action_log::file_claims::claim_conflict(cx, "app.js", other_thread),
+            None,
+            "a finished turn releases its files to the user's other threads"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_echo(cx: &mut TestAppContext) {
     let ThreadTest {
         model,
