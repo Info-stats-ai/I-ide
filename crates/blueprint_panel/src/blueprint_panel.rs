@@ -130,6 +130,11 @@ fn dev_auth_from_env() -> Option<AuthState> {
     Some(AuthState::LoggedIn { token, user_id })
 }
 
+/// Opening this link in the app turns I-mode on and joins the session.
+fn invite_link(session_id: &str) -> String {
+    format!("i-ide://i-mode/join/{session_id}")
+}
+
 fn last_session_key(user_id: &str) -> String {
     format!("blueprint_last_session:{user_id}")
 }
@@ -209,6 +214,30 @@ pub fn init(cx: &mut App) {
                 open_or_toggle_panel(workspace, window, cx);
             },
         );
+        workspace.register_action(|workspace, action: &zed_actions::JoinCollabSession, window, cx| {
+            let session_id = action.session_id.clone();
+            // An invite is a request to collaborate, so I-mode comes on.
+            if !CollabModeSetting::is_multi_user(cx) {
+                let fs = workspace.app_state().fs.clone();
+                settings::update_settings_file(fs, cx, |settings, _| {
+                    settings.collab_mode = Some(settings::CollabMode::Multi);
+                });
+            }
+            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+                workspace.open_panel::<BlueprintPanel>(window, cx);
+                panel.update(cx, |panel, cx| panel.join_invited_session(session_id, window, cx));
+                return;
+            }
+            cx.spawn_in(window, async move |this, cx| {
+                let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
+                this.update_in(cx, |workspace, window, cx| {
+                    workspace.add_panel(panel.clone(), window, cx);
+                    workspace.open_panel::<BlueprintPanel>(window, cx);
+                    panel.update(cx, |panel, cx| panel.join_invited_session(session_id, window, cx));
+                })
+            })
+            .detach_and_log_err(cx);
+        });
         workspace.register_action(|workspace, _: &ToggleCollabMode, window, cx| {
             let currently_multi_user = CollabModeSetting::is_multi_user(cx);
             // The panel also leaves or rejoins the session; flipping only the
@@ -307,6 +336,9 @@ enum BlueprintMessage {
     ChatHistory { before_id: i64, limit: Option<i64> },
     // Asks the server's planner to turn the discussion into a task board.
     AssignTasks,
+    // The session's files, answered with `session_files`, to catch up on
+    // what the team synced while this user wasn't connected.
+    FilesRequest,
     TaskUpdate { id: String, status: String },
     // What this user's AI agent is doing; no status means it's idle.
     AgentActivity {
@@ -388,6 +420,12 @@ pub struct SessionMetrics {
     pub estimated_cost_usd: f64,
 }
 
+#[derive(Debug, Deserialize)]
+struct SessionFile {
+    path: String,
+    content: String,
+}
+
 /// Server-originated messages the client never sends itself, so they aren't
 /// part of `BlueprintMessage`. `Snapshot` only names the fields this panel
 /// cares about; serde ignores the rest (contracts/intents/files — files
@@ -462,6 +500,11 @@ enum ServerNotice {
     },
     TaskBoard {
         board: TaskBoard,
+    },
+    SessionFiles {
+        files: Vec<SessionFile>,
+        #[serde(default)]
+        truncated: bool,
     },
     TaskPlanning {
         active: bool,
@@ -912,6 +955,8 @@ pub struct BlueprintPanel {
     // Files this user's agents wrote that the team doesn't have yet, offered
     // above the composer so the offer can't scroll away.
     unsynced_agent_paths: Vec<String>,
+    // An invite link's session, joined once signed in.
+    pending_invite: Option<String>,
     last_sent_claims: Vec<(String, file_claims::LocalAgent)>,
     team_claims: Vec<WireClaim>,
     conversation_list: gpui::ListState,
@@ -964,7 +1009,7 @@ impl BlueprintPanel {
 
             let join_session_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Session ID…", window, cx);
+                editor.set_placeholder_text("Session ID or invite link…", window, cx);
                 editor
             });
 
@@ -1126,6 +1171,7 @@ impl BlueprintPanel {
                 reminded_agent_paths: HashSet::default(),
                 expanded_tasks: HashSet::default(),
                 unsynced_agent_paths: Vec::new(),
+                pending_invite: None,
                 last_sent_claims: Vec::new(),
                 team_claims: Vec::new(),
                 oldest_chat_id: None,
@@ -1290,7 +1336,7 @@ impl BlueprintPanel {
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = authenticate_with_browser(cx, provider).await;
-            this.update_in(cx, |panel, _window, cx| {
+            this.update_in(cx, |panel, window, cx| {
                 panel.auth_task = None;
                 match result {
                     Ok(AuthResult { token, user_id }) => {
@@ -1310,6 +1356,7 @@ impl BlueprintPanel {
                         .detach_and_log_err(cx);
                         panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
                         panel.push_system_message("Logged in.".into(), cx);
+                        panel.join_pending_invite(window, cx);
                     }
                     Err(error) => {
                         panel.set_auth(AuthState::LoggedOut, cx);
@@ -1338,6 +1385,34 @@ impl BlueprintPanel {
         self.set_auth(AuthState::LoggedOut, cx);
         self.auth_error = None;
         self.push_system_message("Logged out.".into(), cx);
+    }
+
+    fn join_invited_session(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_session_id.as_deref() == Some(session_id.as_str())
+            && self.connection != ConnectionState::Disconnected
+        {
+            return;
+        }
+        if self.connection != ConnectionState::Disconnected {
+            self.disconnect(cx);
+            self.conversation.clear();
+            self.conversation_list.reset(0);
+        }
+        self.pending_invite = Some(session_id);
+        self.join_pending_invite(window, cx);
+    }
+
+    fn join_pending_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.auth, AuthState::LoggedIn { .. }) {
+            self.push_system_message("Sign in to join the session you were invited to.".into(), cx);
+            return;
+        }
+        if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
+            return;
+        }
+        if let Some(session_id) = self.pending_invite.take() {
+            self.join_session_by_id(session_id, window, cx);
+        }
     }
 
     /// Which session to rejoin on the next launch; `None` once left.
@@ -1383,7 +1458,9 @@ impl BlueprintPanel {
                     .read_kvp(&last_session_key(user_id))
                     .log_err()
                     .flatten();
-                if let Some(session_id) = last_session
+                if panel.pending_invite.is_some() {
+                    panel.join_pending_invite(window, cx);
+                } else if let Some(session_id) = last_session
                     && panel.connection == ConnectionState::Disconnected
                 {
                     panel.join_session_by_id(session_id, window, cx);
@@ -1634,14 +1711,15 @@ impl BlueprintPanel {
             self.push_system_message("Log in before joining a session.".into(), cx);
             return;
         }
-        let session_id = self
-            .join_session_editor
-            .read(cx)
-            .text(cx)
+        let text = self.join_session_editor.read(cx).text(cx);
+        // A pasted invite link works as well as a bare ID.
+        let session_id = text
             .trim()
+            .trim_start_matches(&invite_link(""))
+            .trim_end_matches('/')
             .to_string();
         if session_id.is_empty() {
-            self.push_system_message("Enter a session ID to join.".into(), cx);
+            self.push_system_message("Enter a session ID or invite link to join.".into(), cx);
             return;
         }
         self.join_session_by_id(session_id, window, cx);
@@ -1662,6 +1740,12 @@ impl BlueprintPanel {
                         panel.session_task = None;
                         panel.current_session_id = Some(session_id.clone().into());
                         panel.remember_session(Some(session_id.clone()), cx);
+                        // A restored layout may have another panel in front;
+                        // being in a session should show the session.
+                        panel
+                            .workspace
+                            .update(cx, |workspace, cx| workspace.open_panel::<BlueprintPanel>(window, cx))
+                            .ok();
                         // Joining (as opposed to creating) a session never
                         // grants ownership — see `create_session`.
                         panel.is_owner = false;
@@ -2759,6 +2843,100 @@ impl BlueprintPanel {
     /// unsaved edits in an open editor, or edits made since the last version
     /// the team had. Either way the card in the feed shows what changed and
     /// lets the user switch versions.
+    /// Writes the session files this user doesn't have yet. A local copy
+    /// that differs is kept (it may hold their own work) and named, never
+    /// overwritten; everything lands quietly with one summary line.
+    fn catch_up_on_team_files(&mut self, files: Vec<SessionFile>, truncated: bool, cx: &mut Context<Self>) {
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let mut targets = Vec::new();
+        for file in files {
+            if is_sensitive_path(&file.path) {
+                continue;
+            }
+            let Ok((abs_path, _)) = resolve_project_path(&root, &file.path) else {
+                continue;
+            };
+            let content: Arc<str> = file.content.into();
+            self.team_versions.insert(file.path.clone(), content.clone());
+            let open_text = self
+                .open_editor_for(&file.path, cx)
+                .map(|editor| editor.read(cx).text(cx));
+            targets.push((file.path, abs_path, content, open_text));
+        }
+        if targets.is_empty() && !truncated {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut received = Vec::new();
+            let mut kept = Vec::new();
+            for (path, abs_path, content, open_text) in targets {
+                let local = match open_text {
+                    Some(text) => Some(text),
+                    None if fs.is_file(&abs_path).await => Some(fs.load(&abs_path).await?),
+                    None => None,
+                };
+                match local {
+                    None => {
+                        let parent = abs_path.parent().context("file path has no parent")?;
+                        fs.create_dir(parent).await?;
+                        fs.write(&abs_path, content.as_bytes()).await?;
+                        received.push(path);
+                    }
+                    Some(local) if local != *content => kept.push((path, local, content)),
+                    Some(_) => {}
+                }
+            }
+            this.update(cx, |panel, cx| {
+                let mut lines = Vec::new();
+                if !received.is_empty() {
+                    lines.push(format!(
+                        "Caught up on {} file{} from the team: {}",
+                        received.len(),
+                        if received.len() == 1 { "" } else { "s" },
+                        received.join(", ")
+                    ));
+                }
+                if truncated {
+                    lines.push("Some large files weren't sent; ask a teammate to sync them.".to_string());
+                }
+                for line in lines {
+                    panel.push_system_message(line.into(), cx);
+                }
+                // A differing local copy may be this user's own work, so it
+                // stays; the card shows the team's version and can take it.
+                for (path, local, content) in kept {
+                    let sender = panel
+                        .session_changes
+                        .iter()
+                        .find(|change| change.path == path)
+                        .and_then(|change| change.authors.last())
+                        .map(|author| author.user_id.clone())
+                        .unwrap_or_else(|| "the team".to_string());
+                    let (added, removed) = line_change_counts(&local, &content);
+                    panel.push_conversation(
+                        ConversationEntry::FileSync {
+                            sender,
+                            origin: None,
+                            path,
+                            added,
+                            removed,
+                            created: false,
+                            applied: false,
+                            previous: Some(local.into()),
+                            content,
+                        },
+                        cx,
+                    );
+                }
+                panel.refresh_file_editors(cx);
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn receive_team_file(
         &mut self,
         sender: String,
@@ -4257,6 +4435,10 @@ impl BlueprintPanel {
                         format!("You joined “{session_name}”.")
                     };
                     self.push_system_message(message.into(), cx);
+                    self.send_wire_message(BlueprintMessage::FilesRequest, cx);
+                }
+                ServerNotice::SessionFiles { files, truncated } => {
+                    self.catch_up_on_team_files(files, truncated, cx);
                 }
                 ServerNotice::PeerJoined { user_id, name } => {
                     if let Some(name) = name {
@@ -4539,6 +4721,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::CursorMoved { .. })
             | Ok(BlueprintMessage::ChatHistory { .. })
             | Ok(BlueprintMessage::AssignTasks)
+            | Ok(BlueprintMessage::FilesRequest)
             | Ok(BlueprintMessage::TaskUpdate { .. })
             | Ok(BlueprintMessage::AgentActivity { .. })
             | Ok(BlueprintMessage::SetClaims { .. }) => {}
@@ -4646,16 +4829,72 @@ impl BlueprintPanel {
                 let colors = cx.theme().colors();
                 let is_own = self.is_own_sender(sender);
                 let author = self.author_label(sender, origin.as_deref());
-                let headline = if *created && !is_own {
-                    format!("{author} created {path}")
-                } else {
-                    format!("{author} synced {path}")
-                };
                 let review_path = path.clone();
                 let review_base = previous.clone().unwrap_or_else(|| "".into());
-                let review_label = author;
+                let review_label = author.clone();
                 let review_color = self.person_color(sender, cx);
                 let differs = previous.as_deref() != Some(content.as_ref());
+                // One Sync of several files arrives as a run of entries from
+                // the same person; the first is the card, the rest are rows
+                // under it rather than a card each.
+                let same_batch = |other: Option<&ConversationEntry>| {
+                    matches!(
+                        other,
+                        Some(ConversationEntry::FileSync {
+                            sender: other_sender,
+                            origin: other_origin,
+                            applied: true,
+                            ..
+                        }) if other_sender == sender && other_origin == origin
+                    )
+                };
+                if *applied
+                    && index > 0
+                    && same_batch(self.conversation.get(index - 1))
+                {
+                    return h_flex()
+                        .id(id)
+                        .mx_2()
+                        .px_2()
+                        .gap_2()
+                        .child(Icon::new(IconName::FileCode).size(IconSize::XSmall).color(Color::Muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(gpui::px(0.))
+                                .child(Label::new(path.clone()).size(LabelSize::Small).truncate()),
+                        )
+                        .when(*created, |this| {
+                            this.child(Label::new("new").size(LabelSize::XSmall).color(Color::Muted))
+                        })
+                        .child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
+                        .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
+                        .child(
+                            Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View")
+                                .label_size(LabelSize::XSmall)
+                                .disabled(!differs)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.open_change_review(
+                                        review_path.clone(),
+                                        review_base.clone(),
+                                        review_label.clone(),
+                                        review_color,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .into_any_element();
+                }
+                let batch_size = 1 + (index + 1..self.conversation.len())
+                    .take_while(|&next| same_batch(self.conversation.get(next)))
+                    .count();
+                let verb = if *created && !is_own { "created" } else { "synced" };
+                let headline = if batch_size > 1 && *applied {
+                    format!("{author} synced {batch_size} files")
+                } else {
+                    format!("{author} {verb} {path}")
+                };
                 v_flex()
                     .id(id)
                     .mx_2()
@@ -4687,6 +4926,9 @@ impl BlueprintPanel {
                     .child(
                         h_flex()
                             .gap_2()
+                            .when(batch_size > 1 && *applied, |this| {
+                                this.child(Label::new(path.clone()).size(LabelSize::XSmall).truncate())
+                            })
                             .when(*created, |this| {
                                 this.child(Label::new("new file").size(LabelSize::XSmall).color(Color::Muted))
                             })
@@ -5048,8 +5290,8 @@ impl BlueprintPanel {
                                         .handler(action(SessionForm::Share)),
                                 );
                             if let Some(session_id) = session_id.clone() {
-                                menu = menu.entry("Copy session ID", None, move |_window, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(session_id.to_string()));
+                                menu = menu.entry("Copy invite link", None, move |_window, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(invite_link(&session_id)));
                                 });
                             }
                             let weak_panel = weak_panel.clone();
@@ -5215,7 +5457,10 @@ impl BlueprintPanel {
                         .gap_1()
                         .child(Indicator::dot().color(Color::Success))
                         .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(title).truncate()))
-                        .child(CopyButton::new("blueprint_copy_session_id", session_id).tooltip_label("Copy session ID")),
+                        .child(
+                            CopyButton::new("blueprint_copy_session_id", invite_link(&session_id))
+                                .tooltip_label("Copy invite link"),
+                        ),
                 )
                 .when_some(self.current_session_goal.clone(), |this, goal| {
                     this.child(Label::new(goal).color(Color::Muted).size(LabelSize::Small).truncate())
@@ -5519,16 +5764,19 @@ impl BlueprintPanel {
                 this.child(Label::new("No changes yet.").size(LabelSize::Small).color(Color::Muted))
             })
             .children(self.session_changes.iter().map(|change| {
-                let authors = change
-                    .authors
-                    .iter()
-                    .map(|author| self.author_label(&author.user_id, Some(author.origin.as_str())))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let path = change.path.clone();
                 h_flex()
                     .id(SharedString::from(format!("blueprint_change_{}", change.path)))
                     .w_full()
                     .gap_2()
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                    .tooltip(Tooltip::text("Open file"))
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.open_project_file(&path, window, cx);
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -5537,7 +5785,16 @@ impl BlueprintPanel {
                     )
                     .child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
                     .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
-                    .child(Label::new(authors).size(LabelSize::XSmall).color(Color::Muted))
+                    .children(change.authors.iter().map(|author| {
+                        // Each person in their own color, matching their
+                        // chips in the file tree and their cursor.
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .bg(self.person_color(&author.user_id, cx).opacity(0.25))
+                            .child(self.author_label(&author.user_id, Some(author.origin.as_str())))
+                    }))
             }))
     }
 

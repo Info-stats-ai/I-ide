@@ -54,6 +54,9 @@ pub enum OpenRequestKind {
         ),
     ),
     FocusApp,
+    JoinCollabSession {
+        session_id: String,
+    },
     Extension {
         extension_id: String,
     },
@@ -87,6 +90,10 @@ impl std::fmt::Debug for OpenRequestKind {
         match self {
             Self::CliConnection(_) => write!(f, "CliConnection(..)"),
             Self::FocusApp => write!(f, "FocusApp"),
+            Self::JoinCollabSession { session_id } => f
+                .debug_struct("JoinCollabSession")
+                .field("session_id", session_id)
+                .finish(),
             Self::Extension { extension_id } => f
                 .debug_struct("Extension")
                 .field("extension_id", extension_id)
@@ -168,6 +175,15 @@ impl OpenRequest {
             } else if let Some(file) = url.strip_prefix("zed://ssh") {
                 let ssh_url = "ssh:/".to_string() + file;
                 this.parse_ssh_file_path(&ssh_url, cx)?
+            } else if let Some(session_id) = url
+                .strip_prefix("i-ide://i-mode/join/")
+                .or_else(|| url.strip_prefix("zed://i-mode/join/"))
+            {
+                let session_id = session_id.trim_end_matches('/');
+                anyhow::ensure!(!session_id.is_empty(), "invite link has no session id");
+                this.kind = Some(OpenRequestKind::JoinCollabSession {
+                    session_id: session_id.to_string(),
+                });
             } else if let Some(extension_id) = url.strip_prefix("zed://extension/") {
                 this.kind = Some(OpenRequestKind::Extension {
                     extension_id: extension_id.to_string(),
@@ -1605,6 +1621,45 @@ mod tests {
             }
             _ => panic!("Expected AgentPanel kind"),
         }
+    }
+
+    #[gpui::test]
+    fn test_parse_session_invite_url(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+
+        for url in [
+            "i-ide://i-mode/join/5bd9c7e8",
+            "i-ide://i-mode/join/5bd9c7e8/",
+            "zed://i-mode/join/5bd9c7e8",
+        ] {
+            let request = cx.update(|cx| {
+                OpenRequest::parse(
+                    RawOpenRequest {
+                        urls: vec![url.into()],
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .unwrap()
+            });
+            match request.kind {
+                Some(OpenRequestKind::JoinCollabSession { session_id }) => {
+                    assert_eq!(session_id, "5bd9c7e8", "for {url}")
+                }
+                other => panic!("expected JoinCollabSession for {url}, got {other:?}"),
+            }
+        }
+
+        let missing_id = cx.update(|cx| {
+            OpenRequest::parse(
+                RawOpenRequest {
+                    urls: vec!["i-ide://i-mode/join/".into()],
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        assert!(missing_id.is_err());
     }
 
     #[gpui::test]

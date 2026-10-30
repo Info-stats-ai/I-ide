@@ -142,6 +142,14 @@ pub struct IncreaseBufferFontSize {
     pub persist: bool,
 }
 
+/// Joins an I-mode session, as an invite link (`i-ide://i-mode/join/<id>`) asks.
+#[derive(PartialEq, Clone, Debug, Deserialize, JsonSchema, Action)]
+#[action(namespace = zed)]
+#[serde(deny_unknown_fields)]
+pub struct JoinCollabSession {
+    pub session_id: String,
+}
+
 /// Opens the settings editor at a specific path.
 #[derive(PartialEq, Clone, Debug, Deserialize, JsonSchema, Action)]
 #[action(namespace = zed)]
