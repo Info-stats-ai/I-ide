@@ -364,6 +364,8 @@ pub(crate) struct EditSession {
 struct EditSessionTarget {
     abs_path: PathBuf,
     project_path: Option<ProjectPath>,
+    // Another of this user's agents recently wrote the file being replaced.
+    edited_by_other_agent: Option<SharedString>,
 }
 
 enum Pipeline {
@@ -693,30 +695,39 @@ impl EditSession {
             EditSessionTarget {
                 abs_path,
                 project_path: None,
+                edited_by_other_agent: None,
             }
         } else {
             let project_path = cx.update(|cx| resolve_path(mode, &path, &context.project, cx))?;
             // Several agents (a teammate's, or this user's other one) can
             // be working at once; only one may edit a file at a time.
             let relative_path = project_path.path.as_unix_str().to_string();
+            let agent = action_log::file_claims::LocalAgent::AgentPanel {
+                thread: context.thread.entity_id().as_u64(),
+            };
             if let Some(holder) = cx.update(|cx| {
-                action_log::file_claims::claim_conflict(
-                    cx,
-                    &relative_path,
-                    action_log::file_claims::LocalAgent::AgentPanel,
-                )
+                action_log::file_claims::claim_conflict(cx, &relative_path, agent)
             }) {
                 return Err(format!(
                     "{relative_path} is being edited right now by {holder}. Don't change it: work on other files, \
                      or tell your user it's taken and ask whether to wait."
                 ));
             }
+            // Checked before claiming, since claiming replaces the other
+            // agent's record.
+            let edited_by_other_agent = matches!(mode, EditSessionMode::Write)
+                .then(|| {
+                    cx.update(|cx| {
+                        action_log::file_claims::recently_edited_by_other(
+                            cx,
+                            &relative_path,
+                            agent,
+                        )
+                    })
+                })
+                .flatten();
             cx.update(|cx| {
-                action_log::file_claims::claim_locally(
-                    cx,
-                    relative_path,
-                    action_log::file_claims::LocalAgent::AgentPanel,
-                )
+                action_log::file_claims::claim_locally(cx, relative_path, agent)
             });
 
             let Some(abs_path) =
@@ -731,11 +742,13 @@ impl EditSession {
             EditSessionTarget {
                 abs_path,
                 project_path: Some(project_path),
+                edited_by_other_agent,
             }
         };
         let EditSessionTarget {
             abs_path,
             project_path,
+            edited_by_other_agent,
         } = target;
 
         event_stream.update_fields(|update| {
@@ -762,7 +775,16 @@ impl EditSession {
         };
 
         let file_changed_since_last_read =
-            ensure_buffer_saved(&buffer, &abs_path, mode, &context, event_stream, cx).await?;
+            ensure_buffer_saved(
+                &buffer,
+                &abs_path,
+                mode,
+                edited_by_other_agent,
+                &context,
+                event_stream,
+                cx,
+            )
+            .await?;
 
         let diff = cx.new(|cx| Diff::new(buffer.clone(), cx));
         event_stream.update_diff(diff.clone());
@@ -1053,6 +1075,7 @@ async fn ensure_buffer_saved(
     buffer: &Entity<Buffer>,
     abs_path: &PathBuf,
     mode: EditSessionMode,
+    edited_by_other_agent: Option<SharedString>,
     context: &EditSessionContext,
     event_stream: &ToolCallEventStream,
     cx: &mut AsyncApp,
@@ -1065,6 +1088,19 @@ async fn ensure_buffer_saved(
         let dirty = buffer.is_dirty();
         (current, dirty)
     });
+
+    // Replacing a whole file another of this user's agents just wrote,
+    // without having seen that version, would silently throw its work away.
+    if let Some(other_agent) = edited_by_other_agent
+        && let Some(current) = current_mtime
+        && last_read_mtime != Some(current)
+    {
+        return Err(format!(
+            "Can't overwrite {}: {other_agent} just changed it and you haven't read that version. \
+             Read it, then edit it so both sets of changes are kept.",
+            abs_path.display()
+        ));
+    }
 
     if is_dirty {
         resolve_dirty_buffer(buffer, mode, context, event_stream, cx).await?;

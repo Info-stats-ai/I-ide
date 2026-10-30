@@ -1445,6 +1445,7 @@ impl Thread {
             None => Self::user_configured_model_selection(cx)
                 .map_or(ThreadModel::Unset, ThreadModel::Unresolved),
         };
+        Self::finish_file_claims_on_release(cx);
         Self {
             id: acp_v2::SessionId::new(uuid::Uuid::new_v4().to_string()),
             prompt_id: PromptId::new(),
@@ -1818,6 +1819,7 @@ impl Thread {
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
 
+        Self::finish_file_claims_on_release(cx);
         Self {
             id,
             prompt_id: PromptId::new(),
@@ -2359,6 +2361,23 @@ impl Thread {
         }
     }
 
+    /// A thread closed in the middle of a turn mustn't keep its files claimed.
+    fn finish_file_claims_on_release(cx: &mut Context<Self>) {
+        let agent = action_log::file_claims::LocalAgent::AgentPanel {
+            thread: cx.entity_id().as_u64(),
+        };
+        cx.on_release(move |_, cx| action_log::file_claims::finish_turn(cx, agent))
+            .detach();
+    }
+
+    /// Files this thread edited stop blocking this user's other agents.
+    fn finish_file_claims(&self, cx: &mut Context<Self>) {
+        let agent = action_log::file_claims::LocalAgent::AgentPanel {
+            thread: cx.entity_id().as_u64(),
+        };
+        action_log::file_claims::finish_turn(cx, agent);
+    }
+
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
         for subagent in self.running_subagents.drain(..) {
             if let Some(subagent) = subagent.upgrade() {
@@ -2375,6 +2394,7 @@ impl Thread {
 
         let prompt_id = running_turn.prompt_id.clone();
         let turn_task = running_turn.cancel();
+        self.finish_file_claims(cx);
 
         cx.spawn(async move |this, cx| {
             turn_task.await;
@@ -2778,7 +2798,10 @@ impl Thread {
                     }
                 }
 
-                _ = this.update(cx, |this, _| this.running_turn.take());
+                _ = this.update(cx, |this, cx| {
+                    this.running_turn.take();
+                    this.finish_file_claims(cx);
+                });
             }
         });
         self.running_turn = Some(RunningTurn::new(

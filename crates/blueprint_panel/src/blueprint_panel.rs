@@ -630,8 +630,9 @@ enum ConversationEntry {
         previous: Option<Arc<str>>,
         content: Arc<str>,
     },
-    // Files this user's agent wrote that the team doesn't have yet.
-    UnsyncedAgentFiles { paths: Vec<String> },
+    // Consecutive joins and leaves, as user ids, folded into one line so a
+    // round of restarts doesn't bury the conversation.
+    Presence { joined: Vec<String>, left: Vec<String> },
     // The agent's prompt carries peers' messages and files, so a shell
     // command it proposes may have been planted by someone else and must
     // not run on this machine until the local user says so.
@@ -902,6 +903,9 @@ pub struct BlueprintPanel {
     // Agent-panel edits already offered for syncing, so each is offered once.
     reminded_agent_paths: HashSet<String>,
     expanded_tasks: HashSet<String>,
+    // Files this user's agents wrote that the team doesn't have yet, offered
+    // above the composer so the offer can't scroll away.
+    unsynced_agent_paths: Vec<String>,
     last_sent_claims: Vec<(String, file_claims::LocalAgent)>,
     team_claims: Vec<WireClaim>,
     conversation_list: gpui::ListState,
@@ -1115,6 +1119,7 @@ impl BlueprintPanel {
                 planning_error: None,
                 reminded_agent_paths: HashSet::default(),
                 expanded_tasks: HashSet::default(),
+                unsynced_agent_paths: Vec::new(),
                 last_sent_claims: Vec::new(),
                 team_claims: Vec::new(),
                 oldest_chat_id: None,
@@ -1168,13 +1173,6 @@ impl BlueprintPanel {
         let index = self.conversation.len();
         self.conversation.push(entry);
         self.conversation_list.splice(index..index, 1);
-    }
-
-    fn remove_conversation_entry(&mut self, index: usize) {
-        if index < self.conversation.len() {
-            self.conversation.remove(index);
-            self.conversation_list.splice(index..index + 1, 0);
-        }
     }
 
     /// Re-measures an entry that changed in place.
@@ -1237,7 +1235,7 @@ impl BlueprintPanel {
     /// there's nothing a restart would apply that this doesn't already do
     /// live: the login/session UI is always reachable once this panel is
     /// open regardless of the setting, same as before the toggle.
-    fn toggle_i_mode(&mut self, cx: &mut Context<Self>) {
+    fn toggle_i_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let currently_multi_user = CollabModeSetting::is_multi_user(cx);
         let updated = self.workspace.update(cx, |workspace, cx| {
             let fs = workspace.app_state().fs.clone();
@@ -1251,6 +1249,18 @@ impl BlueprintPanel {
         });
         if updated.is_err() {
             return;
+        }
+        if currently_multi_user {
+            // Solo promises nothing is shared, so leave the session. It stays
+            // remembered: turning I-mode back on rejoins it.
+            if self.connection != ConnectionState::Disconnected {
+                self.disconnect(cx);
+            }
+            self.conversation.clear();
+            self.conversation_list.reset(0);
+            self.set_solo_placeholder(window, cx);
+        } else {
+            self.restore_previous_session(window, cx);
         }
         cx.notify();
     }
@@ -1409,6 +1419,7 @@ impl BlueprintPanel {
             collab_sync_indicator::clear_status(cx, path);
         }
         self.tracked_files.clear();
+        self.unsynced_agent_paths.clear();
         self.pending_editor_for_join.clear();
         self.presence.clear();
         self.presence_activity.clear();
@@ -2517,43 +2528,60 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected {
             return;
         }
-        let mut paths: Vec<String> = written
-            .into_iter()
-            .filter(|path| self.agent_written_paths.contains(path))
-            .collect();
-        if paths.is_empty() {
+        let before = self.unsynced_agent_paths.len();
+        self.unsynced_agent_paths.extend(
+            written
+                .into_iter()
+                .filter(|path| self.agent_written_paths.contains(path)),
+        );
+        self.unsynced_agent_paths.sort();
+        self.unsynced_agent_paths.dedup();
+        if self.unsynced_agent_paths.len() != before {
+            cx.notify();
+        }
+    }
+
+    fn note_presence_change(&mut self, user_id: String, joined: bool, cx: &mut Context<Self>) {
+        let Some(ConversationEntry::Presence {
+            joined: joined_ids,
+            left: left_ids,
+        }) = self.conversation.last_mut()
+        else {
+            let (joined_ids, left_ids) = if joined {
+                (vec![user_id], Vec::new())
+            } else {
+                (Vec::new(), vec![user_id])
+            };
+            self.push_conversation(
+                ConversationEntry::Presence {
+                    joined: joined_ids,
+                    left: left_ids,
+                },
+                cx,
+            );
             return;
+        };
+        // Leaving and coming back (or the reverse) within the same line
+        // cancels out rather than listing the person twice.
+        let (arrived, departed) = if joined {
+            (joined_ids, left_ids)
+        } else {
+            (left_ids, joined_ids)
+        };
+        if let Some(position) = departed.iter().position(|id| *id == user_id) {
+            departed.remove(position);
+        } else if !arrived.contains(&user_id) {
+            arrived.push(user_id);
         }
-        // The agent's edits arrive one file at a time; keep a single prompt
-        // for everything still unsynced, moved to the bottom, instead of one
-        // per file.
-        for index in (0..self.conversation.len()).rev() {
-            if let ConversationEntry::UnsyncedAgentFiles { paths: earlier } = &self.conversation[index] {
-                paths.extend(earlier.iter().cloned());
-                self.remove_conversation_entry(index);
-            }
-        }
-        paths.sort();
-        paths.dedup();
-        self.push_conversation(ConversationEntry::UnsyncedAgentFiles { paths }, cx);
+        let index = self.conversation.len() - 1;
+        self.conversation_entry_changed(index, cx);
     }
 
     fn clear_unsynced_prompt(&mut self, path: &str, cx: &mut Context<Self>) {
-        for index in (0..self.conversation.len()).rev() {
-            let ConversationEntry::UnsyncedAgentFiles { paths } = &mut self.conversation[index] else {
-                continue;
-            };
-            if !paths.iter().any(|unsynced| unsynced == path) {
-                continue;
-            }
-            paths.retain(|unsynced| unsynced != path);
-            let nothing_left = paths.is_empty();
-            if nothing_left {
-                self.remove_conversation_entry(index);
-                cx.notify();
-            } else {
-                self.conversation_entry_changed(index, cx);
-            }
+        let before = self.unsynced_agent_paths.len();
+        self.unsynced_agent_paths.retain(|unsynced| unsynced != path);
+        if self.unsynced_agent_paths.len() != before {
+            cx.notify();
         }
     }
 
@@ -2676,6 +2704,9 @@ impl BlueprintPanel {
         // Either this panel's agent or the Agent panel's wrote it.
         // Shared means done with: the file is free for the next agent.
         file_claims::release_local(cx, &path);
+        // Tell teammates now rather than on the next presence tick, so an
+        // agent waiting on this file can go ahead right away.
+        self.sync_claims(cx);
         let written_by_agent = self.agent_written_paths.remove(&path);
         let edited_by_agent = collab_sync_indicator::take_agent_edited(cx, &path);
         let origin = (written_by_agent || edited_by_agent).then(|| ORIGIN_AGENT.to_string());
@@ -2942,7 +2973,7 @@ impl BlueprintPanel {
             .map(|(path, agent)| WireClaim {
                 path,
                 holder: match agent {
-                    file_claims::LocalAgent::AgentPanel => "agent panel".to_string(),
+                    file_claims::LocalAgent::AgentPanel { .. } => "agent panel".to_string(),
                     file_claims::LocalAgent::TeamAgent => "I-mode agent".to_string(),
                 },
                 user_id: None,
@@ -4221,8 +4252,7 @@ impl BlueprintPanel {
                     let is_new = self.connected_peers.insert(user_id.clone());
                     self.peer_count = self.connected_peers.len().max(1);
                     if is_new && !self.is_own_sender(&user_id) {
-                        let text = format!("{} joined.", self.display_name(&user_id));
-                        self.push_conversation(ConversationEntry::Incoming(text.into()), cx);
+                        self.note_presence_change(user_id, true, cx);
                     } else {
                         cx.notify();
                     }
@@ -4234,8 +4264,7 @@ impl BlueprintPanel {
                     let was_present = self.connected_peers.remove(&user_id);
                     self.peer_count = self.connected_peers.len().max(1);
                     if was_present && !self.is_own_sender(&user_id) {
-                        let text = format!("{} left.", self.display_name(&user_id));
-                        self.push_conversation(ConversationEntry::Incoming(text.into()), cx);
+                        self.note_presence_change(user_id, false, cx);
                     } else {
                         cx.notify();
                     }
@@ -4551,6 +4580,21 @@ impl BlueprintPanel {
         match entry {
             ConversationEntry::System(text) => status_line(IconName::Info, Color::Muted, text.clone()),
             ConversationEntry::Incoming(text) => status_line(IconName::UserGroup, Color::Accent, text.clone()),
+            ConversationEntry::Presence { joined, left } => {
+                let names = |ids: &[String]| {
+                    ids.iter()
+                        .map(|id| self.display_name(id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let text = match (joined.is_empty(), left.is_empty()) {
+                    (false, true) => format!("{} joined.", names(joined)),
+                    (true, false) => format!("{} left.", names(left)),
+                    (false, false) => format!("{} joined · {} left.", names(joined), names(left)),
+                    (true, true) => "Everyone who stepped away is back.".to_string(),
+                };
+                status_line(IconName::UserGroup, Color::Accent, text.into())
+            }
             ConversationEntry::Tool { summary, is_error } => {
                 let (icon, color) = if *is_error {
                     (IconName::XCircle, Color::Error)
@@ -4679,40 +4723,6 @@ impl BlueprintPanel {
                                         })),
                                 )
                             }),
-                    )
-                    .into_any_element()
-            }
-            ConversationEntry::UnsyncedAgentFiles { paths } => {
-                let colors = cx.theme().colors();
-                let paths_to_sync = paths.clone();
-                let count = paths.len();
-                v_flex()
-                    .id(id)
-                    .mx_2()
-                    .p_2()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.editor_background)
-                    .child(
-                        Label::new(format!(
-                            "Your agent changed {count} file{} your team doesn't have yet",
-                            if count == 1 { "" } else { "s" }
-                        ))
-                        .size(LabelSize::Small),
-                    )
-                    .child(Label::new(paths.join(", ")).size(LabelSize::XSmall).color(Color::Muted).buffer_font(cx))
-                    .child(
-                        h_flex().justify_end().child(
-                            Button::new(SharedString::from(format!("blueprint_sync_agent_{index}")), "Sync to team")
-                                .start_icon(Icon::new(IconName::ArrowCircle))
-                                .style(ButtonStyle::Filled)
-                                .label_size(LabelSize::Small)
-                                .on_click(cx.listener(move |panel, _, window, cx| {
-                                    panel.sync_files_from_disk(paths_to_sync.clone(), window, cx);
-                                })),
-                        ),
                     )
                     .into_any_element()
             }
@@ -4872,8 +4882,8 @@ impl BlueprintPanel {
                                     Button::new("blueprint_solo_turn_on", "Turn on I-mode to collaborate")
                                         .start_icon(Icon::new(IconName::UserGroup))
                                         .style(ButtonStyle::Filled)
-                                        .on_click(cx.listener(|panel, _, _window, cx| {
-                                            panel.toggle_i_mode(cx);
+                                        .on_click(cx.listener(|panel, _, window, cx| {
+                                            panel.toggle_i_mode(window, cx);
                                         })),
                                 ),
                         )
@@ -6159,6 +6169,47 @@ impl BlueprintPanel {
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().colors().border)
+            .when(in_session && !self.unsynced_agent_paths.is_empty(), |this| {
+                let count = self.unsynced_agent_paths.len();
+                let paths = self.unsynced_agent_paths.clone();
+                this.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .bg(cx.theme().colors().editor_background)
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(gpui::px(0.))
+                                .child(
+                                    Label::new(format!(
+                                        "Your agent changed {count} file{} your team doesn't have yet",
+                                        if count == 1 { "" } else { "s" }
+                                    ))
+                                    .size(LabelSize::Small),
+                                )
+                                .child(
+                                    Label::new(self.unsynced_agent_paths.join(", "))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .buffer_font(cx)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            Button::new("blueprint_sync_agent_files", "Sync to team")
+                                .start_icon(Icon::new(IconName::ArrowCircle))
+                                .style(ButtonStyle::Filled)
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.sync_files_from_disk(paths.clone(), window, cx);
+                                })),
+                        ),
+                )
+            })
             .when(in_session, |this| {
                 // Talking to teammates shouldn't spend an AI call per
                 // message, so in a session the AI is something you aim at.
@@ -7403,8 +7454,8 @@ impl Render for BlueprintPanel {
                             .when(i_mode_on, |this| this.child(self.render_session_menu(cx)))
                             .child(
                                 Switch::new("blueprint_toggle_i_mode", i_mode_on.into())
-                                    .on_click(cx.listener(|panel, _, _window, cx| {
-                                        panel.toggle_i_mode(cx);
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.toggle_i_mode(window, cx);
                                     })),
                             ),
                     ),

@@ -335,6 +335,35 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_streaming_write_refuses_to_replace_another_threads_edit(cx: &mut TestAppContext) {
+        let (write_tool, _project, _action_log, _fs, _thread) =
+            setup_test(cx, json!({"app.js": "app.get(\"/ready\")"})).await;
+        // Another thread wrote app.js and has since finished its turn.
+        cx.update(|cx| {
+            let other_thread = action_log::file_claims::LocalAgent::AgentPanel { thread: u64::MAX };
+            action_log::file_claims::claim_locally(cx, "app.js".to_string(), other_thread);
+            action_log::file_claims::finish_turn(cx, other_thread);
+        });
+        let result = cx
+            .update(|cx| {
+                write_tool.clone().run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: "root/app.js".into(),
+                        content: "app.get(\"/version\")".into(),
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        let EditSessionOutput::Error { error, .. } = result.unwrap_err() else {
+            panic!("expected the overwrite to be refused");
+        };
+        assert!(error.contains("another thread in your Agent panel"), "{error}");
+    }
+
+    #[gpui::test]
     async fn test_streaming_write_global_skill_file(cx: &mut TestAppContext) {
         init_test(cx);
 
