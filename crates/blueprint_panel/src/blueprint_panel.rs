@@ -209,16 +209,22 @@ pub fn init(cx: &mut App) {
                 open_or_toggle_panel(workspace, window, cx);
             },
         );
-        workspace.register_action(|workspace, _: &ToggleCollabMode, _window, cx| {
-            let fs = workspace.app_state().fs.clone();
+        workspace.register_action(|workspace, _: &ToggleCollabMode, window, cx| {
             let currently_multi_user = CollabModeSetting::is_multi_user(cx);
-            settings::update_settings_file(fs, cx, move |settings, _| {
-                settings.collab_mode = Some(if currently_multi_user {
-                    settings::CollabMode::Single
-                } else {
-                    settings::CollabMode::Multi
+            // The panel also leaves or rejoins the session; flipping only the
+            // setting would leave "Solo" still connected to the team.
+            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+                panel.update(cx, |panel, cx| panel.toggle_i_mode(window, cx));
+            } else {
+                let fs = workspace.app_state().fs.clone();
+                settings::update_settings_file(fs, cx, move |settings, _| {
+                    settings.collab_mode = Some(if currently_multi_user {
+                        settings::CollabMode::Single
+                    } else {
+                        settings::CollabMode::Multi
+                    });
                 });
-            });
+            }
             let message = if currently_multi_user {
                 "I-mode is now off — back to solo editing."
             } else {
