@@ -17,7 +17,7 @@ use gpui::{
 };
 use gpui_tokio::Tokio;
 use language_model::{
-    LanguageModel, LanguageModelCostInfo, LanguageModelCompletionEvent, LanguageModelImage,
+    IconOrSvg, LanguageModel, LanguageModelCostInfo, LanguageModelCompletionEvent, LanguageModelImage,
     LanguageModelImageExt as _, LanguageModelRegistry, LanguageModelRequest,
     LanguageModelRequestMessage, LanguageModelRequestTool, LanguageModelToolResult,
     LanguageModelToolResultContent, LanguageModelToolUse, LanguageModelToolUseInput,
@@ -31,7 +31,7 @@ use theme::ActiveTheme as _;
 use tokio::net::TcpStream;
 use ui::{
     Color, CommonAnimationExt as _, ContextMenu, CopyButton, Icon, IconName, Indicator, Label, LabelCommon,
-    PopoverMenu, PopoverMenuHandle, Switch, Tooltip, h_flex, prelude::*, v_flex,
+    PopoverMenu, PopoverMenuHandle, Switch, TintColor, Tooltip, h_flex, prelude::*, v_flex,
 };
 use url::Url;
 use util::ResultExt;
@@ -963,6 +963,7 @@ pub struct BlueprintPanel {
     oldest_chat_id: Option<i64>,
     _workspace_subscription: Subscription,
     _model_registry_subscription: Subscription,
+    _chat_input_subscription: Subscription,
 }
 
 /// The one session form showing, if any — each opens from the session menu
@@ -1046,6 +1047,13 @@ impl BlueprintPanel {
             // A provider that finishes signing in after the panel opened
             // (e.g. an API key pasted into settings) may offer a better
             // model than the one picked at startup.
+            // The send button greys out while the box is empty, so redraw as you type.
+            let chat_input_subscription = cx.subscribe(&chat_input_editor, |_, _, event: &EditorEvent, cx| {
+                if matches!(event, EditorEvent::BufferEdited) {
+                    cx.notify();
+                }
+            });
+
             let model_registry_subscription = cx.subscribe(
                 &LanguageModelRegistry::global(cx),
                 |_, _, event: &language_model::Event, cx| {
@@ -1178,6 +1186,7 @@ impl BlueprintPanel {
                 conversation_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(1024.)),
                 _workspace_subscription: workspace_subscription,
                 _model_registry_subscription: model_registry_subscription,
+                _chat_input_subscription: chat_input_subscription,
             };
             if let Some(auth) = dev_auth_from_env() {
                 panel.set_auth(auth, cx);
@@ -6332,15 +6341,30 @@ impl BlueprintPanel {
                 h_flex()
                     .gap_1()
                     .child(self.render_model_picker(cx))
-                    .child(
-                        IconButton::new("blueprint_chat_send", IconName::Send)
-                            .icon_size(IconSize::Small)
-                            .tooltip(Tooltip::text("Send"))
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.send_chat(window, cx);
-                            })),
-                    ),
+                    .child(self.render_send_button(cx)),
             )
+    }
+
+    fn render_send_button(&self, cx: &Context<Self>) -> AnyElement {
+        let is_empty = self.chat_input_editor.read(cx).is_empty(cx);
+        let ai_running = self.ai_replies_pending > 0;
+        if ai_running && is_empty {
+            return IconButton::new("blueprint_chat_stop", IconName::Stop)
+                .icon_color(Color::Error)
+                .style(ButtonStyle::Tinted(TintColor::Error))
+                .tooltip(Tooltip::text("Stop the AI"))
+                .on_click(cx.listener(|panel, _, _window, cx| panel.stop_ai(cx)))
+                .into_any_element();
+        }
+        IconButton::new("blueprint_chat_send", IconName::Send)
+            .style(ButtonStyle::Filled)
+            .disabled(is_empty)
+            .icon_color(if is_empty { Color::Muted } else { Color::Accent })
+            .tooltip(Tooltip::text(if is_empty { "Type to send" } else { "Send" }))
+            .on_click(cx.listener(|panel, _, window, cx| {
+                panel.send_chat(window, cx);
+            }))
+            .into_any_element()
     }
 
     /// Picks the reasoning effort passed as `thinking_effort` on both
@@ -6357,6 +6381,7 @@ impl BlueprintPanel {
             .trigger(
                 Button::new("blueprint_reasoning_effort_trigger", current_label)
                     .start_icon(Icon::new(IconName::ThinkingMode).size(IconSize::Small))
+                    .end_icon(Icon::new(IconName::ChevronDown).color(Color::Muted).size(IconSize::XSmall))
                     .label_size(LabelSize::Small)
                     .tab_index(0isize),
             )
@@ -6405,12 +6430,31 @@ impl BlueprintPanel {
             .map(|model| model.name.0.to_string())
             .or_else(|| registry.default_model().map(|model| model.name.0.to_string()))
             .unwrap_or_else(|| "No model".to_string());
+        let provider_icon = self
+            .selected_model
+            .as_ref()
+            .map(|model| model.provider_id.clone())
+            .or_else(|| registry.default_model().map(|model| model.provider_id.clone()))
+            .and_then(|provider_id| registry.provider(&provider_id))
+            .map(|provider| provider.icon());
 
         let weak_panel = cx.entity().downgrade();
         PopoverMenu::new("blueprint_model_picker")
             .trigger(
                 Button::new("blueprint_model_picker_trigger", current_label)
                     .label_size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .when_some(provider_icon, |this, icon| {
+                        this.start_icon(
+                            match icon {
+                                IconOrSvg::Svg(path) => Icon::from_external_svg(path),
+                                IconOrSvg::Icon(name) => Icon::new(name),
+                            }
+                            .color(Color::Muted)
+                            .size(IconSize::XSmall),
+                        )
+                    })
+                    .end_icon(Icon::new(IconName::ChevronDown).color(Color::Muted).size(IconSize::XSmall))
                     .tab_index(0isize),
             )
             .anchor(gpui::Anchor::BottomRight)
@@ -6687,7 +6731,33 @@ fn resolve_project_path(
         !is_sensitive_path(&normalized),
         "{trimmed} may hold secrets, so agents and teammates can't read or write it"
     );
+    ensure_no_symlink_escape(root, &resolved, trimmed)?;
     Ok((resolved, normalized))
+}
+
+/// A symlink inside the project can point anywhere, so the deepest part of
+/// the path that already exists must still resolve to somewhere inside it.
+fn ensure_no_symlink_escape(
+    root: &std::path::Path,
+    resolved: &std::path::Path,
+    shown: &str,
+) -> anyhow::Result<()> {
+    let Ok(canonical_root) = root.canonicalize() else {
+        return Ok(());
+    };
+    // `symlink_metadata` also finds dangling links, which `exists` skips.
+    let existing = resolved
+        .ancestors()
+        .find(|ancestor| ancestor.symlink_metadata().is_ok())
+        .unwrap_or(root);
+    let canonical = existing
+        .canonicalize()
+        .with_context(|| format!("{shown} goes through a broken link"))?;
+    anyhow::ensure!(
+        canonical.starts_with(&canonical_root),
+        "{shown} goes through a link that leaves the project"
+    );
+    Ok(())
 }
 
 /// Files that conventionally hold credentials. An agent's replies and the
@@ -7918,6 +7988,25 @@ mod tests {
 
         let no_project = execute_agent_tool("read_file", &serde_json::json!({"path": "a"}), None, &executor).await;
         assert!(no_project.is_error);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_project_path_refuses_links_out_of_the_project() {
+        let outside = tempfile::tempdir().expect("outside dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let root = project.path();
+        std::fs::create_dir(root.join("src")).expect("src dir");
+        std::os::unix::fs::symlink(outside.path(), root.join("escape")).expect("dir link");
+        std::os::unix::fs::symlink(outside.path().join("missing"), root.join("dangling"))
+            .expect("dangling link");
+        std::os::unix::fs::symlink(root.join("src"), root.join("inside")).expect("inner link");
+
+        assert!(resolve_project_path(root, "escape/new.txt").is_err());
+        assert!(resolve_project_path(root, "escape").is_err());
+        assert!(resolve_project_path(root, "dangling").is_err());
+        assert!(resolve_project_path(root, "src/new/deep.rs").is_ok());
+        assert!(resolve_project_path(root, "inside/main.rs").is_ok());
     }
 
     #[test]
