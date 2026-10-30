@@ -4830,7 +4830,13 @@ impl BlueprintPanel {
                 let is_own = self.is_own_sender(sender);
                 let author = self.author_label(sender, origin.as_deref());
                 let review_path = path.clone();
-                let review_base = previous.clone().unwrap_or_else(|| "".into());
+                // Applied: show what their sync changed in the file. Kept:
+                // the file is still yours, so show how it differs from theirs.
+                let review_base = if *applied {
+                    previous.clone().unwrap_or_else(|| "".into())
+                } else {
+                    content.clone()
+                };
                 let review_label = author.clone();
                 let review_color = self.person_color(sender, cx);
                 let differs = previous.as_deref() != Some(content.as_ref());
@@ -4948,7 +4954,7 @@ impl BlueprintPanel {
                             .child(
                                 Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View changes")
                                     .label_size(LabelSize::Small)
-                                    .disabled(!applied || !differs)
+                                    .disabled(!differs)
                                     .on_click(cx.listener(move |panel, _, window, cx| {
                                         panel.open_change_review(
                                             review_path.clone(),
