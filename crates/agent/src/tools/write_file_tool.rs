@@ -335,6 +335,30 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_streaming_write_creates_missing_folders(cx: &mut TestAppContext) {
+        let (write_tool, _project, _action_log, fs, _thread) =
+            setup_test(cx, json!({"README.md": "hi"})).await;
+        let result = cx
+            .update(|cx| {
+                write_tool.clone().run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: "root/scripts/dev/run.sh".into(),
+                        content: "echo run".into(),
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(matches!(result, Ok(EditSessionOutput::Success { .. })));
+        assert_eq!(
+            fs.load(path!("/root/scripts/dev/run.sh").as_ref()).await.unwrap(),
+            "echo run"
+        );
+    }
+
+    #[gpui::test]
     async fn test_streaming_write_refuses_to_replace_another_threads_edit(cx: &mut TestAppContext) {
         let (write_tool, _project, _action_log, _fs, _thread) =
             setup_test(cx, json!({"app.js": "app.get(\"/ready\")"})).await;
@@ -551,10 +575,14 @@ mod tests {
             "Can't write to file: path is a directory"
         );
 
+        // Missing folders are created on write.
         let result = test_resolve_path(&mode, "root/dir/nonexistent_dir/new.txt", cx);
+        assert_resolved_path_eq(result.await, rel_path("dir/nonexistent_dir/new.txt"));
+
+        let result = test_resolve_path(&mode, "root/dir/subdir/existing.txt/new.txt", cx);
         assert_eq!(
             result.await.unwrap_err(),
-            "Can't create file: parent directory doesn't exist"
+            "Can't create file: parent is not a directory"
         );
     }
 

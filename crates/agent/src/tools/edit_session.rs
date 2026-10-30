@@ -759,6 +759,19 @@ impl EditSession {
             .await
             .map_err(|e| e.to_string())?;
 
+        if matches!(mode, EditSessionMode::Write)
+            && let Some(parent) = abs_path.parent()
+        {
+            let fs = context
+                .project
+                .read_with(cx, |project, _| project.fs().clone());
+            if !fs.is_dir(parent).await {
+                fs.create_dir(parent).await.map_err(|error| {
+                    format!("Can't create the folder for {}: {error}", abs_path.display())
+                })?;
+            }
+        }
+
         let buffer = match project_path {
             Some(project_path) => context
                 .project
@@ -1323,8 +1336,29 @@ fn resolve_path(
 
             let parent_entry = parent_project_path
                 .as_ref()
-                .and_then(|path| project.entry_for_path(path, cx))
-                .ok_or_else(|| "Can't create file: parent directory doesn't exist")?;
+                .and_then(|path| project.entry_for_path(path, cx));
+
+            let Some(parent_entry) = parent_entry else {
+                // Missing folders are created when the file is written, so
+                // only the nearest folder that does exist has to be a
+                // directory inside the project.
+                let mut ancestor = parent_path.parent();
+                while let Some(candidate) = ancestor {
+                    if let Some(entry) = project
+                        .find_project_path(candidate, cx)
+                        .and_then(|path| project.entry_for_path(&path, cx))
+                    {
+                        if !entry.is_dir() {
+                            return Err("Can't create file: parent is not a directory".to_string());
+                        }
+                        return project
+                            .find_project_path(&path, cx)
+                            .ok_or_else(|| "Can't create file".to_string());
+                    }
+                    ancestor = candidate.parent();
+                }
+                return Err("Can't create file: parent directory doesn't exist".to_string());
+            };
 
             if !parent_entry.is_dir() {
                 return Err("Can't create file: parent is not a directory".to_string());
