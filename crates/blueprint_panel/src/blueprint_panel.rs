@@ -2579,8 +2579,15 @@ impl BlueprintPanel {
         } else if !arrived.contains(&user_id) {
             arrived.push(user_id);
         }
+        let nothing_changed = arrived.is_empty() && departed.is_empty();
         let index = self.conversation.len() - 1;
-        self.conversation_entry_changed(index, cx);
+        if nothing_changed {
+            self.conversation.pop();
+            self.conversation_list.splice(index..index + 1, 0);
+            cx.notify();
+        } else {
+            self.conversation_entry_changed(index, cx);
+        }
     }
 
     fn clear_unsynced_prompt(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -4597,7 +4604,8 @@ impl BlueprintPanel {
                     (false, true) => format!("{} joined.", names(joined)),
                     (true, false) => format!("{} left.", names(left)),
                     (false, false) => format!("{} joined · {} left.", names(joined), names(left)),
-                    (true, true) => "Everyone who stepped away is back.".to_string(),
+                    // Never stored: an entry that cancels out is removed.
+                    (true, true) => String::new(),
                 };
                 status_line(IconName::UserGroup, Color::Accent, text.into())
             }
@@ -5034,7 +5042,7 @@ impl BlueprintPanel {
                                     ui::ContextMenuEntry::new(if may_share {
                                         "Share files…"
                                     } else {
-                                        "Share files… (lead only, use Sync on a file)"
+                                        "Share files… (lead only)"
                                     })
                                         .disabled(!may_share)
                                         .handler(action(SessionForm::Share)),
@@ -5050,6 +5058,10 @@ impl BlueprintPanel {
                                     .update(cx, |panel, cx| {
                                         panel.remember_session(None, cx);
                                         panel.disconnect(cx);
+                                        // The old team's chat isn't yours to keep
+                                        // looking at once you've left it.
+                                        panel.conversation.clear();
+                                        panel.conversation_list.reset(0);
                                         panel.set_solo_placeholder(window, cx);
                                     })
                                     .ok();
