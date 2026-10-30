@@ -2507,6 +2507,12 @@ impl BlueprintPanel {
                         let result = if let Some(result) = written_in_editor {
                             result
                         } else if approved {
+                            // Reads and commands go to disk; edits made in open
+                            // editors are unsaved until now.
+                            if !written_this_run.is_empty() {
+                                let paths = written_this_run.clone();
+                                this.update(cx, |panel, cx| panel.save_agent_edits(&paths, cx))?.await;
+                            }
                             let executor = cx.background_executor().clone();
                             cx.background_spawn({
                                 let name = tool_use.name.to_string();
@@ -3151,9 +3157,33 @@ impl BlueprintPanel {
         Some(AgentToolResult {
             written_file: Some((path.clone(), updated)),
             ..AgentToolResult::success(
-                format!("{verb} {path} in the open editor (unsaved, so the user can review it)"),
+                format!(
+                    "{verb} {path} in the open editor for the user to review; it's saved to disk before your next read or command"
+                ),
                 format!("{} {path}", verb.to_lowercase()),
             )
+        })
+    }
+
+    fn save_agent_edits(&self, paths: &[String], cx: &mut Context<Self>) -> Task<()> {
+        let Ok(project) = self.workspace.read_with(cx, |workspace, _| workspace.project().clone()) else {
+            return Task::ready(());
+        };
+        let saves: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                let editor = self.open_editor_for(path, cx)?;
+                let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+                buffer
+                    .read(cx)
+                    .is_dirty()
+                    .then(|| project.update(cx, |project, cx| project.save_buffer(buffer, cx)))
+            })
+            .collect();
+        cx.spawn(async move |_, _| {
+            for save in saves {
+                save.await.log_err();
+            }
         })
     }
 

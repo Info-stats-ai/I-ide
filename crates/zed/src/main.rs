@@ -1150,7 +1150,27 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 });
             }
             OpenRequestKind::JoinCollabSession { session_id } => {
+                let open_paths = request.open_paths;
+                let base_open_options = zed::open_options_for_request(
+                    request.open_behavior,
+                    &workspace::SerializedWorkspaceLocation::Local,
+                    cx,
+                );
                 cx.spawn(async move |cx| {
+                    // `i-ide <folder> <invite>` should join in that folder's window.
+                    if !open_paths.is_empty() {
+                        let paths_with_position =
+                            derive_paths_with_position(app_state.fs.as_ref(), open_paths).await;
+                        open_paths_with_positions(
+                            &paths_with_position,
+                            &[],
+                            false,
+                            app_state.clone(),
+                            base_open_options,
+                            cx,
+                        )
+                        .await?;
+                    }
                     let workspace =
                         workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?;
                     workspace.update(cx, |_, window, cx| {
