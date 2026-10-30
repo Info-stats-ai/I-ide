@@ -2349,6 +2349,7 @@ dependencies = [
  "base64 0.22.1",
  "buffer_diff",
  "clock",
+ "db",
  "editor",
  "fs",
  "futures 0.3.34",
@@ -2375,6 +2376,7 @@ dependencies = [
  "workspace",
  "zed-reqwest",
  "zed_actions",
+ "zed_credentials_provider",
 ]
 
 [[package]]

@@ -130,6 +130,10 @@ fn dev_auth_from_env() -> Option<AuthState> {
     Some(AuthState::LoggedIn { token, user_id })
 }
 
+fn last_session_key(user_id: &str) -> String {
+    format!("blueprint_last_session:{user_id}")
+}
+
 /// Whether "I" currently runs single-user (collaboration dormant) or
 /// multi-user (login, peers, shared blueprint).
 #[derive(Copy, Clone, Debug, settings::RegisterSetting)]
@@ -897,11 +901,13 @@ pub struct BlueprintPanel {
     planning_error: Option<String>,
     // Agent-panel edits already offered for syncing, so each is offered once.
     reminded_agent_paths: HashSet<String>,
+    expanded_tasks: HashSet<String>,
     last_sent_claims: Vec<(String, file_claims::LocalAgent)>,
     team_claims: Vec<WireClaim>,
     conversation_list: gpui::ListState,
     oldest_chat_id: Option<i64>,
     _workspace_subscription: Subscription,
+    _model_registry_subscription: Subscription,
 }
 
 /// The one session form showing, if any — each opens from the session menu
@@ -982,6 +988,23 @@ impl BlueprintPanel {
                 editor
             });
 
+            // A provider that finishes signing in after the panel opened
+            // (e.g. an API key pasted into settings) may offer a better
+            // model than the one picked at startup.
+            let model_registry_subscription = cx.subscribe(
+                &LanguageModelRegistry::global(cx),
+                |_, _, event: &language_model::Event, cx| {
+                    if matches!(
+                        event,
+                        language_model::Event::ProviderStateChanged(_)
+                            | language_model::Event::AddedProvider(_)
+                            | language_model::Event::DefaultModelChanged
+                    ) {
+                        choose_default_model(cx);
+                        cx.notify();
+                    }
+                },
+            );
             let workspace_subscription = cx.subscribe_in(
                 &workspace_entity,
                 window,
@@ -1091,14 +1114,19 @@ impl BlueprintPanel {
                 send_to_ai: false,
                 planning_error: None,
                 reminded_agent_paths: HashSet::default(),
+                expanded_tasks: HashSet::default(),
                 last_sent_claims: Vec::new(),
                 team_claims: Vec::new(),
                 oldest_chat_id: None,
                 conversation_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(1024.)),
                 _workspace_subscription: workspace_subscription,
+                _model_registry_subscription: model_registry_subscription,
             };
             if let Some(auth) = dev_auth_from_env() {
                 panel.set_auth(auth, cx);
+            }
+            if CollabModeSetting::is_multi_user(cx) {
+                panel.restore_previous_session(window, cx);
             }
             // The model picker only lists providers that have authenticated,
             // which otherwise only happens once the Agent panel initializes —
@@ -1140,6 +1168,13 @@ impl BlueprintPanel {
         let index = self.conversation.len();
         self.conversation.push(entry);
         self.conversation_list.splice(index..index, 1);
+    }
+
+    fn remove_conversation_entry(&mut self, index: usize) {
+        if index < self.conversation.len() {
+            self.conversation.remove(index);
+            self.conversation_list.splice(index..index + 1, 0);
+        }
     }
 
     /// Re-measures an entry that changed in place.
@@ -1243,6 +1278,20 @@ impl BlueprintPanel {
                 panel.auth_task = None;
                 match result {
                     Ok(AuthResult { token, user_id }) => {
+                        let credentials_provider = zed_credentials_provider::global(cx);
+                        let stored_token = token.clone();
+                        let stored_user_id = user_id.clone();
+                        cx.spawn(async move |_, cx| {
+                            credentials_provider
+                                .write_credentials(
+                                    &blueprint_http_base_url(),
+                                    &stored_user_id,
+                                    stored_token.as_bytes(),
+                                    cx,
+                                )
+                                .await
+                        })
+                        .detach_and_log_err(cx);
                         panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
                         panel.push_system_message("Logged in.".into(), cx);
                     }
@@ -1262,9 +1311,71 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Disconnected {
             self.disconnect(cx);
         }
+        self.remember_session(None, cx);
+        let credentials_provider = zed_credentials_provider::global(cx);
+        cx.spawn(async move |_, cx| {
+            credentials_provider
+                .delete_credentials(&blueprint_http_base_url(), cx)
+                .await
+        })
+        .detach_and_log_err(cx);
         self.set_auth(AuthState::LoggedOut, cx);
         self.auth_error = None;
         self.push_system_message("Logged out.".into(), cx);
+    }
+
+    /// Which session to rejoin on the next launch; `None` once left.
+    fn remember_session(&self, session_id: Option<String>, cx: &mut Context<Self>) {
+        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
+            return;
+        };
+        let key = last_session_key(user_id);
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        db::write_and_log(cx, move || async move {
+            match session_id {
+                Some(session_id) => kvp.write_kvp(key, session_id).await,
+                None => kvp.delete_kvp(key).await,
+            }
+        });
+    }
+
+    /// Picks up where the last launch left off: signed in, and back in the
+    /// session that was open, so a restart doesn't mean signing in through
+    /// the browser and pasting the session ID again.
+    fn restore_previous_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let credentials_provider = zed_credentials_provider::global(cx);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let signed_in = this.read_with(cx, |panel, _| matches!(panel.auth, AuthState::LoggedIn { .. }))?;
+            if !signed_in {
+                let Some((user_id, token)) = credentials_provider
+                    .read_credentials(&blueprint_http_base_url(), cx)
+                    .await?
+                else {
+                    return anyhow::Ok(());
+                };
+                let token = String::from_utf8(token)?;
+                this.update(cx, |panel, cx| {
+                    panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
+                    cx.notify();
+                })?;
+            }
+            this.update_in(cx, |panel, window, cx| {
+                let AuthState::LoggedIn { user_id, .. } = &panel.auth else {
+                    return;
+                };
+                let last_session = db::kvp::KeyValueStore::global(cx)
+                    .read_kvp(&last_session_key(user_id))
+                    .log_err()
+                    .flatten();
+                if let Some(session_id) = last_session
+                    && panel.connection == ConnectionState::Disconnected
+                {
+                    panel.join_session_by_id(session_id, window, cx);
+                }
+            })?;
+            anyhow::Ok(())
+        });
+        task.detach_and_log_err(cx);
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
@@ -1467,6 +1578,7 @@ impl BlueprintPanel {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
                         panel.current_session_id = Some(session_id.clone().into());
+                        panel.remember_session(Some(session_id.clone()), cx);
                         panel.current_session_name = Some(display_name.into());
                         panel.current_session_goal = display_goal;
                         // Whoever's `create_session` call this is becomes the
@@ -1501,10 +1613,10 @@ impl BlueprintPanel {
         if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
             return;
         }
-        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+        if !matches!(self.auth, AuthState::LoggedIn { .. }) {
             self.push_system_message("Log in before joining a session.".into(), cx);
             return;
-        };
+        }
         let session_id = self
             .join_session_editor
             .read(cx)
@@ -1515,8 +1627,16 @@ impl BlueprintPanel {
             self.push_system_message("Enter a session ID to join.".into(), cx);
             return;
         }
+        self.join_session_by_id(session_id, window, cx);
+    }
 
-
+    fn join_session_by_id(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
+            return;
+        }
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            return;
+        };
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = join_session_request(cx, token.clone(), &session_id).await;
             match result {
@@ -1524,6 +1644,7 @@ impl BlueprintPanel {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
                         panel.current_session_id = Some(session_id.clone().into());
+                        panel.remember_session(Some(session_id.clone()), cx);
                         // Joining (as opposed to creating) a session never
                         // grants ownership — see `create_session`.
                         panel.is_owner = false;
@@ -2400,10 +2521,39 @@ impl BlueprintPanel {
             .into_iter()
             .filter(|path| self.agent_written_paths.contains(path))
             .collect();
+        if paths.is_empty() {
+            return;
+        }
+        // The agent's edits arrive one file at a time; keep a single prompt
+        // for everything still unsynced, moved to the bottom, instead of one
+        // per file.
+        for index in (0..self.conversation.len()).rev() {
+            if let ConversationEntry::UnsyncedAgentFiles { paths: earlier } = &self.conversation[index] {
+                paths.extend(earlier.iter().cloned());
+                self.remove_conversation_entry(index);
+            }
+        }
         paths.sort();
         paths.dedup();
-        if !paths.is_empty() {
-            self.push_conversation(ConversationEntry::UnsyncedAgentFiles { paths }, cx);
+        self.push_conversation(ConversationEntry::UnsyncedAgentFiles { paths }, cx);
+    }
+
+    fn clear_unsynced_prompt(&mut self, path: &str, cx: &mut Context<Self>) {
+        for index in (0..self.conversation.len()).rev() {
+            let ConversationEntry::UnsyncedAgentFiles { paths } = &mut self.conversation[index] else {
+                continue;
+            };
+            if !paths.iter().any(|unsynced| unsynced == path) {
+                continue;
+            }
+            paths.retain(|unsynced| unsynced != path);
+            let nothing_left = paths.is_empty();
+            if nothing_left {
+                self.remove_conversation_entry(index);
+                cx.notify();
+            } else {
+                self.conversation_entry_changed(index, cx);
+            }
         }
     }
 
@@ -2522,6 +2672,7 @@ impl BlueprintPanel {
             );
             return;
         }
+        self.clear_unsynced_prompt(&path, cx);
         // Either this panel's agent or the Agent panel's wrote it.
         // Shared means done with: the file is free for the next agent.
         file_claims::release_local(cx, &path);
@@ -4313,11 +4464,13 @@ impl BlueprintPanel {
                 if self.is_own_sender(&sender) {
                     return;
                 }
-                let display_text = format!("{} opened {}", self.display_name(&sender), path);
+                // Opening a file is presence, shown in the Team tab and the
+                // file tree; a chat line per open would bury the real messages.
                 self.presence.insert(sender.clone(), path);
                 self.presence_activity
                     .insert(sender, std::time::Instant::now());
-                self.push_conversation(ConversationEntry::Incoming(display_text.into()), cx);
+                self.refresh_file_editors(cx);
+                cx.notify();
             }
             Ok(BlueprintMessage::Chat {
                 sender,
@@ -4860,7 +5013,13 @@ impl BlueprintPanel {
                             menu = menu
                                 .entry("Invite by email…", None, action(SessionForm::Invite))
                                 .item(
-                                    ui::ContextMenuEntry::new("Share files…")
+                                    // Members still send single files with the tab's Sync
+                                    // button; say so instead of a bare greyed-out entry.
+                                    ui::ContextMenuEntry::new(if may_share {
+                                        "Share files…"
+                                    } else {
+                                        "Share files… (lead only, use Sync on a file)"
+                                    })
                                         .disabled(!may_share)
                                         .handler(action(SessionForm::Share)),
                                 );
@@ -4873,6 +5032,7 @@ impl BlueprintPanel {
                             menu = menu.separator().entry("Leave session", None, move |window, cx| {
                                 weak_panel
                                     .update(cx, |panel, cx| {
+                                        panel.remember_session(None, cx);
                                         panel.disconnect(cx);
                                         panel.set_solo_placeholder(window, cx);
                                     })
@@ -5216,7 +5376,29 @@ impl BlueprintPanel {
                             .size(LabelSize::XSmall)
                             .color(if is_mine { Color::Accent } else { Color::Muted }),
                     )
-                    .when(!task.detail.is_empty(), |this| this.child(muted_text(task.detail.clone(), cx)))
+                    .when(!task.detail.is_empty(), |this| {
+                        // Planner details run long; a few lines each keeps the
+                        // whole board scannable, and a click shows the rest.
+                        let expanded = self.expanded_tasks.contains(&task.id);
+                        let toggle_id = task.id.clone();
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!("blueprint_task_detail_{}", task.id)))
+                                .cursor_pointer()
+                                .child(muted_text(task.detail.clone(), cx).when(!expanded, |text| text.line_clamp(3)))
+                                .child(
+                                    Label::new(if expanded { "Show less" } else { "Show more" })
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Accent),
+                                )
+                                .on_click(cx.listener(move |panel, _, _window, cx| {
+                                    if !panel.expanded_tasks.remove(&toggle_id) {
+                                        panel.expanded_tasks.insert(toggle_id.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(!task.files.is_empty(), |this| {
                         this.child(Label::new(task.files.join(", ")).size(LabelSize::XSmall).buffer_font(cx))
                     })
@@ -6235,8 +6417,16 @@ fn redact_secrets(text: &str) -> String {
 /// the in-memory default changes; the user's settings are left alone.
 fn choose_default_model(cx: &mut App) {
     let registry = LanguageModelRegistry::global(cx);
-    if registry.read(cx).default_model().is_some() {
-        return;
+    let current = registry.read(cx).default_model();
+    if let Some(current) = &current {
+        // Only a default this function picked may be upgraded; one the user
+        // chose stays.
+        let picked_here = cx
+            .try_global::<AutoChosenDefaultModel>()
+            .is_some_and(|picked| picked.0.is_same_as(current));
+        if !picked_here {
+            return;
+        }
     }
     let models: Vec<LanguageModel> = registry.read(cx).available_models(cx).collect();
     let rank = |model: &LanguageModel| {
@@ -6259,8 +6449,16 @@ fn choose_default_model(cx: &mut App) {
     else {
         return;
     };
+    if current.is_some_and(|current| current.is_same_as(&best)) {
+        return;
+    }
+    cx.set_global(AutoChosenDefaultModel(best.clone()));
     registry.update(cx, |registry, cx| registry.set_default_model(Some(best), cx));
 }
+
+struct AutoChosenDefaultModel(LanguageModel);
+
+impl gpui::Global for AutoChosenDefaultModel {}
 
 /// Whether a message in a session is meant for this user's AI — the AI
 /// target is selected, or the message starts with "@ai" — and the prompt

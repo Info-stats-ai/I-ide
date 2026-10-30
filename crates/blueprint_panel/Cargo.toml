@@ -15,10 +15,11 @@ doctest = false
 [dependencies]
 action_log.workspace = true
 anyhow.workspace = true
+async-tungstenite = { workspace = true, features = ["tokio", "tokio-rustls-manual-roots"] }
 base64.workspace = true
 buffer_diff.workspace = true
-async-tungstenite = { workspace = true, features = ["tokio", "tokio-rustls-manual-roots"] }
 clock.workspace = true
+db.workspace = true
 editor.workspace = true
 fs.workspace = true
 futures.workspace = true
@@ -44,6 +45,7 @@ url.workspace = true
 util.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
+zed_credentials_provider.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
