@@ -303,6 +303,11 @@ enum BlueprintMessage {
         // The server's stored-message id, the cursor for paging back.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<i64>,
+        // Set when the sender's own AI is handling an "@agent" mention (it can
+        // touch their files and run commands; the server's agent can't), so
+        // the server must not also answer it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        local_agent: bool,
     },
     // A model reply produced on this client, shared so the whole session
     // sees one conversation. The server re-broadcasts it as `chat`.
@@ -2054,6 +2059,7 @@ impl BlueprintPanel {
         }
         self.chat_input_editor
             .update(cx, |editor, cx| editor.clear(window, cx));
+        let agent_prompt = agent_mention_prompt(&text);
         // In a session the server echoes the message back to everyone,
         // including us, so it lands in the feed through that path. Solo or
         // between sessions there's no echo, so it goes in directly.
@@ -2066,6 +2072,7 @@ impl BlueprintPanel {
                         text: text.clone(),
                         author: None,
                         id: None,
+                        local_agent: agent_prompt.is_some(),
                     },
                     cx,
                 );
@@ -2075,7 +2082,19 @@ impl BlueprintPanel {
                 self.push_chat_entry(sender, text.clone().into(), cx);
             }
         }
-        let (wants_ai, prompt) = ai_request(&text, self.send_to_ai);
+        if agent_prompt.is_some() && !self.send_to_ai {
+            // Tagging the agent once keeps the conversation with your AI going.
+            self.set_send_to_ai(true, window, cx);
+            self.push_system_message(
+                "Your AI is handling this and your next messages. Switch \"Send to\" back to Team to talk to people only."
+                    .into(),
+                cx,
+            );
+        }
+        let (wants_ai, prompt) = match agent_prompt {
+            Some(prompt) => (true, prompt),
+            None => ai_request(&text, self.send_to_ai),
+        };
         if self.connection == ConnectionState::Connected && !wants_ai {
             return;
         }
@@ -4060,6 +4079,7 @@ impl BlueprintPanel {
                 text: "@agent triage".to_string(),
                 author: None,
                 id: None,
+                local_agent: false,
             },
             cx,
         );
@@ -4740,6 +4760,7 @@ impl BlueprintPanel {
                 text,
                 author,
                 id,
+                ..
             }) => {
                 if self.oldest_chat_id.is_none() {
                     self.oldest_chat_id = id;
@@ -6907,6 +6928,35 @@ fn ai_request(text: &str, send_to_ai: bool) -> (bool, String) {
     (send_to_ai, text.to_string())
 }
 
+/// The prompt for your own AI when a message tags "@agent" for general work.
+/// "@agent blueprint" and "@agent triage" stay with the server, whose agent
+/// owns the shared reference; its plain mentions can't read files or run
+/// commands, but your AI can.
+fn agent_mention_prompt(text: &str) -> Option<String> {
+    const CONTINUE: &str = "Carry on with what the team just discussed: do what was agreed or asked in the latest messages.";
+    let lowered = text.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(found) = lowered[search_from..].find("@agent") {
+        let start = search_from + found;
+        let end = start + "@agent".len();
+        search_from = end;
+        let before_ok = lowered[..start].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = lowered[end..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let rest = lowered[end..].trim_start_matches([',', ':', ' ']);
+        if rest.starts_with("blueprint") || rest.starts_with("triage") {
+            return None;
+        }
+        let prompt = format!("{} {}", &text[..start], &text[end..]);
+        let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prompt = prompt.trim_matches([',', ':']).trim().to_string();
+        return Some(if prompt.is_empty() { CONTINUE.to_string() } else { prompt });
+    }
+    None
+}
+
 /// A one-line nudge when the message doesn't fit the chosen mode — free,
 /// no model call. Ask and Plan never change files; Agent does.
 fn suggest_mode(text: &str, mode: ChatMode) -> Option<&'static str> {
@@ -8112,6 +8162,24 @@ mod tests {
         assert_eq!(ai_request("@ai add tests", false), (true, "add tests".to_string()));
         assert_eq!(ai_request("  @AI: explain sync", false), (true, "explain sync".to_string()));
         assert_eq!(ai_request("@aiden can you look", false), (false, "@aiden can you look".to_string()));
+    }
+
+    #[test]
+    fn agent_mention_goes_to_your_own_ai_except_server_commands() {
+        assert_eq!(
+            agent_mention_prompt("first scrape these folders @agent").as_deref(),
+            Some("first scrape these folders")
+        );
+        assert_eq!(
+            agent_mention_prompt("@agent, let's build it").as_deref(),
+            Some("let's build it")
+        );
+        assert!(agent_mention_prompt("@agent").unwrap().starts_with("Carry on"));
+        assert_eq!(agent_mention_prompt("@agent blueprint"), None);
+        assert_eq!(agent_mention_prompt("please @AGENT triage now"), None);
+        assert_eq!(agent_mention_prompt("hi team"), None);
+        assert_eq!(agent_mention_prompt("@agentic stuff"), None);
+        assert_eq!(agent_mention_prompt("email@agent.com"), None);
     }
 
     #[test]
