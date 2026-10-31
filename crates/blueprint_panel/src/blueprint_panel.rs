@@ -6446,10 +6446,13 @@ impl BlueprintPanel {
             ))
             .when(self.local_usage_tokens > 0, |this| {
                 this.child(
-                    Label::new(format!(
-                        "Your key: {} tokens · ${:.4}",
-                        self.local_usage_tokens, self.local_usage_cost_usd
-                    ))
+                    // Zero after real tokens means the provider gave no price
+                    // for the model, not that it was free.
+                    Label::new(if self.local_usage_cost_usd > 0.0 {
+                        format!("Your key: {} tokens · ${:.4}", self.local_usage_tokens, self.local_usage_cost_usd)
+                    } else {
+                        format!("Your key: {} tokens (no price reported for this model)", self.local_usage_tokens)
+                    })
                     .color(Color::Muted),
                 )
             })
