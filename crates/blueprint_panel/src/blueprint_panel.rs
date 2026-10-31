@@ -863,6 +863,9 @@ pub struct BlueprintPanel {
     sharing_preview: Option<u16>,
     // Teammates' shared apps, in the order they started sharing.
     team_previews: Vec<TeamPreview>,
+    // The week's conflicts-avoided numbers, fetched when the Team tab opens.
+    weekly: Option<WeeklySummary>,
+    weekly_task: Option<Task<()>>,
     invite_email_editor: Entity<Editor>,
     chat_input_editor: Entity<Editor>,
     conversation: Vec<ConversationEntry>,
@@ -1036,6 +1039,56 @@ enum SessionForm {
     Preview,
 }
 
+/// Mirrors `blueprint-server`'s `stats::Summary`.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct WeeklySummary {
+    days: i64,
+    conflicts_caught: i64,
+    divergences: i64,
+    lane_warnings: i64,
+    agent_collisions: i64,
+    live_merges: i64,
+    #[serde(default)]
+    by_day: Vec<WeeklyDay>,
+    #[serde(default)]
+    sessions: Vec<WeeklySession>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct WeeklyDay {
+    #[allow(dead_code)]
+    day: String,
+    count: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct WeeklySession {
+    name: String,
+    count: i64,
+}
+
+/// "1 conflict", "3 conflicts".
+fn count_of(count: i64, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+/// One line a lead can paste into a status update.
+fn weekly_summary_text(summary: &WeeklySummary) -> String {
+    let mut text = format!(
+        "Last {} days in I: {} caught before they landed ({}, {} from the shared reference, {}), and {} merged live with nothing overwritten.",
+        summary.days,
+        count_of(summary.conflicts_caught, "conflict", "conflicts"),
+        count_of(summary.agent_collisions, "agent collision", "agent collisions"),
+        count_of(summary.divergences, "divergence", "divergences"),
+        count_of(summary.lane_warnings, "out-of-lane edit", "out-of-lane edits"),
+        count_of(summary.live_merges, "concurrent edit", "concurrent edits"),
+    );
+    if let Some(top) = summary.sessions.first() {
+        text.push_str(&format!(" Most active: {} ({}).", top.name, top.count));
+    }
+    text
+}
+
 /// A teammate's app shared as a live preview through the server.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 struct TeamPreview {
@@ -1185,6 +1238,8 @@ impl BlueprintPanel {
                 preview_port_editor,
                 sharing_preview: None,
                 team_previews: Vec::new(),
+                weekly: None,
+                weekly_task: None,
                 invite_email_editor,
                 chat_input_editor,
                 conversation: Vec::new(),
@@ -5865,8 +5920,11 @@ impl BlueprintPanel {
             Button::new(id, label)
                 .label_size(LabelSize::Small)
                 .toggle_state(self.session_tab == tab)
-                .on_click(cx.listener(move |panel, _, _window, cx| {
+                .on_click(cx.listener(move |panel, _, window, cx| {
                     panel.session_tab = tab;
+                    if tab == SessionTab::Team {
+                        panel.refresh_weekly(window, cx);
+                    }
                     cx.notify();
                 }))
         };
@@ -6064,6 +6122,7 @@ impl BlueprintPanel {
             .size_full()
             .overflow_y_scroll()
             .child(self.render_presence_and_metrics(cx))
+            .child(self.render_weekly(cx))
             .children(self.render_pending_plan(cx))
             .child(self.render_session_changes(cx))
             .when(!self.digest.is_empty(), |this| {
@@ -6084,6 +6143,109 @@ impl BlueprintPanel {
             })
             .child(self.render_tracked_files(cx))
             .child(self.render_blueprint_section(window, cx))
+    }
+
+    fn refresh_weekly(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            return;
+        };
+        self.weekly_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let summary = blueprint_request::<WeeklySummary>(
+                cx,
+                reqwest::Method::GET,
+                "/metrics/weekly?days=7".to_string(),
+                Some(token),
+                None,
+            )
+            .await;
+            this.update(cx, |panel, cx| {
+                match summary {
+                    Ok(summary) => panel.weekly = Some(summary),
+                    Err(error) => log::warn!("I-mode: weekly stats unavailable: {error}"),
+                }
+                panel.weekly_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// The week's "conflicts avoided" numbers across this user's sessions,
+    /// with a one-line summary to paste into a report.
+    fn render_weekly(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let content = match &self.weekly {
+            None => v_flex().child(
+                Label::new(if self.weekly_task.is_some() { "Loading…" } else { "No numbers yet." })
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            ),
+            Some(summary) => {
+                let peak = summary.by_day.iter().map(|day| day.count).max().unwrap_or(0).max(1);
+                let summary_text = weekly_summary_text(summary);
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_baseline()
+                            .child(Label::new(summary.conflicts_caught.to_string()).size(LabelSize::Large))
+                            .child(
+                                Label::new(if summary.conflicts_caught == 1 { "conflict caught" } else { "conflicts caught" })
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "{} · {} · {} · {}",
+                            count_of(summary.agent_collisions, "agent collision", "agent collisions"),
+                            count_of(summary.divergences, "divergence", "divergences"),
+                            count_of(summary.lane_warnings, "lane warning", "lane warnings"),
+                            count_of(summary.live_merges, "live merge", "live merges"),
+                        ))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .child(
+                        h_flex()
+                            .h(gpui::px(28.))
+                            .gap_1()
+                            .items_end()
+                            .children(summary.by_day.iter().map(|day| {
+                                let height = 2.0 + 26.0 * day.count as f32 / peak as f32;
+                                div()
+                                    .w(gpui::px(14.))
+                                    .h(gpui::px(height))
+                                    .rounded_sm()
+                                    .bg(if day.count > 0 { colors.text_accent } else { colors.border })
+                            })),
+                    )
+                    .children(summary.sessions.iter().take(3).map(|session| {
+                        Label::new(format!("{} · {}", session.name, session.count))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                    }))
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("blueprint_copy_weekly", "Copy summary")
+                                .label_size(LabelSize::Small)
+                                .start_icon(Icon::new(IconName::Copy))
+                                .on_click(move |_, _window, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(summary_text.clone()));
+                                }),
+                        ),
+                    )
+            }
+        };
+        v_flex()
+            .id("blueprint_weekly")
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(Label::new("This week").color(Color::Muted))
+            .child(content)
     }
 
     /// Every file changed this session, by anyone, with who changed it —
@@ -6249,6 +6411,7 @@ impl BlueprintPanel {
                 self.metrics.merges_applied > 0
                     || self.metrics.divergences_caught > 0
                     || self.metrics.lane_warnings > 0
+                    || self.metrics.agent_collisions > 0
                     || self.metrics.estimated_cost_usd > 0.0,
                 |this| this.child(
                 // `flex_wrap` because the panel's default width (320px, see
@@ -6265,6 +6428,10 @@ impl BlueprintPanel {
                     )
                     .child(
                         Label::new(format!("Lane warnings: {}", self.metrics.lane_warnings))
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(format!("Agent collisions: {}", self.metrics.agent_collisions))
                             .color(Color::Muted),
                     )
                     .child(
@@ -8607,6 +8774,32 @@ mod tests {
         assert_eq!(ai_request("@ai add tests", false), (true, "add tests".to_string()));
         assert_eq!(ai_request("  @AI: explain sync", false), (true, "explain sync".to_string()));
         assert_eq!(ai_request("@aiden can you look", false), (false, "@aiden can you look".to_string()));
+    }
+
+    #[test]
+    fn the_weekly_summary_reads_as_one_report_line() {
+        let summary = WeeklySummary {
+            days: 7,
+            conflicts_caught: 5,
+            divergences: 3,
+            lane_warnings: 0,
+            agent_collisions: 2,
+            live_merges: 40,
+            by_day: Vec::new(),
+            sessions: vec![WeeklySession { name: "Tiny Tasks".into(), count: 5 }],
+        };
+        assert_eq!(
+            weekly_summary_text(&summary),
+            "Last 7 days in I: 5 conflicts caught before they landed (2 agent collisions, 3 divergences from the shared reference, 0 out-of-lane edits), and 40 concurrent edits merged live with nothing overwritten. Most active: Tiny Tasks (5)."
+        );
+        let single = WeeklySummary {
+            days: 7,
+            conflicts_caught: 1,
+            agent_collisions: 1,
+            live_merges: 1,
+            ..WeeklySummary::default()
+        };
+        assert!(weekly_summary_text(&single).starts_with("Last 7 days in I: 1 conflict caught before they landed (1 agent collision,"));
     }
 
     #[test]
