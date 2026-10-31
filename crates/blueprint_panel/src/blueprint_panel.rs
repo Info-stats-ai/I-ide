@@ -5095,7 +5095,7 @@ impl BlueprintPanel {
                     None => "An agent".to_string(),
                 };
                 let what = if symbols.is_empty() {
-                    path.clone()
+                    path
                 } else {
                     let names: Vec<String> = symbols.iter().map(|symbol| format!("`{symbol}`")).collect();
                     format!("{} in {path}", names.join(", "))
@@ -7029,7 +7029,7 @@ impl BlueprintPanel {
             .selected_model
             .as_ref()
             .map(|model| model.provider_id.clone())
-            .or_else(|| registry.default_model().map(|model| model.provider_id.clone()))
+            .or_else(|| registry.default_model().map(|model| model.provider_id))
             .and_then(|provider_id| registry.provider(&provider_id))
             .map(|provider| provider.icon());
 
