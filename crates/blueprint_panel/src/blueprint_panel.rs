@@ -498,6 +498,9 @@ enum ServerNotice {
         has_leader: bool,
         #[serde(default)]
         leader_id: Option<String>,
+        // Who created the session, whether or not it has a leader.
+        #[serde(default)]
+        owner_id: Option<String>,
         // The session's name, from the server's own record — the only way
         // a *joiner* (as opposed to whoever created it) learns the name at
         // all, since the create/join HTTP responses don't carry it back to
@@ -512,6 +515,8 @@ enum ServerNotice {
         peer_names: HashMap<String, String>,
         #[serde(default)]
         previews: Vec<TeamPreview>,
+        #[serde(default)]
+        github_repo: Option<String>,
         #[serde(default)]
         has_more_history: bool,
         #[serde(default)]
@@ -563,6 +568,11 @@ enum ServerNotice {
     },
     PeerLeft {
         user_id: String,
+    },
+    // The session's linked GitHub repo changed (`None`: unlinked).
+    GithubRepo {
+        #[serde(default)]
+        repo: Option<String>,
     },
     // Someone started (port and token set) or stopped sharing their app.
     Preview {
@@ -859,6 +869,9 @@ pub struct BlueprintPanel {
     session_goal_editor: Entity<Editor>,
     share_scope_editor: Entity<Editor>,
     preview_port_editor: Entity<Editor>,
+    github_repo_editor: Entity<Editor>,
+    // The GitHub repo ("owner/name") this session is linked to, if any.
+    github_repo: Option<String>,
     // The localhost port this user is sharing as a live preview, if any.
     sharing_preview: Option<u16>,
     // Teammates' shared apps, in the order they started sharing.
@@ -1037,6 +1050,7 @@ enum SessionForm {
     Invite,
     Share,
     Preview,
+    GithubRepo,
 }
 
 /// Mirrors `blueprint-server`'s `stats::Summary`.
@@ -1158,6 +1172,12 @@ impl BlueprintPanel {
                 editor
             });
 
+            let github_repo_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("owner/name, e.g. acme/web", window, cx);
+                editor
+            });
+
             let invite_email_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("Invite by email…", window, cx);
@@ -1236,6 +1256,8 @@ impl BlueprintPanel {
                 session_goal_editor,
                 share_scope_editor,
                 preview_port_editor,
+                github_repo_editor,
+                github_repo: None,
                 sharing_preview: None,
                 team_previews: Vec::new(),
                 weekly: None,
@@ -1653,6 +1675,7 @@ impl BlueprintPanel {
         self.metrics = SessionMetrics::default();
         // The server ends shares when their sharer leaves.
         self.sharing_preview = None;
+        self.github_repo = None;
         self.team_previews.clear();
         self.pending_plan = None;
         self.peer_count = 0;
@@ -2071,6 +2094,41 @@ impl BlueprintPanel {
                 panel.push_system_message(message.into(), cx);
             })
             .log_err();
+        });
+        task.detach();
+    }
+
+    /// Links the session to a GitHub repo so the I GitHub App comments on its
+    /// pull requests. Empty unlinks it.
+    fn link_github_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (AuthState::LoggedIn { token, .. }, Some(session_id)) =
+            (self.auth.clone(), self.current_session_id.clone().map(|id| id.to_string()))
+        else {
+            return;
+        };
+        let repo = self.github_repo_editor.read(cx).text(cx).trim().to_string();
+        self.session_form = None;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            #[derive(Deserialize)]
+            struct LinkResponse {
+                repo: Option<String>,
+            }
+            let result: anyhow::Result<LinkResponse> = blueprint_request(
+                cx,
+                reqwest::Method::PUT,
+                format!("/sessions/{session_id}/github"),
+                Some(token),
+                Some(serde_json::json!({ "repo": repo })),
+            )
+            .await;
+            let message = match result {
+                Ok(LinkResponse { repo: Some(repo) }) => format!(
+                    "Linked {repo}. With the I GitHub App installed there, its pull requests get this session's numbers."
+                ),
+                Ok(LinkResponse { repo: None }) => "Unlinked the GitHub repo.".to_string(),
+                Err(error) => format!("Couldn't link the repo: {error}"),
+            };
+            this.update(cx, |panel, cx| panel.push_system_message(message.into(), cx)).log_err();
         });
         task.detach();
     }
@@ -4666,8 +4724,11 @@ impl BlueprintPanel {
                     agent_activity,
                     claims,
                     previews,
+                    github_repo,
+                    owner_id,
                 } => {
                     self.peer_names.extend(peer_names);
+                    self.github_repo = github_repo;
                     self.team_previews = previews
                         .into_iter()
                         .filter(|preview| !self.is_own_sender(&preview.user_id))
@@ -4687,6 +4748,12 @@ impl BlueprintPanel {
                     self.apply_team_claims(claims, cx);
                     self.has_leader = has_leader;
                     self.leader_id = leader_id;
+                    // The server's record is the authority: this is how the
+                    // owner keeps owner controls after a restart or on another
+                    // machine, not only in the window that created the session.
+                    if let Some(owner_id) = owner_id {
+                        self.is_owner = self.is_own_sender(&owner_id);
+                    }
                     // Authoritative from the server, so these also correct
                     // a creator's own locally-typed values if they drifted,
                     // not just fill them in for joiners.
@@ -4740,6 +4807,10 @@ impl BlueprintPanel {
                     } else {
                         cx.notify();
                     }
+                }
+                ServerNotice::GithubRepo { repo } => {
+                    self.github_repo = repo;
+                    cx.notify();
                 }
                 ServerNotice::Preview { user_id, port, token } => {
                     self.apply_preview_notice(user_id, port.zip(token), cx);
@@ -5565,6 +5636,7 @@ impl BlueprintPanel {
             SessionForm::Invite => &self.invite_email_editor,
             SessionForm::Share => &self.share_scope_editor,
             SessionForm::Preview => &self.preview_port_editor,
+            SessionForm::GithubRepo => &self.github_repo_editor,
         };
         window.focus(&editor.focus_handle(cx), cx);
         cx.notify();
@@ -5580,6 +5652,8 @@ impl BlueprintPanel {
         let session_id = self.current_session_id.clone();
         let may_share = self.may_share_files();
         let sharing_preview = self.sharing_preview;
+        let is_owner = self.is_owner;
+        let github_repo = self.github_repo.clone();
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
@@ -5590,6 +5664,7 @@ impl BlueprintPanel {
             .menu(move |window, cx| {
                 let weak_panel = weak_panel.clone();
                 let session_id = session_id.clone();
+                let github_repo = github_repo.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
                     let action = |form: SessionForm| {
                         let weak_panel = weak_panel.clone();
@@ -5633,6 +5708,16 @@ impl BlueprintPanel {
                             } else {
                                 menu.entry("Share running app…", None, action(SessionForm::Preview))
                             };
+                            if is_owner {
+                                menu = menu.entry(
+                                    match &github_repo {
+                                        Some(repo) => format!("GitHub repo: {repo}…"),
+                                        None => "Link GitHub repo…".to_string(),
+                                    },
+                                    None,
+                                    action(SessionForm::GithubRepo),
+                                );
+                            }
                             if let Some(session_id) = session_id.clone() {
                                 menu = menu.entry("Copy invite link", None, move |_window, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(invite_link(&session_id)));
@@ -5795,6 +5880,25 @@ impl BlueprintPanel {
                             .style(ButtonStyle::Filled)
                             .on_click(cx.listener(|panel, _, _window, cx| {
                                 panel.start_preview_share(cx);
+                            })),
+                    ),
+                ),
+            SessionForm::GithubRepo => v_flex()
+                .gap_2()
+                .child(Label::new("GitHub repo").size(LabelSize::Small).color(Color::Muted))
+                .child(muted_text(
+                    "Pull requests in this repo get a comment with this session's numbers, once the I GitHub \
+                     App is installed on it. Leave blank to unlink.",
+                    cx,
+                ))
+                .child(field(&self.github_repo_editor))
+                .child(
+                    h_flex().gap_1().justify_end().child(cancel).child(
+                        Button::new("blueprint_link_github", "Save")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.link_github_repo(window, cx);
                             })),
                     ),
                 ),
