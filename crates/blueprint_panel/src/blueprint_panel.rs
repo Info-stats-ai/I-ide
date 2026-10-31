@@ -323,6 +323,16 @@ enum BlueprintMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_id: Option<String>,
     },
+    // Share (or stop sharing) the app on this user's localhost:<port>.
+    PreviewStart { port: u16 },
+    PreviewStop,
+    // The answer to a `preview_request`, body base64-encoded.
+    PreviewResponse {
+        id: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    },
     // `origin` says why: "share" (seeding files, not a change), "agent" (an
     // AI agent wrote it), or a human edit.
     FileSave {
@@ -501,6 +511,8 @@ enum ServerNotice {
         #[serde(default)]
         peer_names: HashMap<String, String>,
         #[serde(default)]
+        previews: Vec<TeamPreview>,
+        #[serde(default)]
         has_more_history: bool,
         #[serde(default)]
         digest: String,
@@ -551,6 +563,24 @@ enum ServerNotice {
     },
     PeerLeft {
         user_id: String,
+    },
+    // Someone started (port and token set) or stopped sharing their app.
+    Preview {
+        user_id: String,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        token: Option<String>,
+    },
+    // A teammate opened this user's shared app; fetch it from localhost.
+    PreviewRequest {
+        id: u64,
+        method: String,
+        path: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        body: String,
     },
     // Reply to a `BufferJoin` request: the replica id this client should
     // merge under, and the buffer's current text to seed a local copy from.
@@ -828,6 +858,11 @@ pub struct BlueprintPanel {
     session_name_editor: Entity<Editor>,
     session_goal_editor: Entity<Editor>,
     share_scope_editor: Entity<Editor>,
+    preview_port_editor: Entity<Editor>,
+    // The localhost port this user is sharing as a live preview, if any.
+    sharing_preview: Option<u16>,
+    // Teammates' shared apps, in the order they started sharing.
+    team_previews: Vec<TeamPreview>,
     invite_email_editor: Entity<Editor>,
     chat_input_editor: Entity<Editor>,
     conversation: Vec<ConversationEntry>,
@@ -998,6 +1033,15 @@ enum SessionForm {
     Join,
     Invite,
     Share,
+    Preview,
+}
+
+/// A teammate's app shared as a live preview through the server.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+struct TeamPreview {
+    user_id: String,
+    port: u16,
+    token: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1052,6 +1096,12 @@ impl BlueprintPanel {
             let share_scope_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("Folder to share… (blank = entire codebase)", window, cx);
+                editor
+            });
+
+            let preview_port_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Port your app runs on, e.g. 3000", window, cx);
                 editor
             });
 
@@ -1132,6 +1182,9 @@ impl BlueprintPanel {
                 session_name_editor,
                 session_goal_editor,
                 share_scope_editor,
+                preview_port_editor,
+                sharing_preview: None,
+                team_previews: Vec::new(),
                 invite_email_editor,
                 chat_input_editor,
                 conversation: Vec::new(),
@@ -1543,6 +1596,9 @@ impl BlueprintPanel {
         self.has_leader = true;
         self.leader_id = None;
         self.metrics = SessionMetrics::default();
+        // The server ends shares when their sharer leaves.
+        self.sharing_preview = None;
+        self.team_previews.clear();
         self.pending_plan = None;
         self.peer_count = 0;
         self.connected_peers.clear();
@@ -2138,6 +2194,80 @@ impl BlueprintPanel {
         self.chat_input_editor
             .update(cx, |editor, cx| editor.set_placeholder_text(placeholder, window, cx));
         cx.notify();
+    }
+
+    fn start_preview_share(&mut self, cx: &mut Context<Self>) {
+        let text = self.preview_port_editor.read(cx).text(cx);
+        let Some(port) = text.trim().parse::<u16>().ok().filter(|port| *port > 0) else {
+            self.push_system_message("Enter the port your app runs on, e.g. 3000.".into(), cx);
+            return;
+        };
+        self.session_form = None;
+        self.send_wire_message(BlueprintMessage::PreviewStart { port }, cx);
+    }
+
+    fn stop_preview_share(&mut self, cx: &mut Context<Self>) {
+        self.send_wire_message(BlueprintMessage::PreviewStop, cx);
+    }
+
+    /// `share` is the port and token when `user_id` started sharing, `None`
+    /// when they stopped.
+    fn apply_preview_notice(&mut self, user_id: String, share: Option<(u16, String)>, cx: &mut Context<Self>) {
+        if self.is_own_sender(&user_id) {
+            let message = match share {
+                Some((port, _)) => format!(
+                    "Sharing your app on localhost:{port} with the session. Keep it running; stop from the session menu."
+                ),
+                None => "Stopped sharing your app.".to_string(),
+            };
+            self.sharing_preview = share.map(|(port, _)| port);
+            self.push_system_message(message.into(), cx);
+            return;
+        }
+        let name = self.display_name(&user_id);
+        self.team_previews.retain(|preview| preview.user_id != user_id);
+        let message = match share {
+            Some((port, token)) => {
+                self.team_previews.push(TeamPreview { user_id, port, token });
+                format!("{name} is sharing their running app (port {port}). Open it from the session header.")
+            }
+            None => format!("{name} stopped sharing their app."),
+        };
+        self.push_system_message(message.into(), cx);
+    }
+
+    fn open_team_preview(&self, token: &str, cx: &mut Context<Self>) {
+        cx.open_url(&format!("{}/preview/{token}/", blueprint_http_base_url()));
+    }
+
+    /// A teammate opened the app this user shares: fetch the request from
+    /// localhost and send the answer back through the server.
+    fn answer_preview_request(
+        &mut self,
+        id: u64,
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(port), Some(outgoing)) = (self.sharing_preview, self.outgoing.clone()) else {
+            return;
+        };
+        let request = LocalPreviewRequest { method, path, headers, body };
+        Tokio::spawn(cx, async move {
+            let reply = fetch_local_preview(port, request).await;
+            let message = BlueprintMessage::PreviewResponse {
+                id,
+                status: reply.status,
+                headers: reply.headers,
+                body: reply.body,
+            };
+            if let Ok(payload) = serde_json::to_string(&message) {
+                outgoing.unbounded_send(payload).ok();
+            }
+        })
+        .detach();
     }
 
     /// Who "you" are in the feed: the signed-in user id when there is one,
@@ -4480,8 +4610,13 @@ impl BlueprintPanel {
                     changes,
                     agent_activity,
                     claims,
+                    previews,
                 } => {
                     self.peer_names.extend(peer_names);
+                    self.team_previews = previews
+                        .into_iter()
+                        .filter(|preview| !self.is_own_sender(&preview.user_id))
+                        .collect();
                     if std::mem::take(&mut self.rejoining) {
                         // The snapshot carries the history again; replace the
                         // feed rather than repeating it.
@@ -4550,6 +4685,18 @@ impl BlueprintPanel {
                     } else {
                         cx.notify();
                     }
+                }
+                ServerNotice::Preview { user_id, port, token } => {
+                    self.apply_preview_notice(user_id, port.zip(token), cx);
+                }
+                ServerNotice::PreviewRequest {
+                    id,
+                    method,
+                    path,
+                    headers,
+                    body,
+                } => {
+                    self.answer_preview_request(id, method, path, headers, body, cx);
                 }
                 ServerNotice::PeerLeft { user_id } => {
                     self.presence.remove(&user_id);
@@ -4838,6 +4985,9 @@ impl BlueprintPanel {
             // acknowledgements (handled above, as `ServerNotice` variants, or
             // not at all), never by echoing this exact outbound shape back.
             Ok(BlueprintMessage::FileSave { .. })
+            | Ok(BlueprintMessage::PreviewStart { .. })
+            | Ok(BlueprintMessage::PreviewStop)
+            | Ok(BlueprintMessage::PreviewResponse { .. })
             | Ok(BlueprintMessage::AiReply { .. })
             | Ok(BlueprintMessage::BufferJoin { .. })
             | Ok(BlueprintMessage::BufferOp { .. })
@@ -5359,6 +5509,7 @@ impl BlueprintPanel {
             SessionForm::Join => &self.join_session_editor,
             SessionForm::Invite => &self.invite_email_editor,
             SessionForm::Share => &self.share_scope_editor,
+            SessionForm::Preview => &self.preview_port_editor,
         };
         window.focus(&editor.focus_handle(cx), cx);
         cx.notify();
@@ -5373,6 +5524,7 @@ impl BlueprintPanel {
         let connection = self.connection;
         let session_id = self.current_session_id.clone();
         let may_share = self.may_share_files();
+        let sharing_preview = self.sharing_preview;
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
@@ -5418,6 +5570,14 @@ impl BlueprintPanel {
                                         .disabled(!may_share)
                                         .handler(action(SessionForm::Share)),
                                 );
+                            menu = if let Some(port) = sharing_preview {
+                                let weak_panel = weak_panel.clone();
+                                menu.entry(format!("Stop sharing app (port {port})"), None, move |_window, cx| {
+                                    weak_panel.update(cx, |panel, cx| panel.stop_preview_share(cx)).ok();
+                                })
+                            } else {
+                                menu.entry("Share running app…", None, action(SessionForm::Preview))
+                            };
                             if let Some(session_id) = session_id.clone() {
                                 menu = menu.entry("Copy invite link", None, move |_window, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(invite_link(&session_id)));
@@ -5564,6 +5724,25 @@ impl BlueprintPanel {
                             })),
                     ),
                 ),
+            SessionForm::Preview => v_flex()
+                .gap_2()
+                .child(Label::new("Share running app").size(LabelSize::Small).color(Color::Muted))
+                .child(muted_text(
+                    "Teammates in this session get a private link to the app on your localhost. \
+                     It stops when you stop sharing or leave.",
+                    cx,
+                ))
+                .child(field(&self.preview_port_editor))
+                .child(
+                    h_flex().gap_1().justify_end().child(cancel).child(
+                        Button::new("blueprint_share_preview", "Share")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|panel, _, _window, cx| {
+                                panel.start_preview_share(cx);
+                            })),
+                    ),
+                ),
         };
         form_body.into_any_element()
     }
@@ -5599,7 +5778,35 @@ impl BlueprintPanel {
         if form.is_none() && title_row.is_none() {
             return None;
         }
-        Some(v_flex().gap_2().children(title_row).children(form).into_any_element())
+        let previews = (self.connection == ConnectionState::Connected && !self.team_previews.is_empty()).then(|| {
+            v_flex().gap_1().children(self.team_previews.iter().map(|preview| {
+                let token = preview.token.clone();
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(IconName::Screen).size(IconSize::Small).color(Color::Accent))
+                    .child(
+                        Label::new(format!("{}'s app · port {}", self.display_name(&preview.user_id), preview.port))
+                            .size(LabelSize::Small),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new(SharedString::from(format!("blueprint_open_preview_{}", preview.token)), "Open")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(move |panel, _, _window, cx| {
+                                panel.open_team_preview(&token, cx);
+                            })),
+                    )
+            }))
+        });
+        Some(
+            v_flex()
+                .gap_2()
+                .children(title_row)
+                .children(previews)
+                .children(form)
+                .into_any_element(),
+        )
     }
 
     /// Everything shown once the user is authenticated: session controls,
@@ -6991,6 +7198,107 @@ fn ai_request(text: &str, send_to_ai: bool) -> (bool, String) {
     (send_to_ai, text.to_string())
 }
 
+struct LocalPreviewRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    // Base64.
+    body: String,
+}
+
+struct LocalPreviewReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    // Base64.
+    body: String,
+}
+
+const MAX_PREVIEW_RESPONSE_BYTES: usize = 25 * 1024 * 1024;
+
+impl LocalPreviewReply {
+    fn error(status: u16, message: String) -> Self {
+        use base64::Engine as _;
+        Self {
+            status,
+            headers: vec![("content-type".to_string(), "text/plain; charset=utf-8".to_string())],
+            body: base64::engine::general_purpose::STANDARD.encode(message),
+        }
+    }
+}
+
+/// Fetches one shared-preview request from this machine's own app. Only
+/// `localhost:<port>` is ever reached: `path` is appended to that origin.
+async fn fetch_local_preview(port: u16, request: LocalPreviewRequest) -> LocalPreviewReply {
+    use base64::Engine as _;
+    if !request.path.starts_with('/') {
+        return LocalPreviewReply::error(400, "Bad preview path.".to_string());
+    }
+    let origin = format!("http://localhost:{port}");
+    let Ok(client) = reqwest::Client::builder()
+        .redirect_policy(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+    else {
+        return LocalPreviewReply::error(502, "Couldn't start the preview relay.".to_string());
+    };
+    let method = reqwest::Method::from_bytes(request.method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut outgoing = client.request(method, format!("{origin}{}", request.path));
+    for (name, value) in &request.headers {
+        if !matches!(name.as_str(), "host" | "content-length" | "connection") {
+            outgoing = outgoing.header(name.as_str(), value.as_str());
+        }
+    }
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(request.body.as_bytes())
+        .unwrap_or_default();
+    if !body.is_empty() {
+        outgoing = outgoing.body(body);
+    }
+    let response = match outgoing.send().await {
+        Ok(response) => response,
+        Err(_) => {
+            return LocalPreviewReply::error(
+                502,
+                format!("Nothing answered on localhost:{port} on the sharer's machine. Is the app still running?"),
+            );
+        }
+    };
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            let value = value.to_str().ok()?;
+            // Keep redirects on the preview link instead of the sharer's localhost.
+            let value = if name == reqwest::header::LOCATION {
+                local_preview_location(value, port)
+            } else {
+                value.to_string()
+            };
+            Some((name.to_string(), value))
+        })
+        .collect();
+    match response.bytes().await {
+        Ok(bytes) if bytes.len() <= MAX_PREVIEW_RESPONSE_BYTES => LocalPreviewReply {
+            status,
+            headers,
+            body: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        },
+        Ok(_) => LocalPreviewReply::error(502, "That response is too large to share.".to_string()),
+        Err(_) => LocalPreviewReply::error(502, "The app's response was cut off.".to_string()),
+    }
+}
+
+/// A redirect to the sharer's own localhost becomes a path on the preview.
+fn local_preview_location(location: &str, port: u16) -> String {
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if let Some(rest) = location.strip_prefix(&format!("http://{host}:{port}")) {
+            return if rest.is_empty() { "/".to_string() } else { rest.to_string() };
+        }
+    }
+    location.to_string()
+}
+
 /// The definitions (functions, methods, classes…) an edit replacing `old_str`
 /// in `editor` falls in, from the buffer's outline.
 fn definitions_in_editor(editor: &Entity<Editor>, old_str: &str, cx: &App) -> Vec<String> {
@@ -8299,6 +8607,19 @@ mod tests {
         assert_eq!(ai_request("@ai add tests", false), (true, "add tests".to_string()));
         assert_eq!(ai_request("  @AI: explain sync", false), (true, "explain sync".to_string()));
         assert_eq!(ai_request("@aiden can you look", false), (false, "@aiden can you look".to_string()));
+    }
+
+    #[test]
+    fn preview_redirects_stay_on_the_preview() {
+        assert_eq!(local_preview_location("http://localhost:3000/login", 3000), "/login");
+        assert_eq!(local_preview_location("http://127.0.0.1:3000", 3000), "/");
+        assert_eq!(local_preview_location("/dashboard", 3000), "/dashboard");
+        assert_eq!(
+            local_preview_location("https://accounts.example.com/auth", 3000),
+            "https://accounts.example.com/auth"
+        );
+        // Another port on localhost isn't this share.
+        assert_eq!(local_preview_location("http://localhost:4000/x", 3000), "http://localhost:4000/x");
     }
 
     #[test]
