@@ -312,6 +312,17 @@ enum BlueprintMessage {
     // A model reply produced on this client, shared so the whole session
     // sees one conversation. The server re-broadcasts it as `chat`.
     AiReply { label: String, text: String },
+    // This user's agent backed off because a teammate's agent is already
+    // changing the same definitions. Counted and shown to the whole session.
+    AgentCollision {
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        symbols: Vec<String>,
+        holder: String,
+        // Whose agent backed off; filled in by the server on the broadcast.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
+    },
     // `origin` says why: "share" (seeding files, not a change), "agent" (an
     // AI agent wrote it), or a human edit.
     FileSave {
@@ -360,6 +371,10 @@ struct WireClaim {
     holder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user_id: Option<String>,
+    // The definitions being changed, e.g. "TaskStore.complete"; empty means
+    // the whole file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    symbols: Vec<String>,
 }
 
 /// Mirrors `blueprint-server`'s `team::TaskBoard`.
@@ -421,6 +436,9 @@ pub struct SessionMetrics {
     pub merges_applied: u64,
     pub divergences_caught: u64,
     pub lane_warnings: u64,
+    // Times one agent backed off because another was changing the same code.
+    #[serde(default)]
+    pub agent_collisions: u64,
     pub llm_calls: u64,
     pub estimated_cost_usd: f64,
 }
@@ -962,7 +980,7 @@ pub struct BlueprintPanel {
     unsynced_agent_paths: Vec<String>,
     // An invite link's session, joined once signed in.
     pending_invite: Option<String>,
-    last_sent_claims: Vec<(String, file_claims::LocalAgent)>,
+    last_sent_claims: Vec<(String, file_claims::LocalAgent, Vec<String>)>,
     team_claims: Vec<WireClaim>,
     conversation_list: gpui::ListState,
     oldest_chat_id: Option<i64>,
@@ -3136,19 +3154,40 @@ impl BlueprintPanel {
         let (_, root) = self.project_root(cx)?;
         let requested = input["path"].as_str().unwrap_or_default();
         let (_, path) = resolve_project_path(&root, requested).ok()?;
-        if let Some(holder) =
-            file_claims::claim_conflict(cx, &path, file_claims::LocalAgent::TeamAgent)
+        let editor = self.open_editor_for(&path, cx);
+        // Only an edit to an open file can be placed in a definition; anything
+        // else claims the whole file.
+        let symbols = match (&editor, tool_name, input["old_str"].as_str()) {
+            (Some(editor), "edit_file", Some(old_str)) if !old_str.is_empty() => {
+                definitions_in_editor(editor, old_str, cx)
+            }
+            _ => Vec::new(),
+        };
+        if let Some(conflict) =
+            file_claims::find_conflict(cx, &path, &symbols, file_claims::LocalAgent::TeamAgent)
         {
+            if conflict.teammate {
+                self.send_wire_message(
+                    BlueprintMessage::AgentCollision {
+                        path: path.clone(),
+                        symbols: conflict.symbols.clone(),
+                        holder: conflict.holder.to_string(),
+                        user_id: None,
+                    },
+                    cx,
+                );
+            }
+            let holder = conflict.describe();
             return Some(AgentToolResult::failure(
                 format!(
-                    "{path} is being edited right now by {holder}. Don't change it: work on other files, \
-                     or tell your user it's taken and ask whether to wait."
+                    "{path} is being edited right now by {holder}. Don't change that part: work on other \
+                     functions or files, or tell your user it's taken and ask whether to wait."
                 ),
                 format!("{path} is taken by {holder}"),
             ));
         }
-        file_claims::claim_locally(cx, path.clone(), file_claims::LocalAgent::TeamAgent);
-        let editor = self.open_editor_for(&path, cx)?;
+        file_claims::claim_locally_in(cx, path.clone(), symbols, file_claims::LocalAgent::TeamAgent);
+        let editor = editor?;
         let current = editor.read(cx).text(cx);
         let updated = match tool_name {
             "create_file" => input["content"].as_str().unwrap_or_default().to_string(),
@@ -3219,29 +3258,30 @@ impl BlueprintPanel {
         self.last_sent_claims = local.clone();
         let claims = local
             .into_iter()
-            .map(|(path, agent)| WireClaim {
+            .map(|(path, agent, symbols)| WireClaim {
                 path,
                 holder: match agent {
                     file_claims::LocalAgent::AgentPanel { .. } => "agent panel".to_string(),
                     file_claims::LocalAgent::TeamAgent => "I-mode agent".to_string(),
                 },
                 user_id: None,
+                symbols,
             })
             .collect();
         self.send_wire_message(BlueprintMessage::SetClaims { claims }, cx);
     }
 
     fn apply_team_claims(&mut self, claims: Vec<WireClaim>, cx: &mut Context<Self>) {
-        let mut others = HashMap::default();
+        let mut others: HashMap<String, Vec<file_claims::TeamClaim>> = HashMap::default();
         for claim in &claims {
             let Some(user_id) = claim.user_id.as_deref() else {
                 continue;
             };
             if !self.is_own_sender(user_id) {
-                others.insert(
-                    claim.path.clone(),
-                    SharedString::from(self.author_label(user_id, Some(ORIGIN_AGENT))),
-                );
+                others.entry(claim.path.clone()).or_default().push(file_claims::TeamClaim {
+                    holder: SharedString::from(self.author_label(user_id, Some(ORIGIN_AGENT))),
+                    symbols: claim.symbols.clone(),
+                });
             }
         }
         file_claims::set_team_claims(cx, others);
@@ -4769,6 +4809,29 @@ impl BlueprintPanel {
                     return;
                 }
                 self.push_chat_entry(sender, text.into(), cx);
+            }
+            Ok(BlueprintMessage::AgentCollision {
+                path,
+                symbols,
+                holder,
+                user_id,
+            }) => {
+                let who = match user_id.as_deref() {
+                    Some(user_id) if self.is_own_sender(user_id) => "Your agent".to_string(),
+                    Some(user_id) => self.author_label(user_id, Some(ORIGIN_AGENT)),
+                    None => "An agent".to_string(),
+                };
+                let what = if symbols.is_empty() {
+                    path.clone()
+                } else {
+                    let names: Vec<String> = symbols.iter().map(|symbol| format!("`{symbol}`")).collect();
+                    format!("{} in {path}", names.join(", "))
+                };
+                self.push_system_message(
+                    format!("Collision avoided: {who} stepped back from {what}; {holder} is already changing it.")
+                        .into(),
+                    cx,
+                );
             }
             // The client only ever sends these; the server replies to them with
             // its own differently-shaped `buffer_joined`/`buffer_op`/file_save
@@ -6928,6 +6991,80 @@ fn ai_request(text: &str, send_to_ai: bool) -> (bool, String) {
     (send_to_ai, text.to_string())
 }
 
+/// The definitions (functions, methods, classes…) an edit replacing `old_str`
+/// in `editor` falls in, from the buffer's outline.
+fn definitions_in_editor(editor: &Entity<Editor>, old_str: &str, cx: &App) -> Vec<String> {
+    use text::ToOffset as _;
+    let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
+        return Vec::new();
+    };
+    let snapshot = buffer.read(cx).snapshot();
+    let Some(start) = snapshot.text().find(old_str) else {
+        return Vec::new();
+    };
+    let items: Vec<(usize, std::ops::Range<usize>, String)> = snapshot
+        .outline(None)
+        .items
+        .into_iter()
+        .map(|item| {
+            let name: String = item
+                .name_ranges
+                .iter()
+                .filter_map(|range| item.text.get(range.clone()))
+                .collect::<Vec<_>>()
+                .join("");
+            let name = if name.trim().is_empty() { item.text.to_string() } else { name };
+            let range = item.range.start.to_offset(&snapshot)..item.range.end.to_offset(&snapshot);
+            (item.depth, range, name.trim().to_string())
+        })
+        .collect();
+    definitions_touched(&items, start..start + old_str.len())
+}
+
+/// The definitions `edit` touches, qualified by what they're nested in
+/// ("TaskStore.complete"): the innermost ones, or "(top level)" for code
+/// outside any definition. `items` are outline entries in document order:
+/// depth, byte range, name.
+fn definitions_touched(
+    items: &[(usize, std::ops::Range<usize>, String)],
+    edit: std::ops::Range<usize>,
+) -> Vec<String> {
+    let mut qualified = Vec::with_capacity(items.len());
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for (depth, _, name) in items {
+        while stack.last().is_some_and(|(parent_depth, _)| parent_depth >= depth) {
+            stack.pop();
+        }
+        let full = match stack.last() {
+            Some((_, parent)) => format!("{parent}.{name}"),
+            None => name.clone(),
+        };
+        stack.push((*depth, full.clone()));
+        qualified.push(full);
+    }
+    let touches = |range: &std::ops::Range<usize>| {
+        range.start < edit.end.max(edit.start + 1) && edit.start < range.end
+    };
+    let touched: Vec<usize> = (0..items.len()).filter(|&i| touches(&items[i].1)).collect();
+    let innermost: Vec<String> = touched
+        .iter()
+        .filter(|&&i| {
+            !touched.iter().any(|&j| {
+                j != i
+                    && items[j].0 > items[i].0
+                    && items[j].1.start >= items[i].1.start
+                    && items[j].1.end <= items[i].1.end
+            })
+        })
+        .map(|&i| qualified[i].clone())
+        .collect();
+    if innermost.is_empty() {
+        vec!["(top level)".to_string()]
+    } else {
+        innermost
+    }
+}
+
 /// The prompt for your own AI when a message tags "@agent" for general work.
 /// "@agent blueprint" and "@agent triage" stay with the server, whose agent
 /// owns the shared reference; its plain mentions can't read files or run
@@ -8162,6 +8299,23 @@ mod tests {
         assert_eq!(ai_request("@ai add tests", false), (true, "add tests".to_string()));
         assert_eq!(ai_request("  @AI: explain sync", false), (true, "explain sync".to_string()));
         assert_eq!(ai_request("@aiden can you look", false), (false, "@aiden can you look".to_string()));
+    }
+
+    #[test]
+    fn edits_are_placed_in_the_innermost_definition() {
+        // class TaskStore (0..100) { add (10..40), complete (50..90) }, then main (110..150)
+        let items = vec![
+            (0, 0..100, "TaskStore".to_string()),
+            (1, 10..40, "add".to_string()),
+            (1, 50..90, "complete".to_string()),
+            (0, 110..150, "main".to_string()),
+        ];
+        assert_eq!(definitions_touched(&items, 60..70), vec!["TaskStore.complete"]);
+        assert_eq!(definitions_touched(&items, 30..60), vec!["TaskStore.add", "TaskStore.complete"]);
+        // Inside the class but between methods: the class itself.
+        assert_eq!(definitions_touched(&items, 42..45), vec!["TaskStore"]);
+        assert_eq!(definitions_touched(&items, 120..121), vec!["main"]);
+        assert_eq!(definitions_touched(&items, 102..105), vec!["(top level)"]);
     }
 
     #[test]
