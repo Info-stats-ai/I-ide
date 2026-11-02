@@ -323,6 +323,8 @@ enum BlueprintMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_id: Option<String>,
     },
+    // Owner only: whether the team agent follows the chat on its own.
+    SetAgentListens { on: bool },
     // Share (or stop sharing) the app on this user's localhost:<port>.
     PreviewStart { port: u16 },
     PreviewStop,
@@ -518,6 +520,8 @@ enum ServerNotice {
         #[serde(default)]
         github_repo: Option<String>,
         #[serde(default)]
+        agent_listens: bool,
+        #[serde(default)]
         has_more_history: bool,
         #[serde(default)]
         digest: String,
@@ -568,6 +572,10 @@ enum ServerNotice {
     },
     PeerLeft {
         user_id: String,
+    },
+    // The owner turned the listening team agent on or off.
+    AgentListens {
+        on: bool,
     },
     // The session's linked GitHub repo changed (`None`: unlinked).
     GithubRepo {
@@ -872,6 +880,8 @@ pub struct BlueprintPanel {
     github_repo_editor: Entity<Editor>,
     // The GitHub repo ("owner/name") this session is linked to, if any.
     github_repo: Option<String>,
+    // Whether the team agent follows the chat and speaks up on its own.
+    agent_listens: bool,
     // The localhost port this user is sharing as a live preview, if any.
     sharing_preview: Option<u16>,
     // Teammates' shared apps, in the order they started sharing.
@@ -1258,6 +1268,7 @@ impl BlueprintPanel {
                 preview_port_editor,
                 github_repo_editor,
                 github_repo: None,
+                agent_listens: false,
                 sharing_preview: None,
                 team_previews: Vec::new(),
                 weekly: None,
@@ -1676,6 +1687,7 @@ impl BlueprintPanel {
         // The server ends shares when their sharer leaves.
         self.sharing_preview = None;
         self.github_repo = None;
+        self.agent_listens = false;
         self.team_previews.clear();
         self.pending_plan = None;
         self.peer_count = 0;
@@ -4726,9 +4738,11 @@ impl BlueprintPanel {
                     previews,
                     github_repo,
                     owner_id,
+                    agent_listens,
                 } => {
                     self.peer_names.extend(peer_names);
                     self.github_repo = github_repo;
+                    self.agent_listens = agent_listens;
                     self.team_previews = previews
                         .into_iter()
                         .filter(|preview| !self.is_own_sender(&preview.user_id))
@@ -4806,6 +4820,20 @@ impl BlueprintPanel {
                         self.note_presence_change(user_id, true, cx);
                     } else {
                         cx.notify();
+                    }
+                }
+                ServerNotice::AgentListens { on } => {
+                    if on != self.agent_listens {
+                        self.agent_listens = on;
+                        self.push_system_message(
+                            if on {
+                                "The team agent is now following the chat. It speaks up when it can help, and writes the shared reference when you agree on a plan."
+                            } else {
+                                "The team agent now only answers when someone writes @agent."
+                            }
+                            .into(),
+                            cx,
+                        );
                     }
                 }
                 ServerNotice::GithubRepo { repo } => {
@@ -5111,6 +5139,7 @@ impl BlueprintPanel {
             // acknowledgements (handled above, as `ServerNotice` variants, or
             // not at all), never by echoing this exact outbound shape back.
             Ok(BlueprintMessage::FileSave { .. })
+            | Ok(BlueprintMessage::SetAgentListens { .. })
             | Ok(BlueprintMessage::PreviewStart { .. })
             | Ok(BlueprintMessage::PreviewStop)
             | Ok(BlueprintMessage::PreviewResponse { .. })
@@ -5654,6 +5683,7 @@ impl BlueprintPanel {
         let sharing_preview = self.sharing_preview;
         let is_owner = self.is_owner;
         let github_repo = self.github_repo.clone();
+        let agent_listens = self.agent_listens;
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
@@ -5708,6 +5738,25 @@ impl BlueprintPanel {
                             } else {
                                 menu.entry("Share running app…", None, action(SessionForm::Preview))
                             };
+                            if is_owner {
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.toggleable_entry(
+                                    "Team agent follows the chat",
+                                    agent_listens,
+                                    ui::IconPosition::Start,
+                                    None,
+                                    move |_window, cx| {
+                                        weak_panel
+                                            .update(cx, |panel, cx| {
+                                                panel.send_wire_message(
+                                                    BlueprintMessage::SetAgentListens { on: !agent_listens },
+                                                    cx,
+                                                );
+                                            })
+                                            .ok();
+                                    },
+                                );
+                            }
                             if is_owner {
                                 menu = menu.entry(
                                     match &github_repo {
