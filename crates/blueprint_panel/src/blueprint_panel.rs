@@ -5096,7 +5096,9 @@ impl BlueprintPanel {
                             let edited_subscription = cx.subscribe(
                                 &editor,
                                 move |panel: &mut Self, _editor, event, cx| match event {
-                                    EditorEvent::BuffersEdited { .. } => {
+                                    // `BufferEdited` fires for every change, undo and
+                                    // redo included; `BuffersEdited` alone missed those.
+                                    EditorEvent::BufferEdited | EditorEvent::BuffersEdited { .. } => {
                                         panel.schedule_auto_sync(path_for_edits.clone(), cx);
                                     }
                                     EditorEvent::SelectionsChanged { local: true } => {
