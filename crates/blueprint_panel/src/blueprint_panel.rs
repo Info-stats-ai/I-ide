@@ -328,6 +328,8 @@ enum BlueprintMessage {
     // Share (or stop sharing) the app on this user's localhost:<port>.
     PreviewStart { port: u16 },
     PreviewStop,
+    // A file changed while sharing: open preview pages reload.
+    PreviewChanged,
     // The answer to a `preview_request`, body base64-encoded.
     PreviewResponse {
         id: u64,
@@ -884,6 +886,9 @@ pub struct BlueprintPanel {
     agent_listens: bool,
     // The localhost port this user is sharing as a live preview, if any.
     sharing_preview: Option<u16>,
+    // While sharing: project file changes tell viewers' pages to reload.
+    _preview_watch: Option<Subscription>,
+    preview_changed_task: Option<Task<()>>,
     // Teammates' shared apps, in the order they started sharing.
     team_previews: Vec<TeamPreview>,
     // The week's conflicts-avoided numbers, fetched when the Team tab opens.
@@ -1270,6 +1275,8 @@ impl BlueprintPanel {
                 github_repo: None,
                 agent_listens: false,
                 sharing_preview: None,
+                _preview_watch: None,
+                preview_changed_task: None,
                 team_previews: Vec::new(),
                 weekly: None,
                 weekly_task: None,
@@ -2346,6 +2353,7 @@ impl BlueprintPanel {
                 None => "Stopped sharing your app.".to_string(),
             };
             self.sharing_preview = share.map(|(port, _)| port);
+            self.watch_for_preview_changes(cx);
             self.push_system_message(message.into(), cx);
             return;
         }
@@ -2359,6 +2367,34 @@ impl BlueprintPanel {
             None => format!("{name} stopped sharing their app."),
         };
         self.push_system_message(message.into(), cx);
+    }
+
+    /// While this user shares their app, a change to a project file tells the
+    /// pages teammates have open to reload — once per burst of changes.
+    fn watch_for_preview_changes(&mut self, cx: &mut Context<Self>) {
+        self.preview_changed_task = None;
+        self._preview_watch = None;
+        if self.sharing_preview.is_none() {
+            return;
+        }
+        let Ok(project) = self.workspace.read_with(cx, |workspace, _| workspace.project().clone()) else {
+            return;
+        };
+        self._preview_watch = Some(cx.subscribe(&project, |panel, _, event: &project::Event, cx| {
+            let project::Event::WorktreeUpdatedEntries(_, changes) = event else {
+                return;
+            };
+            if !changes.iter().any(|(path, _, _)| changes_the_preview(path.as_unix_str())) {
+                return;
+            }
+            panel.preview_changed_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                this.update(cx, |panel, cx| {
+                    panel.send_wire_message(BlueprintMessage::PreviewChanged, cx);
+                })
+                .ok();
+            }));
+        }));
     }
 
     fn open_team_preview(&self, token: &str, cx: &mut Context<Self>) {
@@ -5142,6 +5178,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::SetAgentListens { .. })
             | Ok(BlueprintMessage::PreviewStart { .. })
             | Ok(BlueprintMessage::PreviewStop)
+            | Ok(BlueprintMessage::PreviewChanged)
             | Ok(BlueprintMessage::PreviewResponse { .. })
             | Ok(BlueprintMessage::AiReply { .. })
             | Ok(BlueprintMessage::BufferJoin { .. })
@@ -7612,6 +7649,17 @@ async fn fetch_local_preview(port: u16, request: LocalPreviewRequest) -> LocalPr
     }
 }
 
+/// Whether a changed project path should reload a shared preview. Version
+/// control, dependencies and build output change constantly on their own (a
+/// dev server rewrites `.next/` as it rebuilds), which would reload in a loop.
+fn changes_the_preview(path: &str) -> bool {
+    const IGNORED: [&str; 12] = [
+        ".git", "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".cache", "target", "dist", "build",
+        "__pycache__", ".venv",
+    ];
+    !path.split('/').any(|part| IGNORED.contains(&part))
+}
+
 /// A redirect to the sharer's own localhost becomes a path on the preview.
 fn local_preview_location(location: &str, port: u16) -> String {
     for host in ["localhost", "127.0.0.1", "[::1]"] {
@@ -8956,6 +9004,17 @@ mod tests {
             ..WeeklySummary::default()
         };
         assert!(weekly_summary_text(&single).starts_with("Last 7 days in I: 1 conflict caught before they landed (1 agent collision,"));
+    }
+
+    #[test]
+    fn only_source_changes_reload_a_preview() {
+        assert!(changes_the_preview("src/App.tsx"));
+        assert!(changes_the_preview("index.html"));
+        assert!(!changes_the_preview(".git/index"));
+        assert!(!changes_the_preview("node_modules/react/index.js"));
+        assert!(!changes_the_preview(".next/cache/x"));
+        assert!(!changes_the_preview("web/node_modules/a.js"));
+        assert!(changes_the_preview("builder.py"), "only whole folder names are ignored");
     }
 
     #[test]

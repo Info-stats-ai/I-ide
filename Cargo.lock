@@ -2360,6 +2360,7 @@ dependencies = [
  "log",
  "markdown",
  "menu",
+ "project",
  "rpc",
  "serde",
  "serde_json",
