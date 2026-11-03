@@ -24,6 +24,7 @@ mod rename_tool;
 mod skill_tool;
 mod spawn_agent_tool;
 mod symbol_locator;
+mod team_context_tool;
 mod terminal_tool;
 mod tool_permissions;
 mod web_search_tool;
@@ -78,6 +79,7 @@ pub use create_directory_tool::*;
 pub use create_thread_tool::*;
 pub use delete_path_tool::*;
 pub use diagnostics_tool::*;
+pub use team_context_tool::*;
 pub use edit_file_tool::*;
 pub use fetch_tool::*;
 pub use find_path_tool::*;
@@ -218,6 +220,7 @@ tools! {
     RenameTool,
     SkillTool,
     SpawnAgentTool,
+    TeamContextTool,
     TerminalTool,
     WebSearchTool,
     WriteFileTool,

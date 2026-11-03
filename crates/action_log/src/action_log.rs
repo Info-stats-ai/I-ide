@@ -1,4 +1,5 @@
 pub mod file_claims;
+pub mod team_context;
 
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;

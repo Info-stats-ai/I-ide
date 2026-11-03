@@ -1695,6 +1695,7 @@ impl BlueprintPanel {
         self.sharing_preview = None;
         self.github_repo = None;
         self.agent_listens = false;
+        action_log::team_context::clear_provider(cx);
         self.team_previews.clear();
         self.pending_plan = None;
         self.peer_count = 0;
@@ -3822,6 +3823,52 @@ impl BlueprintPanel {
         sections.join("\n\n")
     }
 
+    /// The team's picture for an agent outside the session (the Agent panel's
+    /// `team_context` tool): the same context this panel's own AI gets, plus
+    /// who's here, the reference and the latest chat.
+    fn context_for_other_agents(&self) -> String {
+        let mut sections = Vec::new();
+        let name = self.current_session_name.as_deref().unwrap_or("(unnamed)");
+        sections.push(match &self.current_session_goal {
+            Some(goal) => format!("Team session: {name}\nGoal: {goal}"),
+            None => format!("Team session: {name}"),
+        });
+        sections.push(format!("Who is working where:\n{}", self.live_activity_summary()));
+        let plan = self.pending_plan_summary();
+        if !plan.trim().is_empty() {
+            sections.push(plan);
+        }
+        if !self.blueprint.is_empty() {
+            sections.push(format!(
+                "Shared reference (the team's agreed plan):\n{}",
+                truncate_for_prompt(&self.blueprint, 4_000)
+            ));
+        }
+        let team = self.team_context();
+        if !team.is_empty() {
+            sections.push(team);
+        }
+        let mut chat: Vec<String> = self
+            .conversation
+            .iter()
+            .rev()
+            .filter_map(|entry| match entry {
+                ConversationEntry::Chat { sender, text, .. } => Some(format!(
+                    "[{}] {}",
+                    self.display_name(sender),
+                    truncate_for_prompt(text, 300)
+                )),
+                _ => None,
+            })
+            .take(15)
+            .collect();
+        chat.reverse();
+        if !chat.is_empty() {
+            sections.push(format!("Latest team chat (oldest first):\n{}", chat.join("\n")));
+        }
+        sections.join("\n\n")
+    }
+
     fn load_older_messages(&mut self, cx: &mut Context<Self>) {
         let Some(before_id) = self.oldest_chat_id else {
             return;
@@ -4777,6 +4824,13 @@ impl BlueprintPanel {
                     agent_listens,
                 } => {
                     self.peer_names.extend(peer_names);
+                    // The Agent panel can now ask what the team is doing.
+                    let weak_panel = cx.entity().downgrade();
+                    action_log::team_context::set_provider(cx, move |cx| {
+                        let panel = weak_panel.upgrade()?;
+                        let panel = panel.read(cx);
+                        (panel.connection == ConnectionState::Connected).then(|| panel.context_for_other_agents())
+                    });
                     self.github_repo = github_repo;
                     self.agent_listens = agent_listens;
                     self.team_previews = previews
@@ -7647,6 +7701,15 @@ async fn fetch_local_preview(port: u16, request: LocalPreviewRequest) -> LocalPr
         Ok(_) => LocalPreviewReply::error(502, "That response is too large to share.".to_string()),
         Err(_) => LocalPreviewReply::error(502, "The app's response was cut off.".to_string()),
     }
+}
+
+fn truncate_for_prompt(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max_chars).collect();
+    cut.push('…');
+    cut
 }
 
 /// Whether a changed project path should reload a shared preview. Version
