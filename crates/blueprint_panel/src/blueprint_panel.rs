@@ -1197,7 +1197,7 @@ impl BlueprintPanel {
 
             let join_session_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Session ID or invite link…", window, cx);
+                editor.set_placeholder_text("Invite link…", window, cx);
                 editor
             });
 
