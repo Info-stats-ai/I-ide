@@ -60,6 +60,17 @@ pub use rpc::*;
 pub use telemetry_events::Event;
 pub use user::*;
 
+/// Replaces this client's browser sign-in, for an app whose accounts live on
+/// its own server.
+struct ExternalSignIn(Arc<dyn Fn(&mut App)>);
+
+impl gpui::Global for ExternalSignIn {}
+
+/// Every "sign in" prompt that reaches this client calls `handler` instead.
+pub fn set_external_sign_in(cx: &mut App, handler: impl Fn(&mut App) + 'static) {
+    cx.set_global(ExternalSignIn(Arc::new(handler)));
+}
+
 static ZED_SERVER_URL: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("ZED_SERVER_URL").ok());
 static ZED_RPC_URL: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("ZED_RPC_URL").ok());
@@ -1431,6 +1442,14 @@ impl Client {
         let http = self.http.clone();
         let this = self.clone();
         cx.spawn(async move |cx| {
+            let redirected = cx.update(|cx| {
+                let handler = cx.try_global::<ExternalSignIn>().map(|handler| handler.0.clone());
+                handler.map(|handler| handler(cx)).is_some()
+            });
+            if redirected {
+                anyhow::bail!("sign-in continues in the browser page the app opened");
+            }
+
             let background = cx.background_executor().clone();
 
             let (open_url_tx, open_url_rx) = oneshot::channel::<String>();

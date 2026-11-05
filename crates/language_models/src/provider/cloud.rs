@@ -407,7 +407,7 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
     }
 
     fn missing_credentials_error_message(&self) -> SharedString {
-        "You are not signed in to your Zed account. \
+        "You are not signed in to your I account. \
         Sign in to continue."
             .into()
     }
@@ -417,7 +417,7 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
             title: "Enable Fast Mode for I?".into(),
             message: "Fast mode routes requests through the upstream provider's fast mode or priority tier. The \
                 upstream provider's premium per-token pricing applies and is passed through to \
-                your Zed billing."
+                your I billing."
                 .into(),
         })
     }

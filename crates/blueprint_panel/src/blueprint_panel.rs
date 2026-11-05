@@ -131,8 +131,35 @@ fn dev_auth_from_env() -> Option<AuthState> {
 }
 
 /// Opening this link in the app turns I-mode on and joins the session.
-fn invite_link(session_id: &str) -> String {
-    format!("i-ide://i-mode/join/{session_id}")
+fn invite_link(session_id: &str, invite_token: Option<&str>) -> String {
+    match invite_token {
+        Some(token) => format!("{INVITE_LINK_PREFIX}{session_id}.{token}"),
+        None => format!("{INVITE_LINK_PREFIX}{session_id}"),
+    }
+}
+
+/// How long a join keeps waiting for the owner before giving up.
+const JOIN_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// What sync means for someone's code, shown before they create or join.
+const SYNC_DATA_NOTICE: &str = "This session's chat, plans and synced code are stored on I's server. \
+     Text sent to shared AI features, including chat when the team agent is on, goes to the AI provider.";
+
+#[derive(Clone, Debug, Deserialize)]
+struct JoinRequest {
+    user_id: String,
+    email: String,
+}
+
+const INVITE_LINK_PREFIX: &str = "i-ide://i-mode/join/";
+
+/// An invite is "<session id>.<secret>"; a bare id only works for someone
+/// who's already a member.
+fn split_invite(code: &str) -> (&str, Option<&str>) {
+    match code.split_once('.') {
+        Some((session_id, token)) => (session_id, Some(token)),
+        None => (code, None),
+    }
 }
 
 fn last_session_key(user_id: &str) -> String {
@@ -524,6 +551,10 @@ enum ServerNotice {
         #[serde(default)]
         agent_listens: bool,
         #[serde(default)]
+        invite_token: Option<String>,
+        #[serde(default)]
+        join_requests: Vec<JoinRequest>,
+        #[serde(default)]
         has_more_history: bool,
         #[serde(default)]
         digest: String,
@@ -574,6 +605,11 @@ enum ServerNotice {
     },
     PeerLeft {
         user_id: String,
+    },
+    // Who is waiting to be let in; only sent to the session owner.
+    JoinRequests {
+        #[serde(default)]
+        requests: Vec<JoinRequest>,
     },
     // The owner turned the listening team agent on or off.
     AgentListens {
@@ -884,6 +920,8 @@ pub struct BlueprintPanel {
     github_repo: Option<String>,
     // Whether the team agent follows the chat and speaks up on its own.
     agent_listens: bool,
+    invite_token: Option<String>,
+    join_requests: Vec<JoinRequest>,
     // The localhost port this user is sharing as a live preview, if any.
     sharing_preview: Option<u16>,
     // While sharing: project file changes tell viewers' pages to reload.
@@ -1274,6 +1312,8 @@ impl BlueprintPanel {
                 github_repo_editor,
                 github_repo: None,
                 agent_listens: false,
+                invite_token: None,
+                join_requests: Vec::new(),
                 sharing_preview: None,
                 _preview_watch: None,
                 preview_changed_task: None,
@@ -1390,6 +1430,27 @@ impl BlueprintPanel {
                 .ok();
             })
             .detach();
+            // Every other "sign in" prompt in the app leads to this panel's sign-in.
+            let window_handle = window.window_handle();
+            let weak_panel = cx.entity().downgrade();
+            client::set_external_sign_in(cx, move |cx| {
+                let weak_panel = weak_panel.clone();
+                window_handle
+                    .update(cx, |_, window, cx| {
+                        weak_panel
+                            .update(cx, |panel, cx| {
+                                panel
+                                    .workspace
+                                    .update(cx, |workspace, cx| workspace.open_panel::<BlueprintPanel>(window, cx))
+                                    .ok();
+                                if matches!(panel.auth, AuthState::LoggedOut) {
+                                    panel.login(window, cx);
+                                }
+                            })
+                            .ok();
+                    })
+                    .ok();
+            });
             panel
         })
     }
@@ -1506,7 +1567,7 @@ impl BlueprintPanel {
         self.auth = auth;
     }
 
-    fn login_with_provider(&mut self, provider: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    fn login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.auth_task.is_some() {
             return;
         }
@@ -1515,7 +1576,7 @@ impl BlueprintPanel {
         cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = authenticate_with_browser(cx, provider).await;
+            let result = authenticate_with_browser(cx).await;
             this.update_in(cx, |panel, window, cx| {
                 panel.auth_task = None;
                 match result {
@@ -1567,8 +1628,8 @@ impl BlueprintPanel {
         self.push_system_message("Logged out.".into(), cx);
     }
 
-    fn join_invited_session(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current_session_id.as_deref() == Some(session_id.as_str())
+    fn join_invited_session(&mut self, invite: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_session_id.as_deref() == Some(split_invite(&invite).0)
             && self.connection != ConnectionState::Disconnected
         {
             return;
@@ -1578,7 +1639,7 @@ impl BlueprintPanel {
             self.conversation.clear();
             self.conversation_list.reset(0);
         }
-        self.pending_invite = Some(session_id);
+        self.pending_invite = Some(invite);
         self.join_pending_invite(window, cx);
     }
 
@@ -1590,8 +1651,8 @@ impl BlueprintPanel {
         if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
             return;
         }
-        if let Some(session_id) = self.pending_invite.take() {
-            self.join_session_by_id(session_id, window, cx);
+        if let Some(invite) = self.pending_invite.take() {
+            self.join_session_by_id(invite, window, cx);
         }
     }
 
@@ -1695,6 +1756,8 @@ impl BlueprintPanel {
         self.sharing_preview = None;
         self.github_repo = None;
         self.agent_listens = false;
+        self.invite_token = None;
+        self.join_requests.clear();
         action_log::team_context::clear_provider(cx);
         self.team_previews.clear();
         self.pending_plan = None;
@@ -1899,19 +1962,19 @@ impl BlueprintPanel {
         }
         let text = self.join_session_editor.read(cx).text(cx);
         // A pasted invite link works as well as a bare ID.
-        let session_id = text
+        let invite = text
             .trim()
-            .trim_start_matches(&invite_link(""))
+            .trim_start_matches(INVITE_LINK_PREFIX)
             .trim_end_matches('/')
             .to_string();
-        if session_id.is_empty() {
-            self.push_system_message("Enter a session ID or invite link to join.".into(), cx);
+        if invite.is_empty() {
+            self.push_system_message("Enter an invite link to join.".into(), cx);
             return;
         }
-        self.join_session_by_id(session_id, window, cx);
+        self.join_session_by_id(invite, window, cx);
     }
 
-    fn join_session_by_id(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn join_session_by_id(&mut self, invite: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
             return;
         }
@@ -1919,7 +1982,34 @@ impl BlueprintPanel {
             return;
         };
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = join_session_request(cx, token.clone(), &session_id).await;
+            let (session_id, invite_token) = split_invite(&invite);
+            let session_id = session_id.to_string();
+            let mut told_waiting = false;
+            let started = std::time::Instant::now();
+            let result = loop {
+                match join_session_request(cx, token.clone(), &session_id, invite_token).await {
+                    Ok(true) if started.elapsed() > JOIN_APPROVAL_WAIT => {
+                        break Err(anyhow::anyhow!(
+                            "the session owner hasn't approved you yet. Open the invite link again to keep waiting"
+                        ));
+                    }
+                    Ok(true) => {
+                        if !told_waiting {
+                            told_waiting = true;
+                            this.update(cx, |panel, cx| {
+                                panel.push_system_message(
+                                    "Asked the session owner to let you in. You'll join as soon as they approve.".into(),
+                                    cx,
+                                );
+                            })
+                            .log_err();
+                        }
+                        cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                    }
+                    Ok(false) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
             match result {
                 Ok(()) => {
                     this.update_in(cx, |panel, window, cx| {
@@ -2396,6 +2486,23 @@ impl BlueprintPanel {
                 .ok();
             }));
         }));
+    }
+
+    fn answer_join_request(&mut self, user_id: String, approve: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (AuthState::LoggedIn { token, .. }, Some(session_id)) = (self.auth.clone(), self.current_session_id.clone())
+        else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer_join_request(cx, token, &session_id, &user_id, approve).await;
+            if let Err(error) = result {
+                this.update(cx, |panel, cx| {
+                    panel.push_system_message(format!("Couldn't answer the join request: {error}").into(), cx);
+                })
+                .log_err();
+            }
+        })
+        .detach();
     }
 
     fn open_team_preview(&self, token: &str, cx: &mut Context<Self>) {
@@ -4822,8 +4929,12 @@ impl BlueprintPanel {
                     github_repo,
                     owner_id,
                     agent_listens,
+                    invite_token,
+                    join_requests,
                 } => {
                     self.peer_names.extend(peer_names);
+                    self.invite_token = invite_token;
+                    self.join_requests = join_requests;
                     // The Agent panel can now ask what the team is doing.
                     let weak_panel = cx.entity().downgrade();
                     action_log::team_context::set_provider(cx, move |cx| {
@@ -4911,6 +5022,10 @@ impl BlueprintPanel {
                     } else {
                         cx.notify();
                     }
+                }
+                ServerNotice::JoinRequests { requests } => {
+                    self.join_requests = requests;
+                    cx.notify();
                 }
                 ServerNotice::AgentListens { on } => {
                     if on != self.agent_listens {
@@ -5707,19 +5822,11 @@ impl BlueprintPanel {
                     .gap_2()
                     .w(BLUEPRINT_LOGIN_WIDTH)
                     .child(
-                        Button::new("blueprint_login_github", "Sign in with GitHub")
+                        Button::new("blueprint_login", "Sign in")
                             .full_width()
                             .disabled(pending)
                             .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.login_with_provider("github", window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("blueprint_login_google", "Sign in with Google")
-                            .full_width()
-                            .disabled(pending)
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.login_with_provider("google", window, cx);
+                                panel.login(window, cx);
                             })),
                     )
                     .when_some(self.auth_error.as_ref(), |this, error| {
@@ -5777,6 +5884,7 @@ impl BlueprintPanel {
         let is_owner = self.is_owner;
         let github_repo = self.github_repo.clone();
         let agent_listens = self.agent_listens;
+        let invite_token = self.invite_token.clone();
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
@@ -5788,6 +5896,7 @@ impl BlueprintPanel {
                 let weak_panel = weak_panel.clone();
                 let session_id = session_id.clone();
                 let github_repo = github_repo.clone();
+                let invite_token = invite_token.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
                     let action = |form: SessionForm| {
                         let weak_panel = weak_panel.clone();
@@ -5798,15 +5907,10 @@ impl BlueprintPanel {
                         }
                     };
                     if !signed_in {
-                        for (label, provider) in [("Sign in with GitHub", "github"), ("Sign in with Google", "google")] {
-                            let weak_panel = weak_panel.clone();
-                            menu = menu.entry(label, None, move |window, cx| {
-                                weak_panel
-                                    .update(cx, |panel, cx| panel.login_with_provider(provider, window, cx))
-                                    .ok();
-                            });
-                        }
-                        return menu;
+                        let weak_panel = weak_panel.clone();
+                        return menu.entry("Sign in", None, move |window, cx| {
+                            weak_panel.update(cx, |panel, cx| panel.login(window, cx)).ok();
+                        });
                     }
                     match connection {
                         ConnectionState::Connected => {
@@ -5861,8 +5965,9 @@ impl BlueprintPanel {
                                 );
                             }
                             if let Some(session_id) = session_id.clone() {
+                                let invite_token = invite_token.clone();
                                 menu = menu.entry("Copy invite link", None, move |_window, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(invite_link(&session_id)));
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(invite_link(&session_id, invite_token.as_deref())));
                                 });
                             }
                             let weak_panel = weak_panel.clone();
@@ -5919,6 +6024,7 @@ impl BlueprintPanel {
             SessionForm::Create => v_flex()
                 .gap_2()
                 .child(Label::new("New session").size(LabelSize::Small).color(Color::Muted))
+                .child(muted_text(SYNC_DATA_NOTICE, cx))
                 .child(field(&self.session_name_editor))
                 .child(field(&self.session_goal_editor))
                 .child(
@@ -5958,6 +6064,7 @@ impl BlueprintPanel {
             SessionForm::Join => v_flex()
                 .gap_2()
                 .child(Label::new("Join a session").size(LabelSize::Small).color(Color::Muted))
+                .child(muted_text(SYNC_DATA_NOTICE, cx))
                 .child(field(&self.join_session_editor))
                 .child(
                     h_flex().gap_1().justify_end().child(cancel).child(
@@ -6011,7 +6118,7 @@ impl BlueprintPanel {
                 .child(Label::new("Share running app").size(LabelSize::Small).color(Color::Muted))
                 .child(muted_text(
                     "Teammates in this session get a private link to the app on your localhost. \
-                     It stops when you stop sharing or leave.",
+                     It stops when you stop sharing or leave, and after 2 hours at most.",
                     cx,
                 ))
                 .child(field(&self.preview_port_editor))
@@ -6067,7 +6174,7 @@ impl BlueprintPanel {
                         .child(Indicator::dot().color(Color::Success))
                         .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(title).truncate()))
                         .child(
-                            CopyButton::new("blueprint_copy_session_id", invite_link(&session_id))
+                            CopyButton::new("blueprint_copy_session_id", invite_link(&session_id, self.invite_token.as_deref()))
                                 .tooltip_label("Copy invite link"),
                         ),
                 )
@@ -6079,6 +6186,34 @@ impl BlueprintPanel {
         if form.is_none() && title_row.is_none() {
             return None;
         }
+        let join_requests = (self.connection == ConnectionState::Connected && !self.join_requests.is_empty()).then(|| {
+            v_flex().gap_1().children(self.join_requests.iter().map(|request| {
+                let approve_id = request.user_id.clone();
+                let decline_id = request.user_id.clone();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w(gpui::px(0.)).child(
+                            Label::new(format!("{} wants to join", request.email)).size(LabelSize::Small).truncate(),
+                        ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("blueprint_decline_{}", request.user_id)), "Decline")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.answer_join_request(decline_id.clone(), false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("blueprint_approve_{}", request.user_id)), "Approve")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.answer_join_request(approve_id.clone(), true, window, cx);
+                            })),
+                    )
+            }))
+        });
         let previews = (self.connection == ConnectionState::Connected && !self.team_previews.is_empty()).then(|| {
             v_flex().gap_1().children(self.team_previews.iter().map(|preview| {
                 let token = preview.token.clone();
@@ -6104,6 +6239,7 @@ impl BlueprintPanel {
             v_flex()
                 .gap_2()
                 .children(title_row)
+                .children(join_requests)
                 .children(previews)
                 .children(form)
                 .into_any_element(),
@@ -8392,10 +8528,7 @@ struct AuthResult {
 /// full reasoning and why it's two hops, not one). Only ciphertext ever
 /// crosses the racy loopback channel; the real token only ever travels
 /// over the ordinary authenticated `POST /auth/exchange` call below.
-async fn authenticate_with_browser(
-    cx: &mut AsyncWindowContext,
-    provider: &'static str,
-) -> anyhow::Result<AuthResult> {
+async fn authenticate_with_browser(cx: &mut AsyncWindowContext) -> anyhow::Result<AuthResult> {
     let server = tiny_http::Server::http("127.0.0.1:0")
         .map_err(|error| anyhow::anyhow!("failed to bind oauth callback port: {error}"))?;
     let port = server
@@ -8410,7 +8543,7 @@ async fn authenticate_with_browser(
         String::try_from(public_key).context("failed to serialize oauth public key")?;
 
     let base_url = blueprint_http_base_url();
-    let mut start_url = Url::parse(&format!("{base_url}/auth/{provider}"))
+    let mut start_url = Url::parse(&format!("{base_url}/auth/signin"))
         .context("failed to build oauth start url")?;
     start_url
         .query_pairs_mut()
@@ -8533,7 +8666,7 @@ async fn create_and_join_session(
     .await?;
     let session_id = response.session.id;
 
-    join_session_request(cx, token, &session_id).await?;
+    join_session_request(cx, token, &session_id, None).await?;
 
     Ok(session_id)
 }
@@ -8542,18 +8675,35 @@ async fn join_session_request(
     cx: &mut AsyncWindowContext,
     token: String,
     session_id: &str,
-) -> anyhow::Result<()> {
+    invite_token: Option<&str>,
+) -> anyhow::Result<bool> {
     #[derive(Deserialize)]
     struct JoinResponse {
         ok: bool,
+        #[serde(default)]
+        pending: bool,
     }
 
     let path = format!("/sessions/{session_id}/join");
+    let body = invite_token.map(|invite| serde_json::json!({ "invite": invite }));
     let response: JoinResponse =
-        blueprint_request(cx, reqwest::Method::POST, path, Some(token), None).await?;
+        blueprint_request(cx, reqwest::Method::POST, path, Some(token), body).await?;
     if !response.ok {
         anyhow::bail!("server reported the join request failed");
     }
+    Ok(response.pending)
+}
+
+async fn answer_join_request(
+    cx: &mut AsyncWindowContext,
+    token: String,
+    session_id: &str,
+    user_id: &str,
+    approve: bool,
+) -> anyhow::Result<()> {
+    let path = format!("/sessions/{session_id}/join-requests/{user_id}");
+    let body = serde_json::json!({ "approve": approve });
+    let _: serde_json::Value = blueprint_request(cx, reqwest::Method::PUT, path, Some(token), Some(body)).await?;
     Ok(())
 }
 
@@ -8629,10 +8779,13 @@ async fn run_blueprint_connection(
         Url::parse(&blueprint_ws_base_url()).context("parsing blueprint websocket url")?;
     parsed_url
         .query_pairs_mut()
-        .append_pair("session_id", &session_id)
-        .append_pair("token", &token);
+        .append_pair("session_id", &session_id);
 
-    let request = parsed_url.as_str().into_client_request()?;
+    // In a header because URLs end up in proxy and server logs.
+    let mut request = parsed_url.as_str().into_client_request()?;
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse()?);
 
     let host = parsed_url
         .host_str()
@@ -8828,6 +8981,13 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invite_links_carry_the_secret_and_split_back_apart() {
+        assert_eq!(invite_link("abc", Some("s3")), "i-ide://i-mode/join/abc.s3");
+        assert_eq!(split_invite("abc.s3"), ("abc", Some("s3")));
+        assert_eq!(split_invite("abc"), ("abc", None));
+    }
 
     #[test]
     fn chat_label_truncates_raw_user_ids_but_not_ai_mode_labels() {

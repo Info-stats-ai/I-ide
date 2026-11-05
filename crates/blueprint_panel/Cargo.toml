@@ -14,6 +14,7 @@ doctest = false
 
 [dependencies]
 action_log.workspace = true
+client.workspace = true
 anyhow.workspace = true
 async-tungstenite = { workspace = true, features = ["tokio", "tokio-rustls-manual-roots"] }
 base64.workspace = true
