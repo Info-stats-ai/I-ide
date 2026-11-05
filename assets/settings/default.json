@@ -2886,7 +2886,7 @@
   },
   // The server to connect to. If the environment variable
   // ZED_SERVER_URL is set, it will override this setting.
-  "server_url": "https://blueprintserver-production.up.railway.app",
+  "server_url": "https://i-ide.dev",
   // Settings overrides to use when using I Preview.
   // Mostly useful for developers who are managing multiple instances of I.
   "preview": {

@@ -106,8 +106,8 @@ pub struct BlueprintAuthGlobal {
 impl gpui::Global for BlueprintAuthGlobal {}
 
 const BLUEPRINT_PANEL_KEY: &str = "BlueprintPanel";
-const BLUEPRINT_WS_BASE_URL: &str = "wss://blueprintserver-production.up.railway.app/ws";
-const BLUEPRINT_HTTP_BASE_URL: &str = "https://blueprintserver-production.up.railway.app";
+const BLUEPRINT_WS_BASE_URL: &str = "wss://i-ide.dev/ws";
+const BLUEPRINT_HTTP_BASE_URL: &str = "https://i-ide.dev";
 
 // TEMPORARY: lets local/dev runs point at a non-Railway server without
 // touching the Railway default other builds rely on.
