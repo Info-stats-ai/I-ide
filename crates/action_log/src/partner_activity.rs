@@ -39,6 +39,14 @@ pub struct Activity {
 struct PartnerActivity {
     entries: VecDeque<Activity>,
     next_seq: u64,
+    // Called (deferred) after every new entry, so readers react at once
+    // instead of checking on a timer.
+    listeners: Vec<std::rc::Rc<dyn Fn(&mut App)>>,
+}
+
+/// Runs `listener` soon after each new entry.
+pub fn on_record(cx: &mut App, listener: impl Fn(&mut App) + 'static) {
+    cx.default_global::<PartnerActivity>().listeners.push(std::rc::Rc::new(listener));
 }
 
 impl Global for PartnerActivity {}
@@ -54,6 +62,14 @@ pub fn record(cx: &mut App, thread: &str, kind: Kind, text: String) {
     log.entries.push_back(Activity { thread: thread.to_string(), kind, text, seq });
     while log.entries.len() > KEEP {
         log.entries.pop_front();
+    }
+    let listeners = log.listeners.clone();
+    if !listeners.is_empty() {
+        cx.defer(move |cx| {
+            for listener in &listeners {
+                listener(cx);
+            }
+        });
     }
 }
 

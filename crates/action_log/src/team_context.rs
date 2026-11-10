@@ -13,6 +13,24 @@ struct TeamContextProvider(Option<Provider>);
 
 impl Global for TeamContextProvider {}
 
+/// A short "what changed around you" note that the Agent panel adds to every
+/// model request while it works, so team decisions and the other AI's progress
+/// reach it between steps instead of only when it thinks to ask.
+#[derive(Default)]
+struct LiveBriefProvider(Option<Provider>);
+
+impl Global for LiveBriefProvider {}
+
+pub fn set_live_brief_provider(cx: &mut App, provider: impl Fn(&App) -> Option<String> + 'static) {
+    cx.default_global::<LiveBriefProvider>().0 = Some(Arc::new(provider));
+}
+
+/// The live note, or `None` when there's nothing around this person's AI.
+pub fn live_brief(cx: &App) -> Option<String> {
+    let provider = cx.try_global::<LiveBriefProvider>()?.0.clone()?;
+    provider(cx).filter(|text| !text.trim().is_empty())
+}
+
 /// Registers what the current team session looks like right now.
 pub fn set_provider(cx: &mut App, provider: impl Fn(&App) -> Option<String> + 'static) {
     cx.default_global::<TeamContextProvider>().0 = Some(Arc::new(provider));

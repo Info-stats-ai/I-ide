@@ -380,6 +380,9 @@ struct WritePipeline {
 struct EditPipeline {
     current_edit: Option<EditPipelineEntry>,
     file_changed_since_last_read: bool,
+    // The project-relative path claims are kept under, for checking and
+    // claiming the definitions each edit touches.
+    claim_path: Option<String>,
 }
 
 enum EditPipelineEntry {
@@ -396,7 +399,7 @@ enum EditPipelineEntry {
 }
 
 impl Pipeline {
-    fn new(mode: EditSessionMode, file_changed_since_last_read: bool) -> Self {
+    fn new(mode: EditSessionMode, file_changed_since_last_read: bool, claim_path: Option<String>) -> Self {
         match mode {
             EditSessionMode::Write => Self::Write(WritePipeline {
                 content_written: false,
@@ -404,6 +407,7 @@ impl Pipeline {
             EditSessionMode::Edit => Self::Edit(EditPipeline {
                 current_edit: None,
                 file_changed_since_last_read,
+                claim_path,
             }),
         }
     }
@@ -579,6 +583,26 @@ impl EditPipeline {
                     old_text_in_buffer,
                 );
 
+                // Now that we know where this edit lands: is anyone else
+                // changing those definitions? If not, they're ours.
+                if let Some(path) = self.claim_path.clone() {
+                    let agent = action_log::file_claims::LocalAgent::AgentPanel {
+                        thread: context.thread.entity_id().as_u64(),
+                    };
+                    let symbols = buffer.read_with(cx, |buffer, _cx| {
+                        action_log::file_claims::definitions_in(&buffer.snapshot(), range.clone())
+                    });
+                    if let Some(conflict) = cx.update(|cx| {
+                        action_log::file_claims::find_conflict(cx, &path, &symbols, agent)
+                    }) {
+                        return Err(format!(
+                            "{path}: {} Don't change that code. Edit other functions, or tell your user \
+                             it's taken and ask whether to wait.",
+                            format!("{} is being changed right now by {}.", symbols.join(", "), conflict.describe())
+                        ));
+                    }
+                    cx.update(|cx| action_log::file_claims::claim_locally_in(cx, path, symbols, agent));
+                }
                 let text_snapshot = buffer.read_with(cx, |buffer, _cx| buffer.text_snapshot());
                 self.current_edit = Some(EditPipelineEntry::StreamingNewText {
                     streaming_diff: StreamingDiff::new(old_text_in_buffer),
@@ -705,8 +729,12 @@ impl EditSession {
             let agent = action_log::file_claims::LocalAgent::AgentPanel {
                 thread: context.thread.entity_id().as_u64(),
             };
-            if let Some(holder) = cx.update(|cx| {
-                action_log::file_claims::claim_conflict(cx, &relative_path, agent)
+            // A full rewrite needs the whole file; targeted edits only need
+            // nobody else to hold the whole of it, and each edit checks its
+            // own definitions once it knows where it lands.
+            if let Some(holder) = cx.update(|cx| match mode {
+                EditSessionMode::Write => action_log::file_claims::claim_conflict(cx, &relative_path, agent),
+                EditSessionMode::Edit => action_log::file_claims::whole_file_conflict(cx, &relative_path, agent),
             }) {
                 return Err(format!(
                     "{relative_path} is being edited right now by {holder}. Don't change it: work on other files, \
@@ -726,9 +754,9 @@ impl EditSession {
                     })
                 })
                 .flatten();
-            cx.update(|cx| {
-                action_log::file_claims::claim_locally(cx, relative_path, agent)
-            });
+            if matches!(mode, EditSessionMode::Write) {
+                cx.update(|cx| action_log::file_claims::claim_locally(cx, relative_path.clone(), agent));
+            }
 
             let Some(abs_path) =
                 cx.update(|cx| context.project.read(cx).absolute_path(&project_path, cx))
@@ -772,6 +800,7 @@ impl EditSession {
             }
         }
 
+        let claim_path = project_path.as_ref().map(|path| path.path.as_unix_str().to_string());
         let buffer = match project_path {
             Some(project_path) => context
                 .project
@@ -829,7 +858,7 @@ impl EditSession {
             old_text,
             diff,
             parser: StreamingParser::default(),
-            pipeline: Pipeline::new(mode, file_changed_since_last_read),
+            pipeline: Pipeline::new(mode, file_changed_since_last_read, claim_path),
             context,
             _finalize_diff_guard: finalize_diff_guard,
         })

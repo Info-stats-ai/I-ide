@@ -59,7 +59,9 @@ pub const CLAIM_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
 struct FileClaims {
-    local: HashMap<String, LocalClaim>,
+    // Per file, one claim per agent: several of this user's agents can work
+    // in one file at once, on different definitions.
+    local: HashMap<String, Vec<LocalClaim>>,
     team: HashMap<String, Vec<TeamClaim>>,
 }
 
@@ -114,23 +116,48 @@ pub fn find_conflict(cx: &App, path: &str, symbols: &[String], agent: LocalAgent
             });
         }
     }
-    let claim = claims.local.get(path)?;
-    if !claim.working || claim.agent == agent || claim.touched.elapsed() >= CLAIM_IDLE_TIMEOUT {
-        return None;
+    for claim in claims.local.get(path).into_iter().flatten() {
+        if !claim.working || claim.agent == agent || claim.touched.elapsed() >= CLAIM_IDLE_TIMEOUT {
+            continue;
+        }
+        if let Some(shared) = overlap(symbols, &claim.symbols) {
+            return Some(Conflict {
+                holder: claim.agent.label_for(agent).into(),
+                symbols: shared,
+                teammate: false,
+            });
+        }
     }
-    Some(Conflict {
-        holder: claim.agent.label_for(agent).into(),
-        symbols: overlap(symbols, &claim.symbols)?,
-        teammate: false,
-    })
+    None
+}
+
+/// Who else holds the *whole* of `path`. An agent about to make targeted
+/// edits checks this first; each edit then checks its own definitions.
+pub fn whole_file_conflict(cx: &App, path: &str, agent: LocalAgent) -> Option<SharedString> {
+    let claims = cx.try_global::<FileClaims>()?;
+    if let Some(claim) = claims.team.get(path).into_iter().flatten().find(|claim| claim.symbols.is_empty()) {
+        return Some(claim.holder.clone());
+    }
+    claims
+        .local
+        .get(path)
+        .into_iter()
+        .flatten()
+        .find(|claim| {
+            claim.working && claim.agent != agent && claim.symbols.is_empty() && claim.touched.elapsed() < CLAIM_IDLE_TIMEOUT
+        })
+        .map(|claim| claim.agent.label_for(agent).into())
 }
 
 /// Another of this user's agents edited `path` recently, even if it has
 /// finished. Its work may not be what `agent` last saw.
 pub fn recently_edited_by_other(cx: &App, path: &str, agent: LocalAgent) -> Option<SharedString> {
-    let claim = cx.try_global::<FileClaims>()?.local.get(path)?;
-    (claim.agent != agent && claim.touched.elapsed() < CLAIM_IDLE_TIMEOUT)
-        .then(|| claim.agent.label_for(agent).into())
+    cx.try_global::<FileClaims>()?
+        .local
+        .get(path)?
+        .iter()
+        .find(|claim| claim.agent != agent && claim.touched.elapsed() < CLAIM_IDLE_TIMEOUT)
+        .map(|claim| claim.agent.label_for(agent).into())
 }
 
 /// Records (or refreshes) `agent`'s claim on the whole of `path`.
@@ -141,34 +168,34 @@ pub fn claim_locally(cx: &mut App, path: String, agent: LocalAgent) {
 /// Records `agent`'s claim on `symbols` in `path` (empty: the whole file),
 /// adding to what it already holds there.
 pub fn claim_locally_in(cx: &mut App, path: String, symbols: Vec<String>, agent: LocalAgent) {
-    let local = &mut cx.default_global::<FileClaims>().local;
-    let symbols = match local.get(&path) {
-        Some(existing) if existing.agent == agent && existing.working => {
-            if existing.symbols.is_empty() || symbols.is_empty() {
+    let claims = cx.default_global::<FileClaims>().local.entry(path).or_default();
+    match claims.iter_mut().find(|claim| claim.agent == agent) {
+        Some(existing) => {
+            existing.symbols = if !existing.working {
+                symbols
+            } else if existing.symbols.is_empty() || symbols.is_empty() {
                 Vec::new()
             } else {
                 let mut merged = existing.symbols.clone();
                 merged.extend(symbols.into_iter().filter(|symbol| !existing.symbols.contains(symbol)));
                 merged
-            }
+            };
+            existing.touched = Instant::now();
+            existing.working = true;
         }
-        _ => symbols,
-    };
-    local.insert(
-        path,
-        LocalClaim {
+        None => claims.push(LocalClaim {
             agent,
             symbols,
             touched: Instant::now(),
             working: true,
-        },
-    );
+        }),
+    }
 }
 
 /// `agent` stopped (its turn ended or was cancelled): its files stop
 /// blocking this user's other agents.
 pub fn finish_turn(cx: &mut App, agent: LocalAgent) {
-    for claim in cx.default_global::<FileClaims>().local.values_mut() {
+    for claim in cx.default_global::<FileClaims>().local.values_mut().flatten() {
         if claim.agent == agent {
             claim.working = false;
         }
@@ -183,10 +210,13 @@ pub fn release_local(cx: &mut App, path: &str) {
 /// the whole file) — dropping any that went idle.
 pub fn local_claims(cx: &mut App) -> Vec<(String, LocalAgent, Vec<String>)> {
     let local = &mut cx.default_global::<FileClaims>().local;
-    local.retain(|_, claim| claim.touched.elapsed() < CLAIM_IDLE_TIMEOUT);
+    for claims in local.values_mut() {
+        claims.retain(|claim| claim.touched.elapsed() < CLAIM_IDLE_TIMEOUT);
+    }
+    local.retain(|_, claims| !claims.is_empty());
     let mut claims: Vec<(String, LocalAgent, Vec<String>)> = local
         .iter()
-        .map(|(path, claim)| (path.clone(), claim.agent, claim.symbols.clone()))
+        .flat_map(|(path, claims)| claims.iter().map(|claim| (path.clone(), claim.agent, claim.symbols.clone())))
         .collect();
     claims.sort_by(|a, b| a.0.cmp(&b.0));
     claims
@@ -195,6 +225,62 @@ pub fn local_claims(cx: &mut App) -> Vec<(String, LocalAgent, Vec<String>)> {
 /// Replaces the teammates' claims, as the collaboration server reports them.
 pub fn set_team_claims(cx: &mut App, claims: HashMap<String, Vec<TeamClaim>>) {
     cx.default_global::<FileClaims>().team = claims;
+}
+
+/// The definitions the text at `range` sits in, qualified by what they're
+/// nested in ("Store.add_loan"), from the buffer's outline; "(top level)" for
+/// code outside any definition.
+pub fn definitions_in(snapshot: &language::BufferSnapshot, range: std::ops::Range<usize>) -> Vec<String> {
+    use text::ToOffset as _;
+    let items: Vec<(usize, std::ops::Range<usize>, String)> = snapshot
+        .outline(None)
+        .items
+        .into_iter()
+        .map(|item| {
+            let name: String = item
+                .name_ranges
+                .iter()
+                .filter_map(|range| item.text.get(range.clone()))
+                .collect::<Vec<_>>()
+                .join("");
+            let name = if name.trim().is_empty() { item.text.to_string() } else { name };
+            let range = item.range.start.to_offset(snapshot)..item.range.end.to_offset(snapshot);
+            (item.depth, range, name.trim().to_string())
+        })
+        .collect();
+    definitions_touched(&items, range)
+}
+
+/// The definitions `edit` touches, qualified by what they're nested in
+/// ("TaskStore.complete"): the innermost ones, or "(top level)" for code
+/// outside any definition. `items` are outline entries in document order:
+/// depth, byte range, name.
+pub fn definitions_touched(items: &[(usize, std::ops::Range<usize>, String)], edit: std::ops::Range<usize>) -> Vec<String> {
+    let mut qualified = Vec::with_capacity(items.len());
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for (depth, _, name) in items {
+        while stack.last().is_some_and(|(parent_depth, _)| parent_depth >= depth) {
+            stack.pop();
+        }
+        let full = match stack.last() {
+            Some((_, parent)) => format!("{parent}.{name}"),
+            None => name.clone(),
+        };
+        stack.push((*depth, full.clone()));
+        qualified.push(full);
+    }
+    let touches = |range: &std::ops::Range<usize>| range.start < edit.end.max(edit.start + 1) && edit.start < range.end;
+    let touched: Vec<usize> = (0..items.len()).filter(|&i| touches(&items[i].1)).collect();
+    let innermost: Vec<String> = touched
+        .iter()
+        .filter(|&&i| {
+            !touched.iter().any(|&j| {
+                j != i && items[j].0 > items[i].0 && items[j].1.start >= items[i].1.start && items[j].1.end <= items[i].1.end
+            })
+        })
+        .map(|&i| qualified[i].clone())
+        .collect();
+    if innermost.is_empty() { vec!["(top level)".to_string()] } else { innermost }
 }
 
 pub fn clear_claims(cx: &mut App) {
@@ -274,6 +360,14 @@ mod tests {
             assert_eq!(conflict.describe(), "bob's agent (changing `TaskStore.complete`)");
             // Rewriting the whole file clashes with any claim in it.
             assert!(claim_conflict(cx, "store.py", LocalAgent::TeamAgent).is_some());
+
+            // Two of this user's agents can work in one file on different functions.
+            let thread_a = LocalAgent::AgentPanel { thread: 1 };
+            claim_locally_in(cx, "store.py".to_string(), vec!["Store.search".to_string()], thread_a);
+            claim_locally_in(cx, "store.py".to_string(), vec!["Store.add_loan".to_string()], LocalAgent::TeamAgent);
+            assert_eq!(find_conflict(cx, "store.py", &["Store.add_loan".to_string()], thread_a).map(|c| c.teammate), Some(false));
+            assert_eq!(find_conflict(cx, "store.py", &["Store.search".to_string()], LocalAgent::TeamAgent).map(|c| c.teammate), Some(false));
+            assert_eq!(whole_file_conflict(cx, "store.py", thread_a), None, "nobody holds the whole file");
 
             // This user's own agents follow the same rule, and claims add up.
             let thread = LocalAgent::AgentPanel { thread: 7 };
