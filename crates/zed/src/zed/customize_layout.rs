@@ -209,11 +209,15 @@ impl Render for CustomizeLayout {
                     ListItem::new(("layout-choice", row))
                         .spacing(ListItemSpacing::Sparse)
                         .toggle_state(row == self.selected)
-                        .start_slot(
+                        // Only what's on gets a check; the rest keep its space so labels line up.
+                        .start_slot(if on {
                             Icon::new(IconName::Check)
                                 .size(IconSize::Small)
-                                .color(if on { Color::Accent } else { Color::Hidden }),
-                        )
+                                .color(Color::Accent)
+                                .into_any_element()
+                        } else {
+                            div().size(IconSize::Small.rems()).into_any_element()
+                        })
                         .child(Label::new(choice.label()))
                         .end_slot::<KeyBinding>(shortcut)
                         .on_click(cx.listener(move |this, _, window, cx| {

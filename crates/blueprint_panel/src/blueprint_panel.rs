@@ -3063,11 +3063,18 @@ impl BlueprintPanel {
         self.chat_input_editor
             .update(cx, |editor, cx| editor.clear(window, cx));
         let agent_prompt = agent_mention_prompt(&text);
+        let (wants_ai, prompt) = match &agent_prompt {
+            Some(prompt) => (true, prompt.clone()),
+            None => ai_request(&text, self.send_to_ai),
+        };
+        // A message for this person's own AI is part of their agents' work, so
+        // it reaches the team only when they share that.
+        let keep_private = wants_ai && !self.may_share_agent_work();
         // In a session the server echoes the message back to everyone,
         // including us, so it lands in the feed through that path. Solo or
         // between sessions there's no echo, so it goes in directly.
         match (&self.auth, self.connection) {
-            (AuthState::LoggedIn { user_id, .. }, ConnectionState::Connected) => {
+            (AuthState::LoggedIn { user_id, .. }, ConnectionState::Connected) if !keep_private => {
                 let sender = user_id.clone();
                 self.send_wire_message(
                     BlueprintMessage::Chat {
@@ -3094,10 +3101,6 @@ impl BlueprintPanel {
                 cx,
             );
         }
-        let (wants_ai, prompt) = match agent_prompt {
-            Some(prompt) => (true, prompt),
-            None => ai_request(&text, self.send_to_ai),
-        };
         if self.connection == ConnectionState::Connected && !wants_ai {
             return;
         }
@@ -3756,7 +3759,8 @@ impl BlueprintPanel {
                         }
                         let reply = redact_secrets(&reply);
                         let label = format!("AI ({})", mode.label());
-                        if panel.connection == ConnectionState::Connected {
+                        // The full answer is a result: shared only at "everything".
+                        if panel.may_share_agent_work() && panel.sharing_level.allows(StepKind::Result) {
                             panel.send_wire_message(
                                 BlueprintMessage::AiReply {
                                     label: label.clone(),
