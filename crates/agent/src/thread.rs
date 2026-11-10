@@ -2392,6 +2392,12 @@ impl Thread {
             self.flush_pending_message(cx);
             return Task::ready(());
         };
+        action_log::partner_activity::record(
+            cx,
+            &self.id().0.to_string(),
+            action_log::partner_activity::Kind::Stopped,
+            String::new(),
+        );
 
         let prompt_id = running_turn.prompt_id.clone();
         let turn_task = running_turn.cancel();
@@ -2646,6 +2652,7 @@ impl Thread {
         let content = content.into_iter().map(Into::into).collect::<Arc<_>>();
         log::debug!("Thread::send content: {:?}", content);
 
+
         self.upsert_user_message(id, content, cx);
 
         self.send_existing(cx)
@@ -2875,6 +2882,25 @@ impl Thread {
         let event_stream = ThreadEventStream::new(events_tx);
         let message_ix = self.messages.len().saturating_sub(1);
         self.clear_summary();
+        // Every turn starts here, however the message was added: tell the
+        // user's other AI (the I-mode panel) what this thread was asked.
+        if let Some(message) = self.last_user_message() {
+            let task: String = message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    UserMessageContent::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            action_log::partner_activity::record(
+                cx,
+                &self.id().0.to_string(),
+                action_log::partner_activity::Kind::Task,
+                task,
+            );
+        }
         let tools = self.enabled_tools(cx);
         let (cancellation_tx, mut cancellation_rx) = watch::channel(false);
         let task = cx.spawn({
@@ -2903,6 +2929,22 @@ impl Thread {
                 }
 
                 _ = this.update(cx, |this, cx| this.flush_pending_message(cx));
+
+                // Tell the user's other AI how this turn ended.
+                _ = this.update(cx, |this, cx| {
+                    use action_log::partner_activity::{Kind, record};
+                    let thread = this.id().0.to_string();
+                    match &turn_result {
+                        Ok(()) => {
+                            let answer = match this.last_message() {
+                                Some(Message::Agent(message)) => message.to_markdown(),
+                                _ => String::new(),
+                            };
+                            record(cx, &thread, Kind::Done, answer);
+                        }
+                        Err(error) => record(cx, &thread, Kind::Failed, format!("{error:#}")),
+                    }
+                });
 
                 match turn_result {
                     Ok(()) => {
@@ -3797,6 +3839,15 @@ impl Thread {
                 title = tool.initial_title(input, cx);
             }
             kind = tool.kind();
+        }
+        if tool_use.is_input_complete {
+            let thread = self.id().0.to_string();
+            action_log::partner_activity::record(
+                cx,
+                &thread,
+                action_log::partner_activity::Kind::Action,
+                format!("{}: {}", tool_use.name, title),
+            );
         }
 
         self.send_or_update_tool_use(&tool_use, title, kind, owning_message_ix, event_stream);

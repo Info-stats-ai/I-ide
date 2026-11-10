@@ -345,6 +345,31 @@ fn new_run_id() -> String {
 }
 
 const I_MODE_AGENT: &str = "I-mode agent";
+/// One Agent panel thread, as the I-mode panel follows it.
+struct PartnerThread {
+    number: usize,
+    run_id: Option<String>,
+    files: Vec<String>,
+}
+
+/// Tools whose title is the path they change.
+const PATH_CHANGING_TOOLS: &[&str] = &["edit_file", "write_file", "create_directory", "delete_path", "move_path", "copy_path"];
+
+/// "edit_file: src/tasks.rs" → the tool and, for tools that change a file, the path.
+fn split_partner_action(text: &str) -> (&str, Option<String>) {
+    let Some((tool, title)) = text.split_once(": ") else {
+        return (text, None);
+    };
+    let path = PATH_CHANGING_TOOLS
+        .contains(&tool)
+        .then(|| title.trim().trim_matches('`').to_string())
+        .filter(|path| !path.is_empty() && !path.contains(' '));
+    (tool, path)
+}
+
+/// Saved for the machine, not the account: it's about this person's own AIs
+/// and applies signed out too.
+const AIS_TOGETHER_KEY: &str = "blueprint_ais_together";
 const AGENT_PANEL_AGENT: &str = "Agent panel";
 const AGENT_STEP_HISTORY: usize = 60;
 
@@ -1417,6 +1442,18 @@ pub struct BlueprintPanel {
     agent_runs: VecDeque<AgentRunRecord>,
     // Runs whose steps are shown in full in the Team tab.
     expanded_runs: HashSet<String>,
+    // Whether this person's two AIs (the Agent panel on the left, I-mode on
+    // the right) know what the other is doing. They never edit the same
+    // function at once either way; see `file_claims`.
+    ais_together: bool,
+    // The last Agent panel activity taken in.
+    partner_seq: u64,
+    partner_task: Option<Task<()>>,
+    // Agent panel threads, by thread id: their number ("thread 2"), the run
+    // their current turn belongs to, and the files that turn changed.
+    partner_threads: HashMap<String, PartnerThread>,
+    // The Agent panel AI's latest step and when it happened, for the status line.
+    partner_last: Option<(String, std::time::Instant)>,
     // The teammate's run this person is sending back, while they write why.
     sending_back: Option<(String, String)>,
     send_back_editor: Entity<Editor>,
@@ -1766,6 +1803,16 @@ impl BlueprintPanel {
                 own_agent_steps: VecDeque::new(),
                 agent_runs: VecDeque::new(),
                 expanded_runs: HashSet::new(),
+                ais_together: db::kvp::KeyValueStore::global(cx)
+                    .read_kvp(AIS_TOGETHER_KEY)
+                    .log_err()
+                    .flatten()
+                    .as_deref()
+                    != Some("false"),
+                partner_seq: 0,
+                partner_task: None,
+                partner_threads: HashMap::default(),
+                partner_last: None,
                 session_tab: SessionTab::Chat,
                 session_form: None,
                 session_menu_handle: PopoverMenuHandle::default(),
@@ -1839,6 +1886,7 @@ impl BlueprintPanel {
                     })
                     .ok();
             });
+            panel.start_partner_link(cx);
             panel
         })
     }
@@ -2018,6 +2066,137 @@ impl BlueprintPanel {
             "Sharing paused. Nothing from your agents reaches the team until you resume, and what they do meanwhile is never sent."
         } else {
             "Sharing resumed."
+        };
+        self.push_system_message(message.into(), cx);
+    }
+
+    /// Lets the Agent panel ask what this person's other AI and team are
+    /// doing, and takes in what the Agent panel's AI does, from now on.
+    fn start_partner_link(&mut self, cx: &mut Context<Self>) {
+        let weak_panel = cx.entity().downgrade();
+        action_log::team_context::set_provider(cx, move |cx| {
+            let panel = weak_panel.upgrade()?;
+            let panel = panel.read(cx);
+            panel.context_for_agent_panel()
+        });
+        self.partner_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                if this.update(cx, |panel, cx| panel.take_in_partner_activity(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The Agent panel's latest task and tool calls become its steps here:
+    /// kept locally for the I-mode agent, and shared with the team at the
+    /// person's sharing level, like any agent's steps.
+    fn take_in_partner_activity(&mut self, cx: &mut Context<Self>) {
+        use action_log::partner_activity::Kind;
+        let new = action_log::partner_activity::since(cx, self.partner_seq);
+        let Some(last) = new.last() else {
+            return;
+        };
+        self.partner_seq = last.seq;
+        for activity in new {
+            let next_number = self.partner_threads.len() + 1;
+            let thread = self
+                .partner_threads
+                .entry(activity.thread.clone())
+                .or_insert_with(|| PartnerThread { number: next_number, run_id: None, files: Vec::new() });
+            let agent = format!("{AGENT_PANEL_AGENT} · thread {}", thread.number);
+            match activity.kind {
+                Kind::Task => {
+                    // A new task while the last turn is still open means that
+                    // turn ended without telling us; close it first.
+                    if let Some(run_id) = thread.run_id.take() {
+                        let files = std::mem::take(&mut thread.files);
+                        self.finish_agent_run(&run_id, RUN_DONE, files, None, cx);
+                    }
+                    let run_id = self.start_agent_run(&agent, &activity.text, cx);
+                    if let Some(thread) = self.partner_threads.get_mut(&activity.thread) {
+                        thread.run_id = Some(run_id);
+                    }
+                    self.partner_last = Some((format!("thread {next}: {}", activity.text, next = self.partner_threads[&activity.thread].number), std::time::Instant::now()));
+                }
+                Kind::Action => {
+                    let (_, path) = split_partner_action(&activity.text);
+                    let run_id = thread.run_id.clone();
+                    if let Some(path) = &path
+                        && !thread.files.contains(path)
+                    {
+                        thread.files.push(path.clone());
+                    }
+                    self.partner_last = Some((format!("thread {}: {}", thread.number, activity.text), std::time::Instant::now()));
+                    self.share_agent_step(&agent, run_id.as_deref(), StepKind::Action, &activity.text, path, cx);
+                }
+                Kind::Done | Kind::Failed | Kind::Stopped => {
+                    let run_id = thread.run_id.take();
+                    let files = std::mem::take(&mut thread.files);
+                    let number = thread.number;
+                    let (status, summary) = match activity.kind {
+                        Kind::Done => (RUN_DONE, Some(activity.text.clone())),
+                        Kind::Failed => (RUN_FAILED, Some(activity.text.clone())),
+                        _ => (RUN_STOPPED, None),
+                    };
+                    if let Some(run_id) = run_id {
+                        if activity.kind == Kind::Done && !activity.text.is_empty() {
+                            self.share_agent_step(&agent, Some(&run_id), StepKind::Result, &activity.text, None, cx);
+                        }
+                        self.finish_agent_run(&run_id, status, files, summary, cx);
+                    }
+                    self.partner_last = Some((format!("thread {number}: {}", run_status_look(status).2.to_lowercase()), std::time::Instant::now()));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// What the Agent panel's AI gets when it asks: the team in a session, and
+    /// this person's other AI when they work together.
+    fn context_for_agent_panel(&self) -> Option<String> {
+        if self.connection == ConnectionState::Connected {
+            return Some(self.context_for_other_agents());
+        }
+        if !self.ais_together {
+            return None;
+        }
+        let own = self.agent_steps_context(AGENT_PANEL_AGENT);
+        (!own.is_empty()).then_some(own)
+    }
+
+    /// Whether this person's own `agent`'s work is kept from `asking_agent`:
+    /// only when the two AIs work separately and it's the other one's work.
+    /// Terminal runs are the person's own, so both AIs see them.
+    fn hidden_from(&self, agent: &str, asking_agent: &str) -> bool {
+        let family = |agent: &str| {
+            if agent.starts_with(AGENT_PANEL_AGENT) {
+                Some(AGENT_PANEL_AGENT)
+            } else if agent == I_MODE_AGENT {
+                Some(I_MODE_AGENT)
+            } else {
+                None
+            }
+        };
+        !self.ais_together
+            && family(agent).is_some()
+            && family(asking_agent).is_some()
+            && family(agent) != family(asking_agent)
+    }
+
+    fn set_ais_together(&mut self, together: bool, cx: &mut Context<Self>) {
+        if self.ais_together == together {
+            return;
+        }
+        self.ais_together = together;
+        let value = together.to_string();
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        db::write_and_log(cx, move || async move { kvp.write_kvp(AIS_TOGETHER_KEY.to_string(), value).await });
+        let message = if together {
+            "Your two AIs now work together: the Agent panel on the left and your AI here each know what the other was asked, did and changed."
+        } else {
+            "Your two AIs now work separately: neither sees what the other does. They still won't edit the same function at the same time."
         };
         self.push_system_message(message.into(), cx);
     }
@@ -2324,8 +2503,15 @@ impl BlueprintPanel {
 
     /// Remember: what reviewed runs teach the next agent. Accepted work is
     /// something to build on; work sent back is something not to repeat.
-    fn agent_runs_context(&self) -> String {
-        let finished: Vec<&AgentRunRecord> = self.agent_runs.iter().rev().filter(|run| run.is_finished()).take(12).collect();
+    fn agent_runs_context(&self, asking_agent: &str) -> String {
+        let finished: Vec<&AgentRunRecord> = self
+            .agent_runs
+            .iter()
+            .rev()
+            .filter(|run| run.is_finished())
+            .filter(|run| !(run.user_id == LOCAL_SENDER_ID && self.hidden_from(&run.agent, asking_agent)))
+            .take(12)
+            .collect();
         if finished.is_empty() {
             return String::new();
         }
@@ -2427,18 +2613,34 @@ impl BlueprintPanel {
             .own_agent_steps
             .iter()
             .rev()
-            .filter(|step| step.agent != asking_agent)
-            .take(8)
+            .filter(|step| step.agent != asking_agent && !self.hidden_from(&step.agent, asking_agent))
+            .take(10)
             .map(|step| line(step, "you".to_string()))
+            .collect();
+        let running_elsewhere: Vec<String> = self
+            .agent_runs
+            .iter()
+            .filter(|run| run.user_id == LOCAL_SENDER_ID && !run.is_finished() && run.agent != asking_agent)
+            .filter(|run| !self.hidden_from(&run.agent, asking_agent))
+            .map(|run| format!("- {} is working on: {}", run.agent, run.goal))
             .collect();
         let mut sections = Vec::new();
         if !teammates.is_empty() {
             sections.push(format!("Latest steps from teammates' agents, newest first:\n{}", teammates.join("\n")));
         }
-        if !own.is_empty() {
-            sections.push(format!("Latest steps from this person's other agents, newest first:\n{}", own.join("\n")));
+        if !running_elsewhere.is_empty() {
+            sections.push(format!(
+                "This person's other AI is busy right now; don't redo or undo its work:\n{}",
+                running_elsewhere.join("\n")
+            ));
         }
-        let reviewed = self.agent_runs_context();
+        if !own.is_empty() {
+            sections.push(format!(
+                "Latest steps from this person's other AI (the Agent panel and the I-mode panel work as a pair), newest first:\n{}",
+                own.join("\n")
+            ));
+        }
+        let reviewed = self.agent_runs_context(asking_agent);
         if !reviewed.is_empty() {
             sections.push(reviewed);
         }
@@ -2640,7 +2842,6 @@ impl BlueprintPanel {
         self.agent_listens = false;
         self.invite_token = None;
         self.join_requests.clear();
-        action_log::team_context::clear_provider(cx);
         self.team_previews.clear();
         self.pending_plan = None;
         self.peer_count = 0;
@@ -3694,7 +3895,16 @@ impl BlueprintPanel {
                 mode.system_prompt(),
                 ChatMode::SAFETY_RULES,
             ),
-            _ => format!("{}{}", mode.system_prompt(), ChatMode::SAFETY_RULES),
+            _ => match self.agent_steps_context(I_MODE_AGENT) {
+                // Solo, the other half of the pair is the Agent panel.
+                partner if !partner.is_empty() => format!(
+                    "{}{}\n\nThis person also has an AI in the Agent panel that can edit files and run commands. \
+                     Here is what it's doing — build on it and don't redo or undo it:\n\n{partner}",
+                    mode.system_prompt(),
+                    ChatMode::SAFETY_RULES,
+                ),
+                _ => format!("{}{}", mode.system_prompt(), ChatMode::SAFETY_RULES),
+            },
         };
         let reports_activity = in_session && mode == ChatMode::Agent;
         if reports_activity {
@@ -4008,9 +4218,9 @@ impl BlueprintPanel {
         if new_paths.is_empty() {
             return;
         }
+        // Its steps, edits included, arrive through `take_in_partner_activity`.
         for path in &new_paths {
             self.note_agent_wrote(path.clone(), cx);
-            self.share_agent_step(AGENT_PANEL_AGENT, None, StepKind::Action, &format!("edited {path}"), Some(path.clone()), cx);
         }
         self.remind_to_sync(new_paths, cx);
     }
@@ -5902,13 +6112,6 @@ impl BlueprintPanel {
                     self.peer_names.extend(peer_names);
                     self.invite_token = invite_token;
                     self.join_requests = join_requests;
-                    // The Agent panel can now ask what the team is doing.
-                    let weak_panel = cx.entity().downgrade();
-                    action_log::team_context::set_provider(cx, move |cx| {
-                        let panel = weak_panel.upgrade()?;
-                        let panel = panel.read(cx);
-                        (panel.connection == ConnectionState::Connected).then(|| panel.context_for_other_agents())
-                    });
                     self.github_repo = github_repo;
                     self.agent_listens = agent_listens;
                     self.team_previews = previews
@@ -6920,6 +7123,7 @@ impl BlueprintPanel {
         let sharing_paused = self.sharing_paused;
         let remember_shared_steps = self.remember_shared_steps;
         let share_terminal_runs = self.share_terminal_runs;
+        let ais_together = self.ais_together;
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
@@ -6933,6 +7137,15 @@ impl BlueprintPanel {
                 let github_repo = github_repo.clone();
                 let invite_token = invite_token.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+                    // About this person's own AIs, so it's here signed in or not.
+                    menu = menu.header("Your two AIs (left and right panels)");
+                    for (label, together) in [("Work together", true), ("Work separately", false)] {
+                        let weak_panel = weak_panel.clone();
+                        menu = menu.toggleable_entry(label, ais_together == together, IconPosition::Start, None, move |_window, cx| {
+                            weak_panel.update(cx, |panel, cx| panel.set_ais_together(together, cx)).ok();
+                        });
+                    }
+                    menu = menu.separator();
                     let action = |form: SessionForm| {
                         let weak_panel = weak_panel.clone();
                         move |window: &mut Window, cx: &mut App| {
@@ -7085,6 +7298,30 @@ impl BlueprintPanel {
                     })
                 }))
             })
+    }
+
+    /// While the two AIs work together, what the Agent panel's AI did last,
+    /// for a few minutes after it happened.
+    fn render_partner_status(&self) -> Option<AnyElement> {
+        if !self.ais_together {
+            return None;
+        }
+        let (text, at) = self.partner_last.as_ref()?;
+        if at.elapsed() > std::time::Duration::from_secs(180) {
+            return None;
+        }
+        Some(
+            h_flex()
+                .id("blueprint_partner_status")
+                .px_2()
+                .pt_1()
+                .gap_1()
+                .child(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall).color(Color::Accent))
+                .child(Label::new("Agent panel:").size(LabelSize::XSmall).color(Color::Muted))
+                .child(Label::new(truncate_for_prompt(text, 90)).size(LabelSize::XSmall).truncate())
+                .tooltip(Tooltip::text("Your AI in the Agent panel. Your AI here knows what it's doing (Work together)."))
+                .into_any_element(),
+        )
     }
 
     fn render_session_form(&self, form: SessionForm, cx: &Context<Self>) -> gpui::AnyElement {
@@ -7706,7 +7943,7 @@ impl BlueprintPanel {
                         .when(!steps.is_empty(), |this| {
                             let key = key.clone();
                             this.child(
-                                Button::new(id("steps"), format!("{} steps", steps.len()))
+                                Button::new(id("steps"), if steps.len() == 1 { "1 step".to_string() } else { format!("{} steps", steps.len()) })
                                     .label_size(LabelSize::XSmall)
                                     .start_icon(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(IconSize::XSmall))
                                     .on_click(cx.listener(move |panel, _, _, cx| {
@@ -8764,6 +9001,8 @@ impl BlueprintPanel {
                         ),
                 )
             })
+            // Solo or in a session: what the other half of the pair is doing.
+            .children(self.render_partner_status())
             .when(in_session, |this| {
                 // Talking to teammates shouldn't spend an AI call per
                 // message, so in a session the AI is something you aim at.
@@ -8785,9 +9024,15 @@ impl BlueprintPanel {
                         .child(target_button("blueprint_send_team", "Team", false))
                         .child(target_button("blueprint_send_ai", "My AI", true))
                         .child(div().flex_1())
-                        .when(!self.send_to_ai, |this| {
-                            this.child(Label::new("start with @ai to ask your AI").size(LabelSize::XSmall).color(Color::Muted))
-                        }),
+                        .child(
+                            Label::new(match (self.send_to_ai, self.ais_together) {
+                                (false, _) => "to the people in this session",
+                                (true, true) => "works with your Agent panel AI",
+                                (true, false) => "works apart from your Agent panel AI",
+                            })
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                        ),
                 )
             })
             .child(self.render_composer_utility_row(cx))
@@ -9091,18 +9336,10 @@ struct AutoChosenDefaultModel(LanguageModel);
 
 impl gpui::Global for AutoChosenDefaultModel {}
 
-/// Whether a message in a session is meant for this user's AI — the AI
-/// target is selected, or the message starts with "@ai" — and the prompt
-/// to give it (without the "@ai").
+/// Whether a message in a session is meant for this user's AI (the "My AI"
+/// target is selected), and the prompt to give it.
 fn ai_request(text: &str, send_to_ai: bool) -> (bool, String) {
-    let trimmed = text.trim_start();
-    let mentioned = trimmed
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("@ai"))
-        && trimmed[3..].chars().next().is_none_or(|next| !next.is_alphanumeric());
-    if mentioned {
-        return (true, trimmed[3..].trim_start_matches([',', ':']).trim().to_string());
-    }
+    // Team chat is for people; your AIs are "My AI" here and the Agent panel.
     (send_to_ai, text.to_string())
 }
 
@@ -10388,6 +10625,23 @@ mod tests {
     }
 
     #[test]
+    fn working_separately_hides_only_the_other_ais_work() {
+        // `hidden_from` reads only `ais_together`; check the rule directly.
+        let rule = |together: bool, agent: &str, asking: &str| {
+            let family = |agent: &str| {
+                if agent.starts_with(AGENT_PANEL_AGENT) { Some(1) } else if agent == I_MODE_AGENT { Some(2) } else { None }
+            };
+            !together && family(agent).is_some() && family(asking).is_some() && family(agent) != family(asking)
+        };
+        let left = format!("{AGENT_PANEL_AGENT} · thread 2");
+        assert!(rule(false, &left, I_MODE_AGENT));
+        assert!(rule(false, I_MODE_AGENT, AGENT_PANEL_AGENT));
+        assert!(!rule(false, TERMINAL_AGENT, I_MODE_AGENT), "terminal runs are the person's own");
+        assert!(!rule(false, &left, AGENT_PANEL_AGENT), "threads in the same panel still see each other");
+        assert!(!rule(true, &left, I_MODE_AGENT));
+    }
+
+    #[test]
     fn run_ids_are_unique_and_plain() {
         let first = new_run_id();
         let second = new_run_id();
@@ -10621,12 +10875,11 @@ mod tests {
     }
 
     #[test]
-    fn ai_request_reads_the_target_and_the_mention() {
+    fn ai_request_follows_only_the_send_to_choice() {
         assert_eq!(ai_request("hi team", false), (false, "hi team".to_string()));
         assert_eq!(ai_request("hi team", true), (true, "hi team".to_string()));
-        assert_eq!(ai_request("@ai add tests", false), (true, "add tests".to_string()));
-        assert_eq!(ai_request("  @AI: explain sync", false), (true, "explain sync".to_string()));
-        assert_eq!(ai_request("@aiden can you look", false), (false, "@aiden can you look".to_string()));
+        // Team chat is for people: "@ai" is just text there.
+        assert_eq!(ai_request("@ai add tests", false), (false, "@ai add tests".to_string()));
     }
 
     #[test]

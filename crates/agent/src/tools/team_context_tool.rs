@@ -6,17 +6,19 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use ui::SharedString;
 
-/// Get what the user's team is doing in their shared I-mode session: who is in
-/// it and which files they have open, the agreed plan and shared reference,
-/// the work split, other agents' current work, recently changed files, and the
-/// latest team chat.
+/// Get what the user's other AI and their team are doing. The user has two
+/// AIs that can both edit files and run commands: you, in the Agent panel, and
+/// another in the I-mode panel. When the user has them work together, this
+/// returns what the other AI was asked, is doing now and has changed. In a team
+/// session it also returns who is in it, the agreed plan and shared reference,
+/// the work split, teammates' agents' work, changed files and the latest chat.
 ///
-/// Use this only when the user's request depends on the team: "what did we
-/// decide", "who's working on X", "is anyone editing this file", or before
-/// changing code a teammate might be working on. Don't call it for requests
-/// that are only about the code in front of you.
+/// Call it before changing files, so you don't redo or undo work the other AI
+/// just did, and when the request depends on the team ("what did we decide",
+/// "who's working on X"). Don't call it for questions only about the code in
+/// front of you.
 ///
-/// Returns a short note when the user isn't in a team session.
+/// Returns a short note when there's nothing to report.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TeamContextToolInput {}
 
@@ -33,7 +35,7 @@ impl AgentTool for TeamContextTool {
     }
 
     fn initial_title(&self, _input: Result<Self::Input, serde_json::Value>, _cx: &mut App) -> SharedString {
-        "Check the team's session".into()
+        "Check the other AI and the team".into()
     }
 
     fn run(
@@ -47,7 +49,7 @@ impl AgentTool for TeamContextTool {
             Ok(cx
                 .update(|cx| action_log::team_context::current(cx))
                 .unwrap_or_else(|| {
-                    "The user isn't in a team (I-mode) session right now, so there's no team context.".to_string()
+                    "Nothing to report: the user isn't in a team session, and either their two AIs work separately or the other one hasn't done anything yet.".to_string()
                 }))
         })
     }

@@ -60,6 +60,9 @@ use crate::{
 };
 use agent_settings::AgentSettings;
 use ai_onboarding::AgentPanelOnboarding;
+
+/// See `should_render_new_user_onboarding`.
+const I_IDE_HAS_NO_HOSTED_PLAN: bool = true;
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
 use audio::{Audio, Sound};
@@ -6314,6 +6317,11 @@ impl AgentPanel {
     }
 
     fn should_render_new_user_onboarding(&mut self, cx: &mut Context<Self>) -> bool {
+        // I-IDE has no hosted AI plan to sign up for: everyone brings their
+        // own keys or agents, so the plan and trial upsell never shows.
+        if I_IDE_HAS_NO_HOSTED_PLAN {
+            return false;
+        }
         if self
             .new_user_onboarding_upsell_dismissed
             .load(Ordering::Acquire)
@@ -6380,7 +6388,7 @@ impl AgentPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        if !self.should_render_trial_end_upsell(cx) {
+        if I_IDE_HAS_NO_HOSTED_PLAN || !self.should_render_trial_end_upsell(cx) {
             return None;
         }
 

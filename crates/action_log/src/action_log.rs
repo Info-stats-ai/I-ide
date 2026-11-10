@@ -1,4 +1,5 @@
 pub mod file_claims;
+pub mod partner_activity;
 pub mod team_context;
 
 use anyhow::{Context as _, Result};
