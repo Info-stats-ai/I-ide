@@ -178,7 +178,8 @@ impl SharingLevel {
     fn allows(self, kind: StepKind) -> bool {
         match self {
             Self::Off => false,
-            Self::Actions => kind == StepKind::Action,
+            // The goal and what was done; not the thinking or the output.
+            Self::Actions => matches!(kind, StepKind::Plan | StepKind::Action),
             Self::Reasoning => kind != StepKind::Result,
             Self::Everything => true,
         }
@@ -189,6 +190,7 @@ impl SharingLevel {
 /// came back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StepKind {
+    Plan,
     Reasoning,
     Action,
     Result,
@@ -197,6 +199,7 @@ enum StepKind {
 impl StepKind {
     fn key(self) -> &'static str {
         match self {
+            Self::Plan => "plan",
             Self::Reasoning => "reasoning",
             Self::Action => "action",
             Self::Result => "result",
@@ -213,6 +216,88 @@ struct AgentStep {
     text: String,
     #[serde(default)]
     path: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+/// One task an agent took on, from goal to review. The server relays these;
+/// this person's own runs are also kept locally while they're solo.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct AgentRunRecord {
+    user_id: String,
+    run_id: String,
+    agent: String,
+    goal: String,
+    status: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    reviews: Vec<RunReviewRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct RunReviewRecord {
+    reviewer_id: String,
+    verdict: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+impl AgentRunRecord {
+    fn is_finished(&self) -> bool {
+        self.status != RUN_RUNNING
+    }
+
+    fn accepted_by(&self) -> impl Iterator<Item = &RunReviewRecord> {
+        self.reviews.iter().filter(|review| review.verdict == VERDICT_ACCEPTED)
+    }
+
+    fn changes_from(&self) -> impl Iterator<Item = &RunReviewRecord> {
+        self.reviews.iter().filter(|review| review.verdict == VERDICT_CHANGES)
+    }
+}
+
+const RUN_RUNNING: &str = "running";
+const RUN_DONE: &str = "done";
+const RUN_FAILED: &str = "failed";
+const RUN_STOPPED: &str = "stopped";
+const VERDICT_ACCEPTED: &str = "accepted";
+const VERDICT_CHANGES: &str = "changes";
+const AGENT_RUN_HISTORY: usize = 30;
+
+/// What each run status looks like: one icon and color per state, used
+/// everywhere a run appears.
+fn run_status_look(status: &str) -> (IconName, Color, &'static str) {
+    match status {
+        RUN_RUNNING => (IconName::LoadCircle, Color::Accent, "Running"),
+        RUN_DONE => (IconName::Check, Color::Success, "Done"),
+        RUN_FAILED => (IconName::XCircle, Color::Error, "Failed"),
+        _ => (IconName::Stop, Color::Muted, "Stopped"),
+    }
+}
+
+/// The icon for a step kind: plan, think, act, result.
+fn step_icon(agent: &str, kind: &str) -> IconName {
+    match kind {
+        "plan" => IconName::ListTodo,
+        "reasoning" => IconName::ToolThink,
+        "action" => IconName::ToolHammer,
+        _ if agent == TERMINAL_AGENT => IconName::ToolTerminal,
+        _ => IconName::Return,
+    }
+}
+
+/// A run id that's unique for this person without needing a random source.
+fn new_run_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    format!("run-{millis:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 const I_MODE_AGENT: &str = "I-mode agent";
@@ -567,6 +652,25 @@ enum BlueprintMessage {
         text: String,
         path: Option<String>,
         remember: bool,
+        run_id: Option<String>,
+    },
+    // A run started or changed: goal, status, files, and (at the "everything"
+    // level) its summary.
+    AgentRun {
+        run_id: String,
+        agent: String,
+        goal: String,
+        status: String,
+        files: Vec<String>,
+        summary: Option<String>,
+        remember: bool,
+    },
+    // This person's verdict on a teammate's finished run.
+    AgentRunReview {
+        user_id: String,
+        run_id: String,
+        verdict: String,
+        note: Option<String>,
     },
 }
 
@@ -732,6 +836,8 @@ enum ServerNotice {
         #[serde(default)]
         agent_steps: Vec<AgentStep>,
         #[serde(default)]
+        agent_runs: Vec<AgentRunRecord>,
+        #[serde(default)]
         claims: Vec<WireClaim>,
     },
     ChatPage {
@@ -763,6 +869,9 @@ enum ServerNotice {
         activity: Option<AgentActivity>,
     },
     AgentStep(AgentStep),
+    AgentRun {
+        run: AgentRunRecord,
+    },
     Claims {
         claims: Vec<WireClaim>,
     },
@@ -1249,6 +1358,10 @@ pub struct BlueprintPanel {
     // Teammates' latest shared steps, and this person's own agents' steps.
     team_agent_steps: VecDeque<AgentStep>,
     own_agent_steps: VecDeque<AgentStep>,
+    // Agent runs: this person's (kept as `LOCAL_SENDER_ID`) and teammates'.
+    agent_runs: VecDeque<AgentRunRecord>,
+    // Runs whose steps are shown in full in the Team tab.
+    expanded_runs: HashSet<String>,
     session_tab: SessionTab,
     session_form: Option<SessionForm>,
     session_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1578,6 +1691,8 @@ impl BlueprintPanel {
                 terminal_run_status: HashMap::default(),
                 team_agent_steps: VecDeque::new(),
                 own_agent_steps: VecDeque::new(),
+                agent_runs: VecDeque::new(),
+                expanded_runs: HashSet::new(),
                 session_tab: SessionTab::Chat,
                 session_form: None,
                 session_menu_handle: PopoverMenuHandle::default(),
@@ -1866,7 +1981,7 @@ impl BlueprintPanel {
         }
         let share = self.share_terminal_runs && self.sharing_level != SharingLevel::Off;
         for text in finished {
-            self.record_agent_step(TERMINAL_AGENT, StepKind::Result, &text, None, share, cx);
+            self.record_agent_step(TERMINAL_AGENT, None, StepKind::Result, &text, None, share, cx);
         }
     }
 
@@ -1890,14 +2005,190 @@ impl BlueprintPanel {
     /// Records one of this person's agents' steps: always locally, so their
     /// own agents see each other's work, and with the session only at the
     /// level they chose and never for private or secret files.
-    fn share_agent_step(&mut self, agent: &str, kind: StepKind, text: &str, path: Option<String>, cx: &mut Context<Self>) {
+    fn share_agent_step(
+        &mut self,
+        agent: &str,
+        run_id: Option<&str>,
+        kind: StepKind,
+        text: &str,
+        path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let share = self.sharing_level.allows(kind);
-        self.record_agent_step(agent, kind, text, path, share, cx);
+        self.record_agent_step(agent, run_id, kind, text, path, share, cx);
+    }
+
+    /// Whether anything about this person's agents may reach the session now.
+    fn may_share_agent_work(&self) -> bool {
+        self.connection == ConnectionState::Connected
+            && !self.sharing_paused
+            && self.sharing_level != SharingLevel::Off
+    }
+
+    /// Plan: an agent takes on a goal. The run is kept locally either way, and
+    /// shared at any level but Off.
+    fn start_agent_run(&mut self, agent: &str, goal: &str, cx: &mut Context<Self>) -> String {
+        let run_id = new_run_id();
+        let goal = redact_secrets(&truncate_for_prompt(goal.trim(), 500));
+        self.agent_runs.push_back(AgentRunRecord {
+            user_id: LOCAL_SENDER_ID.to_string(),
+            run_id: run_id.clone(),
+            agent: agent.to_string(),
+            goal: goal.clone(),
+            status: RUN_RUNNING.to_string(),
+            files: Vec::new(),
+            summary: None,
+            reviews: Vec::new(),
+        });
+        while self.agent_runs.len() > AGENT_RUN_HISTORY {
+            self.agent_runs.pop_front();
+        }
+        self.share_agent_step(agent, Some(&run_id), StepKind::Plan, &goal, None, cx);
+        self.send_agent_run(&run_id, cx);
+        cx.notify();
+        run_id
+    }
+
+    /// Finish: how the run ended, the files it changed, and its last answer.
+    fn finish_agent_run(&mut self, run_id: &str, status: &str, files: Vec<String>, summary: Option<String>, cx: &mut Context<Self>) {
+        let Some(run) = self
+            .agent_runs
+            .iter_mut()
+            .find(|run| run.user_id == LOCAL_SENDER_ID && run.run_id == run_id && !run.is_finished())
+        else {
+            return;
+        };
+        run.status = status.to_string();
+        let mut files = files;
+        files.sort();
+        files.dedup();
+        run.files = files;
+        run.summary = summary
+            .map(|summary| redact_secrets(&truncate_for_prompt(summary.trim(), 1_500)))
+            .filter(|summary| !summary.is_empty());
+        self.send_agent_run(run_id, cx);
+        cx.notify();
+    }
+
+    /// Marks every run still going as stopped, when the person stops the AI.
+    fn stop_agent_runs(&mut self, cx: &mut Context<Self>) {
+        let running: Vec<(String, Vec<String>)> = self
+            .agent_runs
+            .iter()
+            .filter(|run| run.user_id == LOCAL_SENDER_ID && !run.is_finished())
+            .map(|run| (run.run_id.clone(), run.files.clone()))
+            .collect();
+        for (run_id, files) in running {
+            self.finish_agent_run(&run_id, RUN_STOPPED, files, None, cx);
+        }
+    }
+
+    /// Sends this person's run as the session should see it: never private or
+    /// secret files, and the summary only at the "everything" level.
+    fn send_agent_run(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if !self.may_share_agent_work() {
+            return;
+        }
+        let Some(run) = self
+            .agent_runs
+            .iter()
+            .find(|run| run.user_id == LOCAL_SENDER_ID && run.run_id == run_id)
+            .cloned()
+        else {
+            return;
+        };
+        let files = run
+            .files
+            .into_iter()
+            .filter(|path| !is_sensitive_path(path) && !path_is_private(path, &self.private_paths))
+            .collect();
+        let summary = run.summary.filter(|_| self.sharing_level.allows(StepKind::Result));
+        self.send_wire_message(
+            BlueprintMessage::AgentRun {
+                run_id: run.run_id,
+                agent: run.agent,
+                goal: run.goal,
+                status: run.status,
+                files,
+                summary,
+                remember: self.remember_shared_steps,
+            },
+            cx,
+        );
+    }
+
+    /// Review: this person's verdict on a teammate's finished run. The run
+    /// updates when the server confirms it.
+    fn review_agent_run(&mut self, owner_id: String, run_id: String, verdict: &str, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        self.send_wire_message(
+            BlueprintMessage::AgentRunReview {
+                user_id: owner_id,
+                run_id,
+                verdict: verdict.to_string(),
+                note: None,
+            },
+            cx,
+        );
+    }
+
+    /// Takes in a run from the server. This person's own runs keep their local
+    /// record, which has what sharing left out, and pick up teammates' reviews.
+    fn apply_agent_run(&mut self, run: AgentRunRecord) {
+        if self.is_own_sender(&run.user_id) {
+            if let Some(own) = self
+                .agent_runs
+                .iter_mut()
+                .find(|own| own.user_id == LOCAL_SENDER_ID && own.run_id == run.run_id)
+            {
+                own.reviews = run.reviews;
+            }
+            return;
+        }
+        match self
+            .agent_runs
+            .iter_mut()
+            .find(|existing| existing.user_id == run.user_id && existing.run_id == run.run_id)
+        {
+            Some(existing) => *existing = run,
+            None => {
+                self.agent_runs.push_back(run);
+                while self.agent_runs.len() > AGENT_RUN_HISTORY {
+                    self.agent_runs.pop_front();
+                }
+            }
+        }
+    }
+
+    /// Remember: what reviewed runs teach the next agent. Accepted work is
+    /// something to build on; work sent back is something not to repeat.
+    fn agent_runs_context(&self) -> String {
+        let mut lines = Vec::new();
+        for run in self.agent_runs.iter().rev().filter(|run| !run.reviews.is_empty()).take(8) {
+            let who = if run.user_id == LOCAL_SENDER_ID { "this person".to_string() } else { self.display_name(&run.user_id) };
+            let files = if run.files.is_empty() { String::new() } else { format!(" (files: {})", run.files.join(", ")) };
+            let summary = run.summary.as_deref().map(|summary| format!(" — {}", truncate_for_prompt(summary, 200))).unwrap_or_default();
+            if run.changes_from().next().is_some() {
+                let notes: Vec<String> = run.changes_from().filter_map(|review| review.note.clone()).collect();
+                let notes = if notes.is_empty() { String::new() } else { format!(" Notes: {}", notes.join("; ")) };
+                lines.push(format!("- Sent back for changes: {who}'s agent, \"{}\"{files}.{notes}", run.goal));
+            } else {
+                lines.push(format!("- Accepted by the team: {who}'s agent, \"{}\"{files}{summary}", run.goal));
+            }
+        }
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!("Reviewed agent runs, newest first. Build on accepted work; don't repeat work that was sent back:\n{}", lines.join("\n"))
+        }
     }
 
     fn record_agent_step(
         &mut self,
         agent: &str,
+        run_id: Option<&str>,
         kind: StepKind,
         text: &str,
         path: Option<String>,
@@ -1920,6 +2211,7 @@ impl BlueprintPanel {
             kind: kind.key().to_string(),
             text: text.clone(),
             path: path.clone(),
+            run_id: run_id.map(str::to_string),
         });
         while self.own_agent_steps.len() > AGENT_STEP_HISTORY {
             self.own_agent_steps.pop_front();
@@ -1934,6 +2226,7 @@ impl BlueprintPanel {
                 text,
                 path,
                 remember: self.remember_shared_steps,
+                run_id: run_id.map(str::to_string),
             },
             cx,
         );
@@ -1967,6 +2260,10 @@ impl BlueprintPanel {
         }
         if !own.is_empty() {
             sections.push(format!("Latest steps from this person's other agents, newest first:\n{}", own.join("\n")));
+        }
+        let reviewed = self.agent_runs_context();
+        if !reviewed.is_empty() {
+            sections.push(reviewed);
         }
         sections.join("\n\n")
     }
@@ -2184,6 +2481,9 @@ impl BlueprintPanel {
         self.session_changes.clear();
         self.peer_agent_activity.clear();
         self.team_agent_steps.clear();
+        // Teammates' runs belong to the session; this person's stay with them.
+        self.agent_runs.retain(|run| run.user_id == LOCAL_SENDER_ID);
+        self.expanded_runs.clear();
         self.session_tab = SessionTab::Chat;
         self.session_form = None;
         collab_sync_indicator::clear_file_editors(cx);
@@ -3023,6 +3323,7 @@ impl BlueprintPanel {
         }
         self.ask_ai_tasks.clear();
         self.ai_replies_pending = 0;
+        self.stop_agent_runs(cx);
         for id in self.pending_command_approvals.keys().copied().collect::<Vec<_>>() {
             self.resolve_command_approval(id, false, cx);
         }
@@ -3211,6 +3512,8 @@ impl BlueprintPanel {
             let detail: String = prompt.chars().take(120).collect();
             self.report_agent_activity(Some("working".to_string()), Some(detail), cx);
         }
+        // Every agent task is a run: planned here, finished when the loop ends.
+        let run_id = (mode == ChatMode::Agent).then(|| self.start_agent_run(I_MODE_AGENT, &prompt, cx));
         let attachments: Vec<PendingAttachment> = std::mem::take(&mut self.pending_attachments);
         let agent_tools = if mode == ChatMode::Agent {
             agent_tool_definitions()
@@ -3302,12 +3605,12 @@ impl BlueprintPanel {
                     if !turn_text.trim().is_empty() {
                         full_reply.push_str(turn_text.trim());
                         full_reply.push_str("\n\n");
-                        if reports_activity {
+                        if let Some(run_id) = run_id.as_deref() {
                             // Text before tool calls is the agent's reasoning;
                             // text with none is its final answer.
                             let kind = if tool_uses.is_empty() { StepKind::Result } else { StepKind::Reasoning };
                             this.update(cx, |panel, cx| {
-                                panel.share_agent_step(I_MODE_AGENT, kind, &turn_text, None, cx)
+                                panel.share_agent_step(I_MODE_AGENT, Some(run_id), kind, &turn_text, None, cx)
                             })?;
                         }
                     }
@@ -3381,16 +3684,17 @@ impl BlueprintPanel {
                         };
 
                         this.update(cx, |panel, cx| {
-                            if reports_activity {
+                            if let Some(run_id) = run_id.as_deref() {
                                 let path = step_path.clone();
                                 panel.share_agent_step(
                                     I_MODE_AGENT,
+                                    Some(run_id),
                                     StepKind::Action,
                                     &format!("{}: {}", tool_use.name, result.summary),
                                     path.clone(),
                                     cx,
                                 );
-                                panel.share_agent_step(I_MODE_AGENT, StepKind::Result, &result.output, path, cx);
+                                panel.share_agent_step(I_MODE_AGENT, Some(run_id), StepKind::Result, &result.output, path, cx);
                             }
                             panel.push_conversation(
                                 ConversationEntry::Tool {
@@ -3428,6 +3732,16 @@ impl BlueprintPanel {
                 panel.ai_replies_pending = panel.ai_replies_pending.saturating_sub(1);
                 if reports_activity && panel.ai_replies_pending == 0 {
                     panel.report_agent_activity(None, None, cx);
+                }
+                if let Some(run_id) = run_id.as_deref() {
+                    match &outcome {
+                        Ok((reply, _, written)) => {
+                            panel.finish_agent_run(run_id, RUN_DONE, written.clone(), Some(reply.clone()), cx)
+                        }
+                        Err(error) => {
+                            panel.finish_agent_run(run_id, RUN_FAILED, Vec::new(), Some(format!("{error:#}")), cx)
+                        }
+                    }
                 }
                 match outcome {
                     Ok((reply, usage, written_this_run)) => {
@@ -3487,7 +3801,7 @@ impl BlueprintPanel {
         }
         for path in &new_paths {
             self.note_agent_wrote(path.clone(), cx);
-            self.share_agent_step(AGENT_PANEL_AGENT, StepKind::Action, &format!("edited {path}"), Some(path.clone()), cx);
+            self.share_agent_step(AGENT_PANEL_AGENT, None, StepKind::Action, &format!("edited {path}"), Some(path.clone()), cx);
         }
         self.remind_to_sync(new_paths, cx);
     }
@@ -5360,6 +5674,7 @@ impl BlueprintPanel {
                     changes,
                     agent_activity,
                     agent_steps,
+                    agent_runs,
                     claims,
                     previews,
                     github_repo,
@@ -5399,6 +5714,10 @@ impl BlueprintPanel {
                         .into_iter()
                         .filter(|step| !self.is_own_sender(&step.user_id))
                         .collect();
+                    self.agent_runs.retain(|run| run.user_id == LOCAL_SENDER_ID);
+                    for run in agent_runs {
+                        self.apply_agent_run(run);
+                    }
                     self.last_sent_claims.clear();
                     self.apply_team_claims(claims, cx);
                     self.has_leader = has_leader;
@@ -5554,6 +5873,10 @@ impl BlueprintPanel {
                 }
                 ServerNotice::Claims { claims } => {
                     self.apply_team_claims(claims, cx);
+                }
+                ServerNotice::AgentRun { run } => {
+                    self.apply_agent_run(run);
+                    cx.notify();
                 }
                 ServerNotice::AgentStep(step) => {
                     if !self.is_own_sender(&step.user_id) {
@@ -5810,6 +6133,8 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::TaskUpdate { .. })
             | Ok(BlueprintMessage::AgentActivity { .. })
             | Ok(BlueprintMessage::AgentStep { .. })
+            | Ok(BlueprintMessage::AgentRun { .. })
+            | Ok(BlueprintMessage::AgentRunReview { .. })
             | Ok(BlueprintMessage::SetClaims { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
             // into the feed as raw JSON.
@@ -7022,6 +7347,208 @@ impl BlueprintPanel {
             }))
     }
 
+    /// The agent development lifecycle, one card per run: what the agent set
+    /// out to do, how it went, what it changed, and what the team thought.
+    fn render_agent_runs(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.agent_runs.is_empty() {
+            return None;
+        }
+        let in_session = self.connection == ConnectionState::Connected;
+        let cards = self.agent_runs.iter().rev().take(6).map(|run| {
+            let own = run.user_id == LOCAL_SENDER_ID;
+            let key = format!("{}/{}", run.user_id, run.run_id);
+            let expanded = self.expanded_runs.contains(&key);
+            let (status_icon, status_color, status_label) = run_status_look(&run.status);
+            let who = if own { "You".to_string() } else { self.display_name(&run.user_id) };
+            let steps: Vec<&AgentStep> = if own {
+                self.own_agent_steps.iter().filter(|step| step.run_id.as_deref() == Some(run.run_id.as_str())).collect()
+            } else {
+                self.team_agent_steps
+                    .iter()
+                    .filter(|step| step.user_id == run.user_id && step.run_id.as_deref() == Some(run.run_id.as_str()))
+                    .collect()
+            };
+            let names = |reviews: Vec<&RunReviewRecord>| {
+                reviews.iter().map(|review| self.display_name(&review.reviewer_id)).collect::<Vec<_>>().join(", ")
+            };
+            let accepted: Vec<&RunReviewRecord> = run.accepted_by().collect();
+            let changes: Vec<&RunReviewRecord> = run.changes_from().collect();
+            let my_verdict = run
+                .reviews
+                .iter()
+                .find(|review| self.is_own_sender(&review.reviewer_id))
+                .map(|review| review.verdict.clone());
+            let files_line = match run.files.len() {
+                0 if run.is_finished() => Some("No files changed".to_string()),
+                0 => None,
+                1 => Some(format!("Changed {}", run.files[0])),
+                count => Some(format!("Changed {count} files: {}", run.files.join(", "))),
+            };
+            let id = |part: &str| SharedString::from(format!("blueprint_run_{part}_{key}"));
+
+            v_flex()
+                .id(id("card"))
+                .w_full()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    // Status, who, which agent; the review tally on the right.
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id(id("status"))
+                                .child(Icon::new(status_icon).size(IconSize::Small).color(status_color))
+                                .tooltip(Tooltip::text(status_label)),
+                        )
+                        .child(Indicator::dot().color(Color::Custom(self.person_color(&run.user_id, cx))))
+                        .child(
+                            Label::new(format!("{who} · {}", run.agent))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
+                        .child(div().flex_1())
+                        .when(!accepted.is_empty(), |this| {
+                            this.child(
+                                h_flex()
+                                    .id(id("accepted"))
+                                    .gap_0p5()
+                                    .child(Icon::new(IconName::ThumbsUp).size(IconSize::XSmall).color(Color::Success))
+                                    .child(Label::new(accepted.len().to_string()).size(LabelSize::XSmall).color(Color::Success))
+                                    .tooltip(Tooltip::text(format!("Accepted by {}", names(accepted.clone())))),
+                            )
+                        })
+                        .when(!changes.is_empty(), |this| {
+                            this.child(
+                                h_flex()
+                                    .id(id("changes"))
+                                    .gap_0p5()
+                                    .child(Icon::new(IconName::ThumbsDown).size(IconSize::XSmall).color(Color::Warning))
+                                    .child(Label::new(changes.len().to_string()).size(LabelSize::XSmall).color(Color::Warning))
+                                    .tooltip(Tooltip::text(format!("Needs changes, from {}", names(changes.clone())))),
+                            )
+                        }),
+                )
+                // Plan: the goal, in the person's own words.
+                .child(Label::new(truncate_for_prompt(&run.goal, 160)).size(LabelSize::Small))
+                // Finish: what changed, and the agent's last answer.
+                .when_some(files_line, |this, line| {
+                    this.child(Label::new(line).size(LabelSize::XSmall).color(Color::Muted).truncate())
+                })
+                .when_some(run.summary.as_ref().filter(|_| run.is_finished()), |this, summary| {
+                    this.child(Label::new(truncate_for_prompt(summary, 140)).size(LabelSize::XSmall).color(Color::Muted).truncate())
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        // Run: the steps behind it, folded away until asked for.
+                        .when(!steps.is_empty(), |this| {
+                            let key = key.clone();
+                            this.child(
+                                Button::new(id("steps"), format!("{} steps", steps.len()))
+                                    .label_size(LabelSize::XSmall)
+                                    .start_icon(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(IconSize::XSmall))
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        if !panel.expanded_runs.remove(&key) {
+                                            panel.expanded_runs.insert(key.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(div().flex_1())
+                        // Review: teammates judge finished runs; owners wait.
+                        .when(!own && in_session && run.is_finished(), |this| {
+                            let accept = (run.user_id.clone(), run.run_id.clone());
+                            let send_back = accept.clone();
+                            this.child(
+                                Button::new(id("accept"), "Accept")
+                                    .label_size(LabelSize::XSmall)
+                                    .start_icon(Icon::new(IconName::ThumbsUp).size(IconSize::XSmall))
+                                    .toggle_state(my_verdict.as_deref() == Some(VERDICT_ACCEPTED))
+                                    .tooltip(Tooltip::text("Good work: the next agents will build on it"))
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        panel.review_agent_run(accept.0.clone(), accept.1.clone(), VERDICT_ACCEPTED, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(id("changes_button"), "Needs changes")
+                                    .label_size(LabelSize::XSmall)
+                                    .start_icon(Icon::new(IconName::ThumbsDown).size(IconSize::XSmall))
+                                    .toggle_state(my_verdict.as_deref() == Some(VERDICT_CHANGES))
+                                    .tooltip(Tooltip::text("Send it back: the next agents won't repeat it"))
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        panel.review_agent_run(send_back.0.clone(), send_back.1.clone(), VERDICT_CHANGES, cx)
+                                    })),
+                            )
+                        })
+                        .when(own && in_session && run.is_finished() && run.reviews.is_empty(), |this| {
+                            this.child(Label::new("Waiting for review").size(LabelSize::XSmall).color(Color::Muted))
+                        }),
+                )
+                .when(expanded, |this| {
+                    this.children(steps.into_iter().enumerate().map(|(index, step)| {
+                        h_flex()
+                            .id(SharedString::from(format!("blueprint_run_step_{key}_{index}")))
+                            .w_full()
+                            .gap_1p5()
+                            .pl_1()
+                            .child(Icon::new(step_icon(&step.agent, &step.kind)).size(IconSize::XSmall).color(Color::Muted))
+                            .child(Label::new(truncate_for_prompt(&step.text, 140)).size(LabelSize::XSmall).truncate())
+                            .tooltip(Tooltip::text(format!(
+                                "{}{}",
+                                step.kind,
+                                step.path.as_deref().map(|path| format!(" · {path}")).unwrap_or_default()
+                            )))
+                    }))
+                })
+        });
+        Some(
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .child(Label::new("Agent runs").color(Color::Muted).size(LabelSize::Small))
+                .children(cards)
+                .into_any_element(),
+        )
+    }
+
+    /// Teammates' steps that belong to no run, such as terminal output and
+    /// edits from the Agent Panel.
+    fn render_loose_agent_steps(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let loose: Vec<&AgentStep> = self.team_agent_steps.iter().rev().filter(|step| step.run_id.is_none()).take(5).collect();
+        if loose.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(Label::new("Other agent steps").color(Color::Muted).size(LabelSize::Small))
+                .children(loose.into_iter().enumerate().map(|(index, step)| {
+                    let place = step.path.as_deref().map(|path| format!(" · {path}")).unwrap_or_default();
+                    h_flex()
+                        .id(SharedString::from(format!("blueprint_step_{index}")))
+                        .w_full()
+                        .gap_1p5()
+                        .child(Icon::new(step_icon(&step.agent, &step.kind)).size(IconSize::XSmall).color(Color::Muted))
+                        .child(Indicator::dot().color(Color::Custom(self.person_color(&step.user_id, cx))))
+                        .child(
+                            Label::new(format!("{} · {}{place}: {}", self.display_name(&step.user_id), step.agent, truncate_for_prompt(&step.text, 120)))
+                                .size(LabelSize::XSmall)
+                                .truncate(),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
     fn render_team_tab(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .id("blueprint_team")
@@ -7313,27 +7840,8 @@ impl BlueprintPanel {
                             )
                     }))
             })
-            .when(!self.team_agent_steps.is_empty(), |this| {
-                this.child(Label::new("Live agent steps").color(Color::Muted).size(LabelSize::Small))
-                    .children(self.team_agent_steps.iter().rev().take(8).enumerate().map(|(index, step)| {
-                        let place = step.path.as_deref().map(|path| format!(" · {path}")).unwrap_or_default();
-                        v_flex()
-                            .id(SharedString::from(format!("blueprint_step_{index}")))
-                            .w_full()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .child(Indicator::dot().color(Color::Custom(self.person_color(&step.user_id, cx))))
-                                    .child(
-                                        Label::new(format!("{} · {} · {}{place}", self.display_name(&step.user_id), step.agent, step.kind))
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(Label::new(truncate_for_prompt(&step.text, 160)).size(LabelSize::Small).truncate())
-                    }))
-            })
+            .children(self.render_agent_runs(cx))
+            .children(self.render_loose_agent_steps(cx))
             .when(
                 self.metrics.merges_applied > 0
                     || self.metrics.divergences_caught > 0
@@ -9537,7 +10045,9 @@ mod tests {
     #[test]
     fn each_sharing_level_shares_only_what_it_says() {
         use StepKind::*;
-        assert!(!SharingLevel::Off.allows(Action));
+        assert!(!SharingLevel::Off.allows(Action) && !SharingLevel::Off.allows(Plan));
+        // A run's goal goes out at the lowest level that shares anything.
+        assert!(SharingLevel::Actions.allows(Plan));
         assert!(SharingLevel::Actions.allows(Action) && !SharingLevel::Actions.allows(Reasoning));
         assert!(SharingLevel::Reasoning.allows(Reasoning) && !SharingLevel::Reasoning.allows(Result));
         assert!(SharingLevel::Everything.allows(Result));
@@ -9545,6 +10055,27 @@ mod tests {
         for level in SharingLevel::ALL {
             assert_eq!(SharingLevel::from_key(level.key()), Some(level));
         }
+    }
+
+    #[test]
+    fn every_run_status_and_step_has_its_own_look() {
+        let looks: Vec<_> = [RUN_RUNNING, RUN_DONE, RUN_FAILED, RUN_STOPPED].map(run_status_look).into_iter().map(|(icon, _, label)| (icon, label)).collect();
+        for (index, look) in looks.iter().enumerate() {
+            assert!(!looks[index + 1..].contains(look), "{look:?} is used twice");
+        }
+        let icons = ["plan", "reasoning", "action", "result"].map(|kind| step_icon(I_MODE_AGENT, kind));
+        for (index, icon) in icons.iter().enumerate() {
+            assert!(!icons[index + 1..].contains(icon), "{icon:?} is used twice");
+        }
+        assert_eq!(step_icon(TERMINAL_AGENT, "result"), IconName::ToolTerminal);
+    }
+
+    #[test]
+    fn run_ids_are_unique_and_plain() {
+        let first = new_run_id();
+        let second = new_run_id();
+        assert_ne!(first, second);
+        assert!(first.len() <= 64 && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 
     #[test]
