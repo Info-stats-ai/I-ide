@@ -2368,6 +2368,7 @@ dependencies = [
  "settings",
  "similar",
  "tempfile",
+ "terminal",
  "text",
  "theme",
  "tiny_http",

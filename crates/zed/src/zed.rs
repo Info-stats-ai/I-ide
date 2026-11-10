@@ -6,6 +6,7 @@ mod migrate;
 #[cfg(target_os = "macos")]
 pub(crate) mod move_to_applications;
 mod open_listener;
+mod customize_layout;
 mod open_url_modal;
 mod quick_action_bar;
 pub mod remote_debug;
@@ -145,6 +146,8 @@ actions!(
         ShowAll,
         /// Toggles fullscreen mode.
         ToggleFullScreen,
+        /// Opens a menu of layout controls: side bars, panel alignment and modes.
+        CustomizeLayout,
         /// Zooms the window.
         Zoom,
         /// Triggers a test panic for debugging.
@@ -1063,6 +1066,12 @@ fn register_actions(
                 urls: vec![String::from(&*action.url)],
                 ..Default::default()
             })
+        })
+        .register_action(|workspace, _: &CustomizeLayout, window, cx| {
+            let weak = cx.entity().downgrade();
+            workspace.toggle_modal(window, cx, |_window, cx| {
+                customize_layout::CustomizeLayout::new(weak, cx)
+            });
         })
         .register_action(|workspace, _: &OpenUrlPrompt, window, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {

@@ -1,0 +1,248 @@
+//! A small menu that gathers the layout controls in one place: which areas
+//! show, where the bottom panel sits, and the full screen and focus modes.
+
+use gpui::{
+    Action, App, DismissEvent, EventEmitter, FocusHandle, Focusable, WeakEntity, Window,
+    prelude::*,
+};
+use settings::{BottomDockLayout, Settings as _, update_settings_file};
+use ui::{
+    Color, Context, Icon, IconName, IconSize, KeyBinding, Label, LabelSize, ListItem,
+    ListItemSpacing, ListSubHeader, prelude::*, v_flex,
+};
+use workspace::{
+    ModalView, ToggleBottomDock, ToggleCenteredLayout, ToggleLeftDock, ToggleRightDock,
+    ToggleZoom, Workspace, WorkspaceSettings, StatusBarSettings,
+};
+
+use super::ToggleFullScreen;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    LeftDock,
+    RightDock,
+    BottomDock,
+    StatusBar,
+    Align(BottomDockLayout),
+    FullScreen,
+    ZoomPane,
+    Centered,
+}
+
+const GROUPS: &[(&str, &[Choice])] = &[
+    (
+        "Show",
+        &[
+            Choice::LeftDock,
+            Choice::RightDock,
+            Choice::BottomDock,
+            Choice::StatusBar,
+        ],
+    ),
+    (
+        "Bottom panel alignment",
+        &[
+            Choice::Align(BottomDockLayout::LeftAligned),
+            Choice::Align(BottomDockLayout::RightAligned),
+            Choice::Align(BottomDockLayout::Contained),
+            Choice::Align(BottomDockLayout::Full),
+        ],
+    ),
+    (
+        "Modes",
+        &[Choice::FullScreen, Choice::ZoomPane, Choice::Centered],
+    ),
+];
+
+fn all_choices() -> impl Iterator<Item = Choice> {
+    GROUPS.iter().flat_map(|(_, choices)| choices.iter().copied())
+}
+
+impl Choice {
+    fn label(self) -> &'static str {
+        match self {
+            Choice::LeftDock => "Left side bar",
+            Choice::RightDock => "Right side bar",
+            Choice::BottomDock => "Bottom panel",
+            Choice::StatusBar => "Status bar",
+            Choice::Align(BottomDockLayout::LeftAligned) => "Left",
+            Choice::Align(BottomDockLayout::RightAligned) => "Right",
+            Choice::Align(BottomDockLayout::Contained) => "Center",
+            Choice::Align(BottomDockLayout::Full) => "Full width",
+            Choice::FullScreen => "Full screen",
+            Choice::ZoomPane => "Zoom the current pane",
+            Choice::Centered => "Centered layout",
+        }
+    }
+
+    fn action(self) -> Option<Box<dyn Action>> {
+        Some(match self {
+            Choice::LeftDock => Box::new(ToggleLeftDock),
+            Choice::RightDock => Box::new(ToggleRightDock),
+            Choice::BottomDock => Box::new(ToggleBottomDock),
+            Choice::FullScreen => Box::new(ToggleFullScreen),
+            Choice::ZoomPane => Box::new(ToggleZoom),
+            Choice::Centered => Box::new(ToggleCenteredLayout),
+            Choice::StatusBar | Choice::Align(_) => return None,
+        })
+    }
+}
+
+pub struct CustomizeLayout {
+    workspace: WeakEntity<Workspace>,
+    focus_handle: FocusHandle,
+    selected: usize,
+}
+
+impl EventEmitter<DismissEvent> for CustomizeLayout {}
+impl ModalView for CustomizeLayout {}
+
+impl Focusable for CustomizeLayout {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl CustomizeLayout {
+    pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
+        Self {
+            workspace,
+            focus_handle: cx.focus_handle(),
+            selected: 0,
+        }
+    }
+
+    fn is_on(&self, choice: Choice, window: &Window, cx: &App) -> bool {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return false;
+        };
+        let workspace = workspace.read(cx);
+        match choice {
+            Choice::LeftDock => workspace.left_dock().read(cx).is_open(),
+            Choice::RightDock => workspace.right_dock().read(cx).is_open(),
+            Choice::BottomDock => workspace.bottom_dock().read(cx).is_open(),
+            Choice::StatusBar => StatusBarSettings::get_global(cx).show,
+            Choice::Align(layout) => WorkspaceSettings::get_global(cx).bottom_dock_layout == layout,
+            Choice::FullScreen => window.is_fullscreen() || window.is_simple_fullscreen(),
+            Choice::ZoomPane => workspace.active_pane().read(cx).is_zoomed(),
+            Choice::Centered => workspace.centered_layout,
+        }
+    }
+
+    fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        match choice {
+            Choice::StatusBar => {
+                let show = !StatusBarSettings::get_global(cx).show;
+                let fs = workspace.read(cx).project().read(cx).fs().clone();
+                update_settings_file(fs, cx, move |content, _| {
+                    content.status_bar.get_or_insert_default().show = Some(show);
+                });
+            }
+            Choice::Align(layout) => {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.set_bottom_dock_layout(layout, window, cx)
+                });
+            }
+            other => {
+                if let Some(action) = other.action() {
+                    // Act on the workspace rather than on this menu, so panels
+                    // open where they would from the keyboard.
+                    let workspace_focus = workspace.read(cx).focus_handle(cx);
+                    workspace_focus.dispatch_action(action.as_ref(), window, cx);
+                }
+            }
+        }
+        // The menu stays open so several changes can be made in a row.
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn select_next(&mut self, _: &menu::SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected = (self.selected + 1) % all_choices().count();
+        cx.notify();
+    }
+
+    fn select_previous(
+        &mut self,
+        _: &menu::SelectPrevious,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = all_choices().count();
+        self.selected = (self.selected + count - 1) % count;
+        cx.notify();
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(choice) = all_choices().nth(self.selected) {
+            self.choose(choice, window, cx);
+        }
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+}
+
+impl Render for CustomizeLayout {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut index = 0;
+        let mut list = v_flex().py_1();
+        for (title, choices) in GROUPS {
+            list = list.child(ListSubHeader::new(*title));
+            for choice in choices.iter().copied() {
+                let on = self.is_on(choice, window, cx);
+                let row = index;
+                index += 1;
+                let shortcut = choice
+                    .action()
+                    .and_then(|action| {
+                        self.workspace.upgrade().map(|workspace| {
+                            let focus = workspace.read(cx).focus_handle(cx);
+                            KeyBinding::for_action_in(action.as_ref(), &focus, cx)
+                        })
+                    });
+                list = list.child(
+                    ListItem::new(("layout-choice", row))
+                        .spacing(ListItemSpacing::Sparse)
+                        .toggle_state(row == self.selected)
+                        .start_slot(
+                            Icon::new(IconName::Check)
+                                .size(IconSize::Small)
+                                .color(if on { Color::Accent } else { Color::Hidden }),
+                        )
+                        .child(Label::new(choice.label()))
+                        .end_slot::<KeyBinding>(shortcut)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.selected = row;
+                            this.choose(choice, window, cx);
+                        })),
+                );
+            }
+        }
+
+        v_flex()
+            .key_context("CustomizeLayout")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .elevation_3(cx)
+            .w(rems(24.))
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(Label::new("Customize layout").size(LabelSize::Small).color(Color::Muted)),
+            )
+            .child(list)
+    }
+}

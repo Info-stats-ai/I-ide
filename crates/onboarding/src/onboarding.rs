@@ -351,14 +351,13 @@ impl Render for Onboarding {
                                             .child(
                                                 v_flex()
                                                     .child(
-                                                        Headline::new("Welcome to I")
+                                                        Headline::new("Welcome to I-IDE")
                                                             .size(HeadlineSize::Small),
                                                     )
                                                     .child(
-                                                        Label::new("The first team-native IDE")
+                                                        Label::new("The code editor for teams working with AI agents")
                                                             .color(Color::Muted)
-                                                            .size(LabelSize::Small)
-                                                            .italic(),
+                                                            .size(LabelSize::Small),
                                                     ),
                                             ),
                                     )
@@ -377,6 +376,7 @@ impl Render for Onboarding {
                                             })
                                     }),
                             )
+                            .child(render_start_actions(cx))
                             .child(Divider::horizontal().color(ui::DividerColor::BorderVariant))
                             .child(self.render_page(cx)),
                     )
@@ -712,4 +712,49 @@ mod persistence {
             }
         }
     }
+}
+
+/// The welcome page leads with teamwork: start or join a session, or open a
+/// project to work on alone.
+fn render_start_actions(cx: &App) -> impl IntoElement {
+    let border = cx.theme().colors().border;
+    let card = |id: &'static str, icon: IconName, title: &'static str, detail: &'static str, action: Box<dyn Action>| {
+        v_flex()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .cursor_pointer()
+            .child(h_flex().gap_2().child(Icon::new(icon).size(IconSize::Small).color(Color::Accent)).child(Label::new(title)))
+            .child(Label::new(detail).size(LabelSize::Small).color(Color::Muted))
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    };
+    h_flex()
+        .w_full()
+        .gap_3()
+        .child(card(
+            "start-team-session",
+            IconName::UserGroup,
+            "Start a team session",
+            "Invite people and their agents",
+            zed_actions::i_mode::NewSession.boxed_clone(),
+        ))
+        .child(card(
+            "join-team-session",
+            IconName::Link,
+            "Join with an invite link",
+            "Paste a link from a teammate",
+            zed_actions::i_mode::JoinSession.boxed_clone(),
+        ))
+        .child(card(
+            "open-project",
+            IconName::FolderOpen,
+            "Open a project",
+            "Work on your own",
+            Box::new(workspace::Open::default()),
+        ))
 }

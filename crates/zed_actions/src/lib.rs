@@ -1017,3 +1017,17 @@ pub mod git_panel {
         ]
     );
 }
+
+pub mod i_mode {
+    use gpui::actions;
+
+    actions!(
+        i_mode,
+        [
+            /// Opens the I-mode panel ready to start a team session.
+            NewSession,
+            /// Opens the I-mode panel ready to join a session with an invite link.
+            JoinSession,
+        ]
+    );
+}

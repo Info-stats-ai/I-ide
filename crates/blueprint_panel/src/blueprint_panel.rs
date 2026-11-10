@@ -219,6 +219,24 @@ const I_MODE_AGENT: &str = "I-mode agent";
 const AGENT_PANEL_AGENT: &str = "Agent panel";
 const AGENT_STEP_HISTORY: usize = 60;
 
+const TERMINAL_AGENT: &str = "Terminal";
+
+fn share_terminal_key(user_id: &str) -> String {
+    format!("blueprint_share_terminal:{user_id}")
+}
+
+/// What a finished terminal task tells teammates: what ran, whether it
+/// passed, and the end of its output, where errors usually are.
+fn describe_terminal_run(command: &str, success: bool, last_lines: &[String]) -> String {
+    let outcome = if success { "passed" } else { "failed" };
+    let mut text = format!("ran `{command}`: {outcome}");
+    if !last_lines.is_empty() {
+        text.push_str("\n");
+        text.push_str(&last_lines.join("\n"));
+    }
+    text
+}
+
 fn sharing_level_key(user_id: &str) -> String {
     format!("blueprint_sharing_level:{user_id}")
 }
@@ -310,6 +328,37 @@ fn open_or_toggle_panel(workspace: &mut Workspace, window: &mut Window, cx: &mut
     .detach_and_log_err(cx);
 }
 
+/// Opens the panel, with I-mode on, at `form`; signs in first if needed.
+fn open_panel_at_form(workspace: &mut Workspace, form: SessionForm, window: &mut Window, cx: &mut Context<Workspace>) {
+    if !CollabModeSetting::is_multi_user(cx) {
+        let fs = workspace.app_state().fs.clone();
+        settings::update_settings_file(fs, cx, |settings, _| {
+            settings.collab_mode = Some(settings::CollabMode::Multi);
+        });
+    }
+    let show = move |panel: &mut BlueprintPanel, window: &mut Window, cx: &mut Context<BlueprintPanel>| {
+        if matches!(panel.auth, AuthState::LoggedIn { .. }) {
+            panel.open_session_form(form, window, cx);
+        } else {
+            panel.login(window, cx);
+        }
+    };
+    if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+        workspace.open_panel::<BlueprintPanel>(window, cx);
+        panel.update(cx, |panel, cx| show(panel, window, cx));
+        return;
+    }
+    cx.spawn_in(window, async move |this, cx| {
+        let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
+        this.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<BlueprintPanel>(window, cx);
+            panel.update(cx, |panel, cx| show(panel, window, cx));
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         // Someone who turned I-mode on expects the panel back after a
@@ -333,6 +382,12 @@ pub fn init(cx: &mut App) {
         }
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             open_or_toggle_panel(workspace, window, cx);
+        });
+        workspace.register_action(|workspace, _: &zed_actions::i_mode::NewSession, window, cx| {
+            open_panel_at_form(workspace, SessionForm::Create, window, cx);
+        });
+        workspace.register_action(|workspace, _: &zed_actions::i_mode::JoinSession, window, cx| {
+            open_panel_at_form(workspace, SessionForm::Join, window, cx);
         });
         // The generic "interactive mode" entry point — see
         // `workspace::ToggleCollabSession`'s doc comment. Any UI (the
@@ -1187,6 +1242,10 @@ pub struct BlueprintPanel {
     remember_shared_steps: bool,
     private_paths: Vec<String>,
     private_paths_editor: Entity<Editor>,
+    // Whether finished terminal tasks are shared too; off unless turned on.
+    share_terminal_runs: bool,
+    // The last task status seen per terminal, so each run is reported once.
+    terminal_run_status: HashMap<gpui::EntityId, terminal::TaskStatus>,
     // Teammates' latest shared steps, and this person's own agents' steps.
     team_agent_steps: VecDeque<AgentStep>,
     own_agent_steps: VecDeque<AgentStep>,
@@ -1515,6 +1574,8 @@ impl BlueprintPanel {
                 remember_shared_steps: false,
                 private_paths: Vec::new(),
                 private_paths_editor,
+                share_terminal_runs: false,
+                terminal_run_status: HashMap::default(),
                 team_agent_steps: VecDeque::new(),
                 own_agent_steps: VecDeque::new(),
                 session_tab: SessionTab::Chat,
@@ -1714,6 +1775,7 @@ impl BlueprintPanel {
             .and_then(|key| SharingLevel::from_key(&key))
             .unwrap_or_default();
         self.remember_shared_steps = read(remember_steps_key(user_id)).as_deref() == Some("true");
+        self.share_terminal_runs = read(share_terminal_key(user_id)).as_deref() == Some("true");
         self.private_paths = read(private_paths_key(user_id))
             .map(|paths| paths.split(',').map(|path| path.trim().to_string()).filter(|path| !path.is_empty()).collect())
             .unwrap_or_default();
@@ -1756,6 +1818,58 @@ impl BlueprintPanel {
         self.push_system_message(message.into(), cx);
     }
 
+    fn toggle_share_terminal_runs(&mut self, cx: &mut Context<Self>) {
+        self.share_terminal_runs = !self.share_terminal_runs;
+        self.save_sharing_preference(share_terminal_key, self.share_terminal_runs.to_string(), cx);
+        let message = if self.share_terminal_runs {
+            "Finished terminal tasks are now shared: the command, whether it passed, and the last lines of output."
+        } else {
+            "Terminal runs are no longer shared."
+        };
+        self.push_system_message(message.into(), cx);
+    }
+
+    /// Reports each terminal task that finished since the last check. Your
+    /// own agents always see them; teammates only when you share terminal runs.
+    fn notice_terminal_runs(&mut self, cx: &mut Context<Self>) {
+        let terminals: Vec<Entity<terminal::Terminal>> = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .local_terminal_handles()
+                    .iter()
+                    .filter_map(|handle| handle.upgrade())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut finished = Vec::new();
+        for terminal in terminals {
+            let terminal_id = terminal.entity_id();
+            let terminal = terminal.read(cx);
+            let Some(task) = terminal.task() else {
+                continue;
+            };
+            let status = task.status;
+            let previous = self.terminal_run_status.insert(terminal_id, status);
+            // A run that had already finished before we first saw it isn't news.
+            if let terminal::TaskStatus::Completed { success } = status
+                && previous.is_some_and(|previous| previous != status)
+            {
+                finished.push(describe_terminal_run(
+                    &task.spawned_task.command_label,
+                    success,
+                    &terminal.last_n_non_empty_lines(25),
+                ));
+            }
+        }
+        let share = self.share_terminal_runs && self.sharing_level != SharingLevel::Off;
+        for text in finished {
+            self.record_agent_step(TERMINAL_AGENT, StepKind::Result, &text, None, share, cx);
+        }
+    }
+
     fn save_private_paths(&mut self, cx: &mut Context<Self>) {
         let text = self.private_paths_editor.read(cx).text(cx);
         self.private_paths = text
@@ -1777,6 +1891,19 @@ impl BlueprintPanel {
     /// own agents see each other's work, and with the session only at the
     /// level they chose and never for private or secret files.
     fn share_agent_step(&mut self, agent: &str, kind: StepKind, text: &str, path: Option<String>, cx: &mut Context<Self>) {
+        let share = self.sharing_level.allows(kind);
+        self.record_agent_step(agent, kind, text, path, share, cx);
+    }
+
+    fn record_agent_step(
+        &mut self,
+        agent: &str,
+        kind: StepKind,
+        text: &str,
+        path: Option<String>,
+        share: bool,
+        cx: &mut Context<Self>,
+    ) {
         let text = redact_secrets(&truncate_for_prompt(text.trim(), 1_500));
         if text.is_empty() {
             return;
@@ -1797,7 +1924,7 @@ impl BlueprintPanel {
         while self.own_agent_steps.len() > AGENT_STEP_HISTORY {
             self.own_agent_steps.pop_front();
         }
-        if self.connection != ConnectionState::Connected || self.sharing_paused || !self.sharing_level.allows(kind) {
+        if self.connection != ConnectionState::Connected || self.sharing_paused || !share {
             return;
         }
         self.send_wire_message(
@@ -2162,6 +2289,7 @@ impl BlueprintPanel {
                         false
                     } else {
                         panel.notice_agent_panel_edits(cx);
+                        panel.notice_terminal_runs(cx);
                         panel.sync_claims(cx);
                         panel.refresh_file_editors(cx);
                         cx.notify();
@@ -6211,6 +6339,7 @@ impl BlueprintPanel {
         let sharing_level = self.sharing_level;
         let sharing_paused = self.sharing_paused;
         let remember_shared_steps = self.remember_shared_steps;
+        let share_terminal_runs = self.share_terminal_runs;
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
@@ -6324,6 +6453,18 @@ impl BlueprintPanel {
                                     None,
                                     move |_window, cx| {
                                         weak_panel.update(cx, |panel, cx| panel.toggle_remember_shared_steps(cx)).ok();
+                                    },
+                                );
+                            }
+                            {
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.toggleable_entry(
+                                    "Share terminal runs",
+                                    share_terminal_runs,
+                                    IconPosition::Start,
+                                    None,
+                                    move |_window, cx| {
+                                        weak_panel.update(cx, |panel, cx| panel.toggle_share_terminal_runs(cx)).ok();
                                     },
                                 );
                             }
@@ -9385,6 +9526,13 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_run_reads_as_command_outcome_and_output() {
+        let failed = describe_terminal_run("pytest", false, &["E  assert 1 == 2".to_string(), "1 failed".to_string()]);
+        assert_eq!(failed, "ran `pytest`: failed\nE  assert 1 == 2\n1 failed");
+        assert_eq!(describe_terminal_run("cargo build", true, &[]), "ran `cargo build`: passed");
+    }
 
     #[test]
     fn each_sharing_level_shares_only_what_it_says() {
