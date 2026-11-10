@@ -865,6 +865,10 @@ impl PickerDelegate for CommandPaletteDelegate {
 }
 
 pub fn humanize_action_name(name: &str) -> String {
+    // Commands from the `zed` namespace are the app's own; show them under its name.
+    if let Some(rest) = name.strip_prefix("zed::") {
+        return format!("i-ide: {}", humanize_action_name(&format!("x::{rest}")).trim_start_matches("x: "));
+    }
     let chars = name.chars().collect::<Vec<_>>();
     let capacity = name.len() + chars.iter().filter(|c| c.is_uppercase()).count();
     let mut result = String::with_capacity(capacity);
@@ -954,6 +958,7 @@ mod tests {
 
     #[test]
     fn test_humanize_action_name() {
+        assert_eq!(humanize_action_name("zed::OpenProjectTasks"), "i-ide: open project tasks");
         assert_eq!(
             humanize_action_name("editor::GoToDefinition"),
             "editor: go to definition"
