@@ -1,6 +1,6 @@
 mod crdt_wire;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -136,6 +136,108 @@ fn invite_link(session_id: &str, invite_token: Option<&str>) -> String {
         Some(token) => format!("{INVITE_LINK_PREFIX}{session_id}.{token}"),
         None => format!("{INVITE_LINK_PREFIX}{session_id}"),
     }
+}
+
+/// How much of their agents' work a person shares with the session. Each
+/// person picks their own level; steps are always kept locally so a person's
+/// own agents can see each other's work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SharingLevel {
+    Off,
+    #[default]
+    Actions,
+    Reasoning,
+    Everything,
+}
+
+impl SharingLevel {
+    const ALL: [SharingLevel; 4] = [Self::Off, Self::Actions, Self::Reasoning, Self::Everything];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Share nothing",
+            Self::Actions => "Share actions",
+            Self::Reasoning => "Share actions and reasoning",
+            Self::Everything => "Share everything",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Actions => "actions",
+            Self::Reasoning => "reasoning",
+            Self::Everything => "everything",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.key() == key)
+    }
+
+    fn allows(self, kind: StepKind) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Actions => kind == StepKind::Action,
+            Self::Reasoning => kind != StepKind::Result,
+            Self::Everything => true,
+        }
+    }
+}
+
+/// One step of an agent's work: what it plans, why, what it did, and what
+/// came back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepKind {
+    Reasoning,
+    Action,
+    Result,
+}
+
+impl StepKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Reasoning => "reasoning",
+            Self::Action => "action",
+            Self::Result => "result",
+        }
+    }
+}
+
+/// A shared agent step, as the server relays it.
+#[derive(Clone, Debug, Deserialize)]
+struct AgentStep {
+    user_id: String,
+    agent: String,
+    kind: String,
+    text: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+const I_MODE_AGENT: &str = "I-mode agent";
+const AGENT_PANEL_AGENT: &str = "Agent panel";
+const AGENT_STEP_HISTORY: usize = 60;
+
+fn sharing_level_key(user_id: &str) -> String {
+    format!("blueprint_sharing_level:{user_id}")
+}
+
+fn remember_steps_key(user_id: &str) -> String {
+    format!("blueprint_remember_steps:{user_id}")
+}
+
+fn private_paths_key(user_id: &str) -> String {
+    format!("blueprint_private_paths:{user_id}")
+}
+
+/// Whether `path` is inside one of the folders or files a person marked
+/// private; their agents' steps there are never shared.
+fn path_is_private(path: &str, private_paths: &[String]) -> bool {
+    private_paths.iter().any(|private| {
+        let private = private.trim().trim_matches('/');
+        !private.is_empty() && (path == private || path.starts_with(&format!("{private}/")))
+    })
 }
 
 /// How long a join keeps waiting for the owner before giving up.
@@ -403,6 +505,14 @@ enum BlueprintMessage {
         detail: Option<String>,
         task_id: Option<String>,
     },
+    // One step of this user's agent's work, at the level they chose to share.
+    AgentStep {
+        agent: String,
+        kind: String,
+        text: String,
+        path: Option<String>,
+        remember: bool,
+    },
 }
 
 /// An agent's claim on a file. `user_id` is filled in by the server.
@@ -565,6 +675,8 @@ enum ServerNotice {
         #[serde(default)]
         agent_activity: HashMap<String, AgentActivity>,
         #[serde(default)]
+        agent_steps: Vec<AgentStep>,
+        #[serde(default)]
         claims: Vec<WireClaim>,
     },
     ChatPage {
@@ -595,6 +707,7 @@ enum ServerNotice {
         user_id: String,
         activity: Option<AgentActivity>,
     },
+    AgentStep(AgentStep),
     Claims {
         claims: Vec<WireClaim>,
     },
@@ -1067,6 +1180,16 @@ pub struct BlueprintPanel {
     task_planning: bool,
     session_changes: Vec<FileChangeSummary>,
     peer_agent_activity: HashMap<String, AgentActivity>,
+    // What this person shares of their agents' work; see `SharingLevel`.
+    sharing_level: SharingLevel,
+    sharing_paused: bool,
+    // Whether shared steps are kept for team memory, or only shown live.
+    remember_shared_steps: bool,
+    private_paths: Vec<String>,
+    private_paths_editor: Entity<Editor>,
+    // Teammates' latest shared steps, and this person's own agents' steps.
+    team_agent_steps: VecDeque<AgentStep>,
+    own_agent_steps: VecDeque<AgentStep>,
     session_tab: SessionTab,
     session_form: Option<SessionForm>,
     session_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1104,6 +1227,7 @@ enum SessionForm {
     Share,
     Preview,
     GithubRepo,
+    PrivatePaths,
 }
 
 /// Mirrors `blueprint-server`'s `stats::Summary`.
@@ -1222,6 +1346,12 @@ impl BlueprintPanel {
             let preview_port_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("Port your app runs on, e.g. 3000", window, cx);
+                editor
+            });
+
+            let private_paths_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Folders or files, comma-separated, e.g. billing, notes/plan.md", window, cx);
                 editor
             });
 
@@ -1380,6 +1510,13 @@ impl BlueprintPanel {
                 task_planning: false,
                 session_changes: Vec::new(),
                 peer_agent_activity: HashMap::default(),
+                sharing_level: SharingLevel::default(),
+                sharing_paused: false,
+                remember_shared_steps: false,
+                private_paths: Vec::new(),
+                private_paths_editor,
+                team_agent_steps: VecDeque::new(),
+                own_agent_steps: VecDeque::new(),
                 session_tab: SessionTab::Chat,
                 session_form: None,
                 session_menu_handle: PopoverMenuHandle::default(),
@@ -1563,8 +1700,148 @@ impl BlueprintPanel {
             AuthState::LoggedIn { user_id, .. } => Some(SharedString::from(user_id.clone())),
             _ => None,
         };
-        cx.set_global(BlueprintAuthGlobal { user_id });
+        cx.set_global(BlueprintAuthGlobal { user_id: user_id.clone() });
         self.auth = auth;
+        if let Some(user_id) = user_id {
+            self.load_sharing_preferences(&user_id, cx);
+        }
+    }
+
+    fn load_sharing_preferences(&mut self, user_id: &str, cx: &mut Context<Self>) {
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        let read = |key: String| kvp.read_kvp(&key).log_err().flatten();
+        self.sharing_level = read(sharing_level_key(user_id))
+            .and_then(|key| SharingLevel::from_key(&key))
+            .unwrap_or_default();
+        self.remember_shared_steps = read(remember_steps_key(user_id)).as_deref() == Some("true");
+        self.private_paths = read(private_paths_key(user_id))
+            .map(|paths| paths.split(',').map(|path| path.trim().to_string()).filter(|path| !path.is_empty()).collect())
+            .unwrap_or_default();
+    }
+
+    fn save_sharing_preference(&self, key: impl Fn(&str) -> String, value: String, cx: &mut Context<Self>) {
+        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
+            return;
+        };
+        let key = key(user_id);
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        db::write_and_log(cx, move || async move { kvp.write_kvp(key, value).await });
+    }
+
+    fn set_sharing_level(&mut self, level: SharingLevel, cx: &mut Context<Self>) {
+        self.sharing_level = level;
+        self.sharing_paused = false;
+        self.save_sharing_preference(sharing_level_key, level.key().to_string(), cx);
+        self.push_system_message(format!("Agent sharing: {}.", level.label().to_lowercase()).into(), cx);
+    }
+
+    fn toggle_sharing_paused(&mut self, cx: &mut Context<Self>) {
+        self.sharing_paused = !self.sharing_paused;
+        let message = if self.sharing_paused {
+            "Sharing paused. Your agents' steps stay on your computer until you resume."
+        } else {
+            "Sharing resumed."
+        };
+        self.push_system_message(message.into(), cx);
+    }
+
+    fn toggle_remember_shared_steps(&mut self, cx: &mut Context<Self>) {
+        self.remember_shared_steps = !self.remember_shared_steps;
+        self.save_sharing_preference(remember_steps_key, self.remember_shared_steps.to_string(), cx);
+        let message = if self.remember_shared_steps {
+            "Shared steps are now saved to team memory, so teammates' AI can search them later."
+        } else {
+            "Shared steps are shown live only and no longer saved."
+        };
+        self.push_system_message(message.into(), cx);
+    }
+
+    fn save_private_paths(&mut self, cx: &mut Context<Self>) {
+        let text = self.private_paths_editor.read(cx).text(cx);
+        self.private_paths = text
+            .split([',', '\n'])
+            .map(|path| path.trim().trim_matches('/').to_string())
+            .filter(|path| !path.is_empty())
+            .collect();
+        self.session_form = None;
+        self.save_sharing_preference(private_paths_key, self.private_paths.join(","), cx);
+        let message = if self.private_paths.is_empty() {
+            "No private paths. Only files that usually hold secrets are kept private.".to_string()
+        } else {
+            format!("Your agents' steps in {} are never shared.", self.private_paths.join(", "))
+        };
+        self.push_system_message(message.into(), cx);
+    }
+
+    /// Records one of this person's agents' steps: always locally, so their
+    /// own agents see each other's work, and with the session only at the
+    /// level they chose and never for private or secret files.
+    fn share_agent_step(&mut self, agent: &str, kind: StepKind, text: &str, path: Option<String>, cx: &mut Context<Self>) {
+        let text = redact_secrets(&truncate_for_prompt(text.trim(), 1_500));
+        if text.is_empty() {
+            return;
+        }
+        if path
+            .as_deref()
+            .is_some_and(|path| is_sensitive_path(path) || path_is_private(path, &self.private_paths))
+        {
+            return;
+        }
+        self.own_agent_steps.push_back(AgentStep {
+            user_id: LOCAL_SENDER_ID.to_string(),
+            agent: agent.to_string(),
+            kind: kind.key().to_string(),
+            text: text.clone(),
+            path: path.clone(),
+        });
+        while self.own_agent_steps.len() > AGENT_STEP_HISTORY {
+            self.own_agent_steps.pop_front();
+        }
+        if self.connection != ConnectionState::Connected || self.sharing_paused || !self.sharing_level.allows(kind) {
+            return;
+        }
+        self.send_wire_message(
+            BlueprintMessage::AgentStep {
+                agent: agent.to_string(),
+                kind: kind.key().to_string(),
+                text,
+                path,
+                remember: self.remember_shared_steps,
+            },
+            cx,
+        );
+    }
+
+    /// Recent agent steps for an AI's context: teammates' shared steps, plus
+    /// this person's own agents other than `asking_agent`.
+    fn agent_steps_context(&self, asking_agent: &str) -> String {
+        let line = |step: &AgentStep, who: String| {
+            let place = step.path.as_deref().map(|path| format!(" ({path})")).unwrap_or_default();
+            format!("- {who}, {} [{}]{place}: {}", step.agent, step.kind, truncate_for_prompt(&step.text, 300))
+        };
+        let teammates: Vec<String> = self
+            .team_agent_steps
+            .iter()
+            .rev()
+            .take(12)
+            .map(|step| line(step, self.display_name(&step.user_id)))
+            .collect();
+        let own: Vec<String> = self
+            .own_agent_steps
+            .iter()
+            .rev()
+            .filter(|step| step.agent != asking_agent)
+            .take(8)
+            .map(|step| line(step, "you".to_string()))
+            .collect();
+        let mut sections = Vec::new();
+        if !teammates.is_empty() {
+            sections.push(format!("Latest steps from teammates' agents, newest first:\n{}", teammates.join("\n")));
+        }
+        if !own.is_empty() {
+            sections.push(format!("Latest steps from this person's other agents, newest first:\n{}", own.join("\n")));
+        }
+        sections.join("\n\n")
     }
 
     fn login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1779,6 +2056,7 @@ impl BlueprintPanel {
         file_claims::clear_claims(cx);
         self.session_changes.clear();
         self.peer_agent_activity.clear();
+        self.team_agent_steps.clear();
         self.session_tab = SessionTab::Chat;
         self.session_form = None;
         collab_sync_indicator::clear_file_editors(cx);
@@ -2896,6 +3174,14 @@ impl BlueprintPanel {
                     if !turn_text.trim().is_empty() {
                         full_reply.push_str(turn_text.trim());
                         full_reply.push_str("\n\n");
+                        if reports_activity {
+                            // Text before tool calls is the agent's reasoning;
+                            // text with none is its final answer.
+                            let kind = if tool_uses.is_empty() { StepKind::Result } else { StepKind::Reasoning };
+                            this.update(cx, |panel, cx| {
+                                panel.share_agent_step(I_MODE_AGENT, kind, &turn_text, None, cx)
+                            })?;
+                        }
                     }
                     if tool_uses.is_empty() {
                         break;
@@ -2925,6 +3211,7 @@ impl BlueprintPanel {
                                 serde_json::from_str(text).unwrap_or_default()
                             }
                         };
+                        let step_path = input["path"].as_str().map(str::to_string);
                         let approved = if tool_use.name.as_ref() == "run_command" {
                             let command = input["command"].as_str().unwrap_or_default().to_string();
                             let approval = this.update(cx, |panel, cx| {
@@ -2966,6 +3253,17 @@ impl BlueprintPanel {
                         };
 
                         this.update(cx, |panel, cx| {
+                            if reports_activity {
+                                let path = step_path.clone();
+                                panel.share_agent_step(
+                                    I_MODE_AGENT,
+                                    StepKind::Action,
+                                    &format!("{}: {}", tool_use.name, result.summary),
+                                    path.clone(),
+                                    cx,
+                                );
+                                panel.share_agent_step(I_MODE_AGENT, StepKind::Result, &result.output, path, cx);
+                            }
                             panel.push_conversation(
                                 ConversationEntry::Tool {
                                     summary: result.summary.clone().into(),
@@ -3061,6 +3359,7 @@ impl BlueprintPanel {
         }
         for path in &new_paths {
             self.note_agent_wrote(path.clone(), cx);
+            self.share_agent_step(AGENT_PANEL_AGENT, StepKind::Action, &format!("edited {path}"), Some(path.clone()), cx);
         }
         self.remind_to_sync(new_paths, cx);
     }
@@ -3847,6 +4146,10 @@ impl BlueprintPanel {
     /// so sharing context between agents costs no extra model calls.
     fn team_context(&self) -> String {
         let mut sections = Vec::new();
+        let steps = self.agent_steps_context(I_MODE_AGENT);
+        if !steps.is_empty() {
+            sections.push(steps);
+        }
         if !self.task_board.tasks.is_empty() {
             let tasks = self
                 .task_board
@@ -3941,6 +4244,10 @@ impl BlueprintPanel {
             None => format!("Team session: {name}"),
         });
         sections.push(format!("Who is working where:\n{}", self.live_activity_summary()));
+        let steps = self.agent_steps_context(AGENT_PANEL_AGENT);
+        if !steps.is_empty() {
+            sections.push(steps);
+        }
         let plan = self.pending_plan_summary();
         if !plan.trim().is_empty() {
             sections.push(plan);
@@ -4924,6 +5231,7 @@ impl BlueprintPanel {
                     tasks,
                     changes,
                     agent_activity,
+                    agent_steps,
                     claims,
                     previews,
                     github_repo,
@@ -4959,6 +5267,10 @@ impl BlueprintPanel {
                     self.task_board = tasks;
                     self.session_changes = changes;
                     self.peer_agent_activity = agent_activity;
+                    self.team_agent_steps = agent_steps
+                        .into_iter()
+                        .filter(|step| !self.is_own_sender(&step.user_id))
+                        .collect();
                     self.last_sent_claims.clear();
                     self.apply_team_claims(claims, cx);
                     self.has_leader = has_leader;
@@ -5114,6 +5426,15 @@ impl BlueprintPanel {
                 }
                 ServerNotice::Claims { claims } => {
                     self.apply_team_claims(claims, cx);
+                }
+                ServerNotice::AgentStep(step) => {
+                    if !self.is_own_sender(&step.user_id) {
+                        self.team_agent_steps.push_back(step);
+                        while self.team_agent_steps.len() > AGENT_STEP_HISTORY {
+                            self.team_agent_steps.pop_front();
+                        }
+                        cx.notify();
+                    }
                 }
                 ServerNotice::AgentActivity { user_id, activity } => {
                     match activity {
@@ -5360,6 +5681,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::FilesRequest)
             | Ok(BlueprintMessage::TaskUpdate { .. })
             | Ok(BlueprintMessage::AgentActivity { .. })
+            | Ok(BlueprintMessage::AgentStep { .. })
             | Ok(BlueprintMessage::SetClaims { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
             // into the feed as raw JSON.
@@ -5866,6 +6188,7 @@ impl BlueprintPanel {
             SessionForm::Share => &self.share_scope_editor,
             SessionForm::Preview => &self.preview_port_editor,
             SessionForm::GithubRepo => &self.github_repo_editor,
+            SessionForm::PrivatePaths => &self.private_paths_editor,
         };
         window.focus(&editor.focus_handle(cx), cx);
         cx.notify();
@@ -5885,6 +6208,9 @@ impl BlueprintPanel {
         let github_repo = self.github_repo.clone();
         let agent_listens = self.agent_listens;
         let invite_token = self.invite_token.clone();
+        let sharing_level = self.sharing_level;
+        let sharing_paused = self.sharing_paused;
+        let remember_shared_steps = self.remember_shared_steps;
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
@@ -5964,6 +6290,44 @@ impl BlueprintPanel {
                                     action(SessionForm::GithubRepo),
                                 );
                             }
+                            menu = menu.separator().header("Your agents' work");
+                            for level in SharingLevel::ALL {
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.toggleable_entry(
+                                    level.label(),
+                                    sharing_level == level,
+                                    IconPosition::Start,
+                                    None,
+                                    move |_window, cx| {
+                                        weak_panel.update(cx, |panel, cx| panel.set_sharing_level(level, cx)).ok();
+                                    },
+                                );
+                            }
+                            {
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.toggleable_entry(
+                                    "Pause sharing",
+                                    sharing_paused,
+                                    IconPosition::Start,
+                                    None,
+                                    move |_window, cx| {
+                                        weak_panel.update(cx, |panel, cx| panel.toggle_sharing_paused(cx)).ok();
+                                    },
+                                );
+                            }
+                            {
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.toggleable_entry(
+                                    "Save shared steps to team memory",
+                                    remember_shared_steps,
+                                    IconPosition::Start,
+                                    None,
+                                    move |_window, cx| {
+                                        weak_panel.update(cx, |panel, cx| panel.toggle_remember_shared_steps(cx)).ok();
+                                    },
+                                );
+                            }
+                            menu = menu.entry("Private paths…", None, action(SessionForm::PrivatePaths)).separator();
                             if let Some(session_id) = session_id.clone() {
                                 let invite_token = invite_token.clone();
                                 menu = menu.entry("Copy invite link", None, move |_window, cx| {
@@ -6129,6 +6493,25 @@ impl BlueprintPanel {
                             .style(ButtonStyle::Filled)
                             .on_click(cx.listener(|panel, _, _window, cx| {
                                 panel.start_preview_share(cx);
+                            })),
+                    ),
+                ),
+            SessionForm::PrivatePaths => v_flex()
+                .gap_2()
+                .child(Label::new("Private paths").size(LabelSize::Small).color(Color::Muted))
+                .child(muted_text(
+                    "Your agents' steps in these folders or files are never shared, at any sharing level. \
+                     Files that usually hold secrets, like .env, are always private.",
+                    cx,
+                ))
+                .child(field(&self.private_paths_editor))
+                .child(
+                    h_flex().gap_1().justify_end().child(cancel).child(
+                        Button::new("blueprint_save_private_paths", "Save")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|panel, _, _window, cx| {
+                                panel.save_private_paths(cx);
                             })),
                     ),
                 ),
@@ -6787,6 +7170,27 @@ impl BlueprintPanel {
                                         .truncate(),
                                 ),
                             )
+                    }))
+            })
+            .when(!self.team_agent_steps.is_empty(), |this| {
+                this.child(Label::new("Live agent steps").color(Color::Muted).size(LabelSize::Small))
+                    .children(self.team_agent_steps.iter().rev().take(8).enumerate().map(|(index, step)| {
+                        let place = step.path.as_deref().map(|path| format!(" · {path}")).unwrap_or_default();
+                        v_flex()
+                            .id(SharedString::from(format!("blueprint_step_{index}")))
+                            .w_full()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(Indicator::dot().color(Color::Custom(self.person_color(&step.user_id, cx))))
+                                    .child(
+                                        Label::new(format!("{} · {} · {}{place}", self.display_name(&step.user_id), step.agent, step.kind))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(Label::new(truncate_for_prompt(&step.text, 160)).size(LabelSize::Small).truncate())
                     }))
             })
             .when(
@@ -8981,6 +9385,30 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_sharing_level_shares_only_what_it_says() {
+        use StepKind::*;
+        assert!(!SharingLevel::Off.allows(Action));
+        assert!(SharingLevel::Actions.allows(Action) && !SharingLevel::Actions.allows(Reasoning));
+        assert!(SharingLevel::Reasoning.allows(Reasoning) && !SharingLevel::Reasoning.allows(Result));
+        assert!(SharingLevel::Everything.allows(Result));
+        assert_eq!(SharingLevel::default(), SharingLevel::Actions);
+        for level in SharingLevel::ALL {
+            assert_eq!(SharingLevel::from_key(level.key()), Some(level));
+        }
+    }
+
+    #[test]
+    fn private_paths_cover_their_folder_and_nothing_else() {
+        let private = vec!["billing".to_string(), "notes/plan.md".to_string()];
+        assert!(path_is_private("billing", &private));
+        assert!(path_is_private("billing/invoice.rs", &private));
+        assert!(path_is_private("notes/plan.md", &private));
+        assert!(!path_is_private("billing_report.rs", &private));
+        assert!(!path_is_private("notes/other.md", &private));
+        assert!(!path_is_private("anything", &[]));
+    }
 
     #[test]
     fn invite_links_carry_the_secret_and_split_back_apart() {
