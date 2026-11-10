@@ -24,10 +24,10 @@ use crate::{
     theme_preview::{ThemePreviewStyle, ThemePreviewTile},
 };
 
-const LIGHT_THEMES: [&str; 3] = ["One Light", "Ayu Light", "Gruvbox Light"];
-const DARK_THEMES: [&str; 3] = ["One Dark", "Ayu Dark", "Gruvbox Dark"];
+const LIGHT_THEMES: [&str; 3] = ["I Light", "Ayu Light", "Gruvbox Light"];
+const DARK_THEMES: [&str; 3] = ["I Dark", "Ayu Dark", "Gruvbox Dark"];
 const FAMILY_NAMES: [SharedString; 3] = [
-    SharedString::new_static("One"),
+    SharedString::new_static("I-IDE"),
     SharedString::new_static("Ayu"),
     SharedString::new_static("Gruvbox"),
 ];
@@ -437,12 +437,12 @@ fn render_worktree_auto_trust_switch(tab_index: &mut isize, cx: &mut App) -> imp
         ui::ToggleState::Unselected
     };
 
-    let tooltip_description = "I can only allow services like language servers, project settings, and MCP servers to run after you mark a new project as trusted.";
+    let tooltip_description = "I-IDE only lets services like language servers, project settings and MCP servers run after you mark a new project as trusted.";
 
     SwitchField::new(
         "onboarding-auto-trust-worktrees",
         Some("Trust All Projects By Default"),
-        Some("Automatically mark all new projects as trusted to unlock all I's features".into()),
+        Some("Automatically mark all new projects as trusted to unlock all of I-IDE's features".into()),
         toggle_state,
         {
             let fs = <dyn Fs>::global(cx);

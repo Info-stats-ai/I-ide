@@ -375,6 +375,64 @@ impl WelcomePage {
             )
     }
 
+    /// What sets I-IDE apart: working in one session with your team and
+    /// everyone's agents.
+    fn render_team_card(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let color = cx.theme().colors();
+        let start_focus = self.focus_handle.clone();
+        let join_focus = self.focus_handle.clone();
+        v_flex()
+            .w_full()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(color.border_variant)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(Icon::new(IconName::UserGroup).color(Color::Muted).size(IconSize::Small))
+                    .child(Label::new("Work as a team")),
+            )
+            .child(
+                Label::new(
+                    "Start a session to share chat, code and your agents' work with your team, \
+                     or join one with an invite link. You choose what your agents share.",
+                )
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                // Two equal halves; full-width buttons side by side would
+                // let the first take the whole row.
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div().flex_1().child(
+                            Button::new("welcome-start-session", "Start a team session")
+                                .full_width()
+                                .tab_index(tab_index as isize)
+                                .style(ButtonStyle::Filled)
+                                .on_click(move |_, window, cx| {
+                                    start_focus.dispatch_action(&zed_actions::i_mode::NewSession, window, cx);
+                                }),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Button::new("welcome-join-session", "Join with an invite link")
+                                .full_width()
+                                .tab_index(tab_index as isize + 1)
+                                .style(ButtonStyle::Outlined)
+                                .on_click(move |_, window, cx| {
+                                    join_focus.dispatch_action(&zed_actions::i_mode::JoinSession, window, cx);
+                                }),
+                        ),
+                    ),
+            )
+    }
+
     fn render_recent_project_section(
         &self,
         recent_projects: Vec<impl IntoElement>,
@@ -448,9 +506,9 @@ impl Render for WelcomePage {
         };
 
         let welcome_label = if self.fallback_to_recent_projects {
-            "Welcome back to I"
+            "Welcome back to I-IDE"
         } else {
-            "Welcome to I"
+            "Welcome to I-IDE"
         };
 
         h_flex()
@@ -480,7 +538,7 @@ impl Render for WelcomePage {
                             .child(Vector::square(VectorName::ZedLogo, rems_from_px(45_f32)))
                             .child(
                                 v_flex().child(Headline::new(welcome_label)).child(
-                                    Label::new("The first team-native IDE")
+                                    Label::new("The code editor for teams working with AI agents")
                                         .size(LabelSize::Small)
                                         .color(Color::Muted)
                                         .italic(),
@@ -489,6 +547,11 @@ impl Render for WelcomePage {
                     )
                     .child(first_section.render(Default::default(), &self.focus_handle))
                     .child(second_section)
+                    .child({
+                        let team_tab_index = next_tab_index;
+                        next_tab_index += 2;
+                        self.render_team_card(team_tab_index, cx)
+                    })
                     .when(ai_enabled && !showing_recent_projects, |this| {
                         let agent_tab_index = next_tab_index;
                         next_tab_index += 1;

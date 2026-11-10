@@ -235,6 +235,9 @@ struct AgentRunRecord {
     summary: Option<String>,
     #[serde(default)]
     reviews: Vec<RunReviewRecord>,
+    // Whether this person's own run reached the team; never set by the server.
+    #[serde(skip)]
+    shared: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -287,6 +290,47 @@ fn step_icon(agent: &str, kind: &str) -> IconName {
         _ if agent == TERMINAL_AGENT => IconName::ToolTerminal,
         _ => IconName::Return,
     }
+}
+
+/// Hides mentions of private files and folders in text that's about to be
+/// shared, such as "edit billing/rates.rs" when "billing" is private. Words
+/// that only look like a private name, with no path around them, stay.
+fn mask_private_mentions(text: &str, private_paths: &[String]) -> String {
+    if private_paths.is_empty() {
+        return text.to_string();
+    }
+    let is_private = |token: &str| {
+        let token = token.trim_start_matches("./");
+        private_paths.iter().any(|private| {
+            token == private.as_str()
+                && token.contains('/')
+                || token.starts_with(&format!("{private}/"))
+                || token.contains(&format!("/{private}/"))
+                || token.ends_with(&format!("/{private}"))
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let start = rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len());
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        // Keep quotes, backticks and punctuation around the path.
+        let core_start = word.find(|c: char| c.is_alphanumeric() || c == '.' || c == '_' || c == '/').unwrap_or(word.len());
+        let core_end = word.rfind(|c: char| c.is_alphanumeric() || c == '_' || c == '/').map(|index| index + 1).unwrap_or(core_start);
+        let core = if core_start < core_end { &word[core_start..core_end] } else { "" };
+        if !core.is_empty() && is_private(core) {
+            out.push_str(&word[..core_start]);
+            out.push_str("[private]");
+            out.push_str(&word[core_end..]);
+        } else {
+            out.push_str(word);
+        }
+        rest = &rest[end..];
+    }
+    out
 }
 
 /// A run id that's unique for this person without needing a random source.
@@ -347,7 +391,7 @@ fn path_is_private(path: &str, private_paths: &[String]) -> bool {
 const JOIN_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What sync means for someone's code, shown before they create or join.
-const SYNC_DATA_NOTICE: &str = "This session's chat, plans and synced code are stored on I's server. \
+const SYNC_DATA_NOTICE: &str = "This session's chat, plans and synced code are stored on I-IDE's server. \
      Text sent to shared AI features, including chat when the team agent is on, goes to the AI provider.";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1036,6 +1080,15 @@ enum AuthState {
 }
 
 /// A single entry in the unified conversation + status feed.
+/// A feed line kept only on this machine; see `local_only_entries`.
+#[derive(Clone)]
+enum LocalOnlyEntry {
+    Chat { sender: String, text: SharedString },
+    Tool { summary: SharedString, is_error: bool },
+}
+
+const LOCAL_ONLY_HISTORY: usize = 200;
+
 enum ConversationEntry {
     System(SharedString),
     Incoming(SharedString),
@@ -1354,7 +1407,9 @@ pub struct BlueprintPanel {
     // Whether finished terminal tasks are shared too; off unless turned on.
     share_terminal_runs: bool,
     // The last task status seen per terminal, so each run is reported once.
-    terminal_run_status: HashMap<gpui::EntityId, terminal::TaskStatus>,
+    // Each terminal being watched for a task finishing: its last task status.
+    terminal_watch: HashMap<gpui::EntityId, (Option<terminal::TaskStatus>, Subscription)>,
+    terminal_baseline_taken: bool,
     // Teammates' latest shared steps, and this person's own agents' steps.
     team_agent_steps: VecDeque<AgentStep>,
     own_agent_steps: VecDeque<AgentStep>,
@@ -1362,6 +1417,9 @@ pub struct BlueprintPanel {
     agent_runs: VecDeque<AgentRunRecord>,
     // Runs whose steps are shown in full in the Team tab.
     expanded_runs: HashSet<String>,
+    // The teammate's run this person is sending back, while they write why.
+    sending_back: Option<(String, String)>,
+    send_back_editor: Entity<Editor>,
     session_tab: SessionTab,
     session_form: Option<SessionForm>,
     session_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1383,6 +1441,12 @@ pub struct BlueprintPanel {
     team_claims: Vec<WireClaim>,
     conversation_list: gpui::ListState,
     oldest_chat_id: Option<i64>,
+    // The newest team message this window has seen, and the feed lines that
+    // exist only here (private prompts, unshared AI answers, agent steps),
+    // each pinned after the team message that came before it. The server's
+    // history doesn't have them, so a rejoin puts them back in place.
+    newest_chat_id: Option<i64>,
+    local_only_entries: Vec<(Option<i64>, LocalOnlyEntry)>,
     _workspace_subscription: Subscription,
     _model_registry_subscription: Subscription,
     _chat_input_subscription: Subscription,
@@ -1524,6 +1588,12 @@ impl BlueprintPanel {
             let private_paths_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("Folders or files, comma-separated, e.g. billing, notes/plan.md", window, cx);
+                editor
+            });
+
+            let send_back_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("What should change? (optional)", window, cx);
                 editor
             });
 
@@ -1687,8 +1757,11 @@ impl BlueprintPanel {
                 remember_shared_steps: false,
                 private_paths: Vec::new(),
                 private_paths_editor,
+                send_back_editor,
+                sending_back: None,
                 share_terminal_runs: false,
-                terminal_run_status: HashMap::default(),
+                terminal_watch: HashMap::default(),
+                terminal_baseline_taken: false,
                 team_agent_steps: VecDeque::new(),
                 own_agent_steps: VecDeque::new(),
                 agent_runs: VecDeque::new(),
@@ -1707,6 +1780,8 @@ impl BlueprintPanel {
                 last_sent_claims: Vec::new(),
                 team_claims: Vec::new(),
                 oldest_chat_id: None,
+                newest_chat_id: None,
+                local_only_entries: Vec::new(),
                 conversation_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(1024.)),
                 _workspace_subscription: workspace_subscription,
                 _model_registry_subscription: model_registry_subscription,
@@ -1796,6 +1871,31 @@ impl BlueprintPanel {
     fn push_chat_entry(&mut self, sender: String, text: SharedString, cx: &mut Context<Self>) {
         let entry = self.chat_entry(sender, text, cx);
         self.push_conversation(entry, cx);
+    }
+
+    /// Shows a line that the team's history won't have, and remembers it so a
+    /// rejoin can put it back. Outside a session there's nothing to rejoin.
+    fn push_local_only(&mut self, entry: LocalOnlyEntry, cx: &mut Context<Self>) {
+        if self.connection == ConnectionState::Connected {
+            self.local_only_entries.push((self.newest_chat_id, entry.clone()));
+            if self.local_only_entries.len() > LOCAL_ONLY_HISTORY {
+                self.local_only_entries.remove(0);
+            }
+        }
+        match entry {
+            LocalOnlyEntry::Chat { sender, text } => self.push_chat_entry(sender, text, cx),
+            LocalOnlyEntry::Tool { summary, is_error } => {
+                self.push_conversation(ConversationEntry::Tool { summary, is_error }, cx)
+            }
+        }
+    }
+
+    fn append_local_only(&mut self, entry: LocalOnlyEntry, cx: &mut Context<Self>) {
+        let entry = match entry {
+            LocalOnlyEntry::Chat { sender, text } => self.chat_entry(sender, text, cx),
+            LocalOnlyEntry::Tool { summary, is_error } => ConversationEntry::Tool { summary, is_error },
+        };
+        self.append_conversation(entry);
     }
 
     /// Rendered (and selectable, copyable) markdown for any text the panel
@@ -1915,7 +2015,7 @@ impl BlueprintPanel {
     fn toggle_sharing_paused(&mut self, cx: &mut Context<Self>) {
         self.sharing_paused = !self.sharing_paused;
         let message = if self.sharing_paused {
-            "Sharing paused. Your agents' steps stay on your computer until you resume."
+            "Sharing paused. Nothing from your agents reaches the team until you resume, and what they do meanwhile is never sent."
         } else {
             "Sharing resumed."
         };
@@ -1926,7 +2026,7 @@ impl BlueprintPanel {
         self.remember_shared_steps = !self.remember_shared_steps;
         self.save_sharing_preference(remember_steps_key, self.remember_shared_steps.to_string(), cx);
         let message = if self.remember_shared_steps {
-            "Shared steps are now saved to team memory, so teammates' AI can search them later."
+            "Shared steps and runs are now saved to team memory, so they're kept after the session ends."
         } else {
             "Shared steps are shown live only and no longer saved."
         };
@@ -1946,6 +2046,10 @@ impl BlueprintPanel {
 
     /// Reports each terminal task that finished since the last check. Your
     /// own agents always see them; teammates only when you share terminal runs.
+    /// Finds new terminals and watches each one, so a task's end is caught
+    /// the moment it happens rather than on the next check, which a quick
+    /// command would beat. Terminals open before this session began aren't
+    /// news; any opened since that has already finished is.
     fn notice_terminal_runs(&mut self, cx: &mut Context<Self>) {
         let terminals: Vec<Entity<terminal::Terminal>> = self
             .workspace
@@ -1959,30 +2063,56 @@ impl BlueprintPanel {
                     .collect()
             })
             .unwrap_or_default();
-        let mut finished = Vec::new();
+        let alive: HashSet<gpui::EntityId> = terminals.iter().map(|terminal| terminal.entity_id()).collect();
+        self.terminal_watch.retain(|id, _| alive.contains(id));
+        let first_look = !self.terminal_baseline_taken;
+        self.terminal_baseline_taken = true;
         for terminal in terminals {
             let terminal_id = terminal.entity_id();
-            let terminal = terminal.read(cx);
-            let Some(task) = terminal.task() else {
+            if self.terminal_watch.contains_key(&terminal_id) {
+                // The terminal doesn't always announce a task's end, so look
+                // again each pass as well as when it changes.
+                self.terminal_changed(terminal, cx);
                 continue;
-            };
-            let status = task.status;
-            let previous = self.terminal_run_status.insert(terminal_id, status);
-            // A run that had already finished before we first saw it isn't news.
-            if let terminal::TaskStatus::Completed { success } = status
-                && previous.is_some_and(|previous| previous != status)
-            {
-                finished.push(describe_terminal_run(
-                    &task.spawned_task.command_label,
-                    success,
-                    &terminal.last_n_non_empty_lines(25),
-                ));
+            }
+            let status = terminal.read(cx).task().map(|task| task.status);
+            let subscription = cx.observe(&terminal, |panel, terminal, cx| panel.terminal_changed(terminal, cx));
+            self.terminal_watch.insert(terminal_id, (status, subscription));
+            if !first_look && matches!(status, Some(terminal::TaskStatus::Completed { .. })) {
+                self.report_terminal_run(&terminal, cx);
             }
         }
-        let share = self.share_terminal_runs && self.sharing_level != SharingLevel::Off;
-        for text in finished {
-            self.record_agent_step(TERMINAL_AGENT, None, StepKind::Result, &text, None, share, cx);
+    }
+
+    fn terminal_changed(&mut self, terminal: Entity<terminal::Terminal>, cx: &mut Context<Self>) {
+        let status = terminal.read(cx).task().map(|task| task.status);
+        let Some((previous, _)) = self.terminal_watch.get_mut(&terminal.entity_id()) else {
+            return;
+        };
+        if *previous == status {
+            return;
         }
+        *previous = status;
+        if matches!(status, Some(terminal::TaskStatus::Completed { .. })) {
+            self.report_terminal_run(&terminal, cx);
+        }
+    }
+
+    fn report_terminal_run(&mut self, terminal: &Entity<terminal::Terminal>, cx: &mut Context<Self>) {
+        let terminal = terminal.read(cx);
+        let Some(task) = terminal.task() else {
+            return;
+        };
+        let terminal::TaskStatus::Completed { success } = task.status else {
+            return;
+        };
+        // The task's name, which for a one-off command is what was typed;
+        // the full command line wraps it in the shell (`zsh -i -c '…'`).
+        let spawned = &task.spawned_task;
+        let command = if spawned.label.trim().is_empty() { &spawned.command_label } else { &spawned.label };
+        let text = describe_terminal_run(command, success, &terminal.last_n_non_empty_lines(25));
+        let share = self.share_terminal_runs && self.may_share_agent_work();
+        self.record_agent_step(TERMINAL_AGENT, None, StepKind::Result, &text, None, share, cx);
     }
 
     fn save_private_paths(&mut self, cx: &mut Context<Self>) {
@@ -2039,6 +2169,7 @@ impl BlueprintPanel {
             files: Vec::new(),
             summary: None,
             reviews: Vec::new(),
+            shared: false,
         });
         while self.agent_runs.len() > AGENT_RUN_HISTORY {
             self.agent_runs.pop_front();
@@ -2102,12 +2233,22 @@ impl BlueprintPanel {
             .into_iter()
             .filter(|path| !is_sensitive_path(path) && !path_is_private(path, &self.private_paths))
             .collect();
-        let summary = run.summary.filter(|_| self.sharing_level.allows(StepKind::Result));
+        let summary = run
+            .summary
+            .filter(|_| self.sharing_level.allows(StepKind::Result))
+            .map(|summary| mask_private_mentions(&summary, &self.private_paths));
+        if let Some(own) = self
+            .agent_runs
+            .iter_mut()
+            .find(|own| own.user_id == LOCAL_SENDER_ID && own.run_id == run_id)
+        {
+            own.shared = true;
+        }
         self.send_wire_message(
             BlueprintMessage::AgentRun {
                 run_id: run.run_id,
                 agent: run.agent,
-                goal: run.goal,
+                goal: mask_private_mentions(&run.goal, &self.private_paths),
                 status: run.status,
                 files,
                 summary,
@@ -2119,7 +2260,7 @@ impl BlueprintPanel {
 
     /// Review: this person's verdict on a teammate's finished run. The run
     /// updates when the server confirms it.
-    fn review_agent_run(&mut self, owner_id: String, run_id: String, verdict: &str, cx: &mut Context<Self>) {
+    fn review_agent_run(&mut self, owner_id: String, run_id: String, verdict: &str, note: Option<String>, cx: &mut Context<Self>) {
         if self.connection != ConnectionState::Connected {
             return;
         }
@@ -2128,10 +2269,29 @@ impl BlueprintPanel {
                 user_id: owner_id,
                 run_id,
                 verdict: verdict.to_string(),
-                note: None,
+                note: note.map(|note| truncate_for_prompt(note.trim(), 500)).filter(|note| !note.is_empty()),
             },
             cx,
         );
+    }
+
+    /// "Needs changes" first asks why, in one optional line under the run.
+    fn start_sending_back(&mut self, owner_id: String, run_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.sending_back = Some((owner_id, run_id));
+        self.send_back_editor.update(cx, |editor, cx| editor.clear(window, cx));
+        let focus = self.send_back_editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn finish_sending_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((owner_id, run_id)) = self.sending_back.take() else {
+            return;
+        };
+        let note = self.send_back_editor.read(cx).text(cx);
+        self.send_back_editor.update(cx, |editor, cx| editor.clear(window, cx));
+        self.review_agent_run(owner_id, run_id, VERDICT_CHANGES, Some(note), cx);
+        cx.notify();
     }
 
     /// Takes in a run from the server. This person's own runs keep their local
@@ -2165,24 +2325,40 @@ impl BlueprintPanel {
     /// Remember: what reviewed runs teach the next agent. Accepted work is
     /// something to build on; work sent back is something not to repeat.
     fn agent_runs_context(&self) -> String {
-        let mut lines = Vec::new();
-        for run in self.agent_runs.iter().rev().filter(|run| !run.reviews.is_empty()).take(8) {
-            let who = if run.user_id == LOCAL_SENDER_ID { "this person".to_string() } else { self.display_name(&run.user_id) };
+        let finished: Vec<&AgentRunRecord> = self.agent_runs.iter().rev().filter(|run| run.is_finished()).take(12).collect();
+        if finished.is_empty() {
+            return String::new();
+        }
+        let describe = |run: &AgentRunRecord| {
+            let who = if run.user_id == LOCAL_SENDER_ID { "this person's agent".to_string() } else { format!("{}'s agent", self.display_name(&run.user_id)) };
             let files = if run.files.is_empty() { String::new() } else { format!(" (files: {})", run.files.join(", ")) };
-            let summary = run.summary.as_deref().map(|summary| format!(" — {}", truncate_for_prompt(summary, 200))).unwrap_or_default();
+            format!("{who}: \"{}\"{files}", run.goal)
+        };
+        let mut accepted = Vec::new();
+        let mut sent_back = Vec::new();
+        let mut unreviewed = Vec::new();
+        for run in finished {
             if run.changes_from().next().is_some() {
                 let notes: Vec<String> = run.changes_from().filter_map(|review| review.note.clone()).collect();
-                let notes = if notes.is_empty() { String::new() } else { format!(" Notes: {}", notes.join("; ")) };
-                lines.push(format!("- Sent back for changes: {who}'s agent, \"{}\"{files}.{notes}", run.goal));
+                let notes = if notes.is_empty() { String::new() } else { format!(" Why: {}", notes.join("; ")) };
+                sent_back.push(format!("- {}.{notes}", describe(run)));
+            } else if run.accepted_by().next().is_some() {
+                let summary = run.summary.as_deref().map(|summary| format!(" — {}", truncate_for_prompt(summary, 200))).unwrap_or_default();
+                accepted.push(format!("- {}{summary}", describe(run)));
             } else {
-                lines.push(format!("- Accepted by the team: {who}'s agent, \"{}\"{files}{summary}", run.goal));
+                unreviewed.push(format!("- {}", describe(run)));
             }
         }
-        if lines.is_empty() {
-            String::new()
-        } else {
-            format!("Reviewed agent runs, newest first. Build on accepted work; don't repeat work that was sent back:\n{}", lines.join("\n"))
-        }
+        let section = |title: &str, lines: Vec<String>| {
+            if lines.is_empty() { format!("{title}: none.") } else { format!("{title}:\n{}", lines.join("\n")) }
+        };
+        format!(
+            "How the team reviewed recent agent runs, newest first. Build on accepted work, don't repeat work that \
+             was sent back, and never describe a run as accepted unless it's listed as accepted.\n{}\n{}\n{}",
+            section("Accepted by the team", accepted),
+            section("Sent back for changes", sent_back),
+            section("Not reviewed yet", unreviewed),
+        )
     }
 
     fn record_agent_step(
@@ -2219,6 +2395,7 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected || self.sharing_paused || !share {
             return;
         }
+        let text = mask_private_mentions(&text, &self.private_paths);
         self.send_wire_message(
             BlueprintMessage::AgentStep {
                 agent: agent.to_string(),
@@ -2418,6 +2595,10 @@ impl BlueprintPanel {
         self.reconnect_attempts = 0;
         self.rejoining = false;
         self.reset_session_state(cx);
+        // Leaving on purpose: these lines belong to the session just left. A
+        // dropped connection keeps them so the rejoin can put them back.
+        self.newest_chat_id = None;
+        self.local_only_entries.clear();
         self.push_system_message("Disconnected.".into(), cx);
     }
 
@@ -2484,6 +2665,9 @@ impl BlueprintPanel {
         // Teammates' runs belong to the session; this person's stay with them.
         self.agent_runs.retain(|run| run.user_id == LOCAL_SENDER_ID);
         self.expanded_runs.clear();
+        self.sending_back = None;
+        self.terminal_watch.clear();
+        self.terminal_baseline_taken = false;
         self.session_tab = SessionTab::Chat;
         self.session_form = None;
         collab_sync_indicator::clear_file_editors(cx);
@@ -3076,10 +3260,11 @@ impl BlueprintPanel {
         match (&self.auth, self.connection) {
             (AuthState::LoggedIn { user_id, .. }, ConnectionState::Connected) if !keep_private => {
                 let sender = user_id.clone();
+                let shared_text = if wants_ai { mask_private_mentions(&text, &self.private_paths) } else { text.clone() };
                 self.send_wire_message(
                     BlueprintMessage::Chat {
                         sender,
-                        text: text.clone(),
+                        text: shared_text,
                         author: None,
                         id: None,
                         local_agent: agent_prompt.is_some(),
@@ -3089,7 +3274,7 @@ impl BlueprintPanel {
             }
             _ => {
                 let sender = self.local_sender_id();
-                self.push_chat_entry(sender, text.clone().into(), cx);
+                self.push_local_only(LocalOnlyEntry::Chat { sender, text: text.clone().into() }, cx);
             }
         }
         if agent_prompt.is_some() && !self.send_to_ai {
@@ -3327,6 +3512,7 @@ impl BlueprintPanel {
         self.ask_ai_tasks.clear();
         self.ai_replies_pending = 0;
         self.stop_agent_runs(cx);
+        self.report_agent_activity(None, None, cx);
         for id in self.pending_command_approvals.keys().copied().collect::<Vec<_>>() {
             self.resolve_command_approval(id, false, cx);
         }
@@ -3532,7 +3718,7 @@ impl BlueprintPanel {
         cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome: anyhow::Result<(String, TokenUsage, Vec<String>)> = async {
+            let outcome: anyhow::Result<(String, TokenUsage, Vec<String>, String)> = async {
                 let mut file_context = String::new();
                 let mut user_content: Vec<MessageContent> = Vec::new();
                 for attachment in attachments {
@@ -3568,6 +3754,9 @@ impl BlueprintPanel {
                 let mut total_usage = TokenUsage::default();
                 let mut full_reply = String::new();
                 let mut written_this_run: Vec<String> = Vec::new();
+                // The last thing the agent said with no tool call: its answer,
+                // which is what a run's summary shows.
+                let mut final_answer = String::new();
 
                 for turn in 0..AGENT_MAX_TURNS {
                     let request = LanguageModelRequest {
@@ -3618,6 +3807,7 @@ impl BlueprintPanel {
                         }
                     }
                     if tool_uses.is_empty() {
+                        final_answer = turn_text.trim().to_string();
                         break;
                     }
                     if turn + 1 == AGENT_MAX_TURNS {
@@ -3699,8 +3889,8 @@ impl BlueprintPanel {
                                 );
                                 panel.share_agent_step(I_MODE_AGENT, Some(run_id), StepKind::Result, &result.output, path, cx);
                             }
-                            panel.push_conversation(
-                                ConversationEntry::Tool {
+                            panel.push_local_only(
+                                LocalOnlyEntry::Tool {
                                     summary: result.summary.clone().into(),
                                     is_error: result.is_error,
                                 },
@@ -3716,7 +3906,17 @@ impl BlueprintPanel {
                             tool_use_id: tool_use.id.clone(),
                             tool_name: tool_use.name.clone(),
                             is_error: result.is_error,
-                            content: vec![LanguageModelToolResultContent::Text(result.output.into())],
+                            // An empty result would drop the whole message and
+                            // the provider would reject the next request, e.g.
+                            // after reading an empty file.
+                            content: vec![LanguageModelToolResultContent::Text(
+                                if result.output.trim().is_empty() {
+                                    "(no output)".to_string()
+                                } else {
+                                    result.output
+                                }
+                                .into(),
+                            )],
                             output: None,
                         }));
                     }
@@ -3727,7 +3927,7 @@ impl BlueprintPanel {
                         reasoning_details: None,
                     });
                 }
-                Ok((full_reply.trim().to_string(), total_usage, written_this_run))
+                Ok((full_reply.trim().to_string(), total_usage, written_this_run, final_answer))
             }
             .await;
 
@@ -3738,8 +3938,8 @@ impl BlueprintPanel {
                 }
                 if let Some(run_id) = run_id.as_deref() {
                     match &outcome {
-                        Ok((reply, _, written)) => {
-                            panel.finish_agent_run(run_id, RUN_DONE, written.clone(), Some(reply.clone()), cx)
+                        Ok((_, _, written, answer)) => {
+                            panel.finish_agent_run(run_id, RUN_DONE, written.clone(), Some(answer.clone()), cx)
                         }
                         Err(error) => {
                             panel.finish_agent_run(run_id, RUN_FAILED, Vec::new(), Some(format!("{error:#}")), cx)
@@ -3747,7 +3947,7 @@ impl BlueprintPanel {
                     }
                 }
                 match outcome {
-                    Ok((reply, usage, written_this_run)) => {
+                    Ok((reply, usage, written_this_run, _)) => {
                         panel.remind_to_sync(written_this_run, cx);
                         panel.local_usage_tokens += usage.total_tokens();
                         if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
@@ -3760,16 +3960,21 @@ impl BlueprintPanel {
                         let reply = redact_secrets(&reply);
                         let label = format!("AI ({})", mode.label());
                         // The full answer is a result: shared only at "everything".
-                        if panel.may_share_agent_work() && panel.sharing_level.allows(StepKind::Result) {
+                        let shares_reply = panel.may_share_agent_work() && panel.sharing_level.allows(StepKind::Result);
+                        if shares_reply {
                             panel.send_wire_message(
                                 BlueprintMessage::AiReply {
                                     label: label.clone(),
-                                    text: reply.clone(),
+                                    text: mask_private_mentions(&reply, &panel.private_paths),
                                 },
                                 cx,
                             );
                         }
-                        panel.push_chat_entry(label, reply.into(), cx);
+                        if shares_reply {
+                            panel.push_chat_entry(label, reply.into(), cx);
+                        } else {
+                            panel.push_local_only(LocalOnlyEntry::Chat { sender: label, text: reply.into() }, cx);
+                        }
                     }
                     Err(error) => {
                         panel.push_system_message(format!("AI request failed: {error:#}").into(), cx);
@@ -3882,6 +4087,13 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected {
             return;
         }
+        // What an agent is working on is part of its work: with sharing off or
+        // paused, teammates only ever hear that it stopped.
+        let (status, detail) = if status.is_some() && !self.may_share_agent_work() {
+            (None, None)
+        } else {
+            (status, detail.map(|detail| mask_private_mentions(&detail, &self.private_paths)))
+        };
         self.send_wire_message(
             BlueprintMessage::AgentActivity {
                 status,
@@ -5703,7 +5915,13 @@ impl BlueprintPanel {
                         .into_iter()
                         .filter(|preview| !self.is_own_sender(&preview.user_id))
                         .collect();
-                    if std::mem::take(&mut self.rejoining) {
+                    let rejoined = std::mem::take(&mut self.rejoining);
+                    if !rejoined {
+                        // A different session (or the first): nothing to restore.
+                        self.newest_chat_id = None;
+                        self.local_only_entries.clear();
+                    }
+                    if rejoined {
                         // The snapshot carries the history again; replace the
                         // feed rather than repeating it.
                         self.conversation.clear();
@@ -5749,9 +5967,35 @@ impl BlueprintPanel {
                     self.presence = presence;
                     self.metrics = metrics;
                     self.oldest_chat_id = chat_history.first().map(|entry| entry.id);
+                    // Lines only this machine has go back after the team
+                    // message they followed; ones older than this page of
+                    // history go first, ones after its end go last.
+                    let local_only = if rejoined { self.local_only_entries.clone() } else { Vec::new() };
+                    let history_ids: HashSet<i64> = chat_history.iter().map(|entry| entry.id).collect();
+                    let first_id = chat_history.first().map(|entry| entry.id);
+                    for (anchor, entry) in &local_only {
+                        if anchor.is_none_or(|anchor| first_id.is_some_and(|first| anchor < first)) {
+                            self.append_local_only(entry.clone(), cx);
+                        }
+                    }
                     for entry in chat_history {
+                        let id = entry.id;
+                        self.newest_chat_id = self.newest_chat_id.max(Some(id));
                         let entry = self.chat_entry(entry.sender, entry.text.into(), cx);
                         self.append_conversation(entry);
+                        for (anchor, local) in &local_only {
+                            if *anchor == Some(id) {
+                                self.append_local_only(local.clone(), cx);
+                            }
+                        }
+                    }
+                    for (anchor, entry) in &local_only {
+                        if let Some(anchor) = anchor
+                            && !history_ids.contains(anchor)
+                            && first_id.is_none_or(|first| *anchor >= first)
+                        {
+                            self.append_local_only(entry.clone(), cx);
+                        }
                     }
                     if let Some(digest) = catch_up {
                         self.append_conversation(ConversationEntry::System(digest.into()));
@@ -6089,6 +6333,9 @@ impl BlueprintPanel {
                 if self.oldest_chat_id.is_none() {
                     self.oldest_chat_id = id;
                 }
+                if id.is_some() {
+                    self.newest_chat_id = self.newest_chat_id.max(id);
+                }
                 if author.is_some_and(|author| self.is_own_sender(&author)) {
                     return;
                 }
@@ -6158,6 +6405,10 @@ impl BlueprintPanel {
         } else if self.invite_email_editor.focus_handle(cx).is_focused(window) {
             self.session_form = None;
             self.send_invite(window, cx);
+        } else if self.send_back_editor.focus_handle(cx).is_focused(window) {
+            self.finish_sending_back(window, cx);
+        } else if self.private_paths_editor.focus_handle(cx).is_focused(window) {
+            self.save_private_paths(cx);
         } else if self.chat_input_editor.focus_handle(cx).is_focused(window) {
             self.send_chat(window, cx);
         }
@@ -7478,7 +7729,7 @@ impl BlueprintPanel {
                                     .toggle_state(my_verdict.as_deref() == Some(VERDICT_ACCEPTED))
                                     .tooltip(Tooltip::text("Good work: the next agents will build on it"))
                                     .on_click(cx.listener(move |panel, _, _, cx| {
-                                        panel.review_agent_run(accept.0.clone(), accept.1.clone(), VERDICT_ACCEPTED, cx)
+                                        panel.review_agent_run(accept.0.clone(), accept.1.clone(), VERDICT_ACCEPTED, None, cx)
                                     })),
                             )
                             .child(
@@ -7487,14 +7738,62 @@ impl BlueprintPanel {
                                     .start_icon(Icon::new(IconName::ThumbsDown).size(IconSize::XSmall))
                                     .toggle_state(my_verdict.as_deref() == Some(VERDICT_CHANGES))
                                     .tooltip(Tooltip::text("Send it back: the next agents won't repeat it"))
-                                    .on_click(cx.listener(move |panel, _, _, cx| {
-                                        panel.review_agent_run(send_back.0.clone(), send_back.1.clone(), VERDICT_CHANGES, cx)
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        panel.start_sending_back(send_back.0.clone(), send_back.1.clone(), window, cx)
                                     })),
                             )
                         })
-                        .when(own && in_session && run.is_finished() && run.reviews.is_empty(), |this| {
+                        .when(own && run.is_finished() && !run.shared, |this| {
+                            this.child(
+                                h_flex()
+                                    .id(id("private"))
+                                    .gap_1()
+                                    .child(Icon::new(IconName::Lock).size(IconSize::XSmall).color(Color::Muted))
+                                    .child(Label::new("Only you can see this").size(LabelSize::XSmall).color(Color::Muted))
+                                    .tooltip(Tooltip::text("Your sharing was off or paused when this ran")),
+                            )
+                        })
+                        .when(own && in_session && run.is_finished() && run.shared && run.reviews.is_empty(), |this| {
                             this.child(Label::new("Waiting for review").size(LabelSize::XSmall).color(Color::Muted))
                         }),
+                )
+                // Why it was sent back, so the owner (and their next agent) know.
+                .children(run.changes_from().filter_map(|review| {
+                    review.note.as_ref().map(|note| {
+                        h_flex()
+                            .gap_1()
+                            .child(Icon::new(IconName::ThumbsDown).size(IconSize::XSmall).color(Color::Warning))
+                            .child(
+                                Label::new(format!("{}: {note}", self.display_name(&review.reviewer_id)))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                    })
+                }))
+                .when(
+                    self.sending_back.as_ref().is_some_and(|(owner, id)| owner == &run.user_id && id == &run.run_id),
+                    |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(div().flex_1().child(self.send_back_editor.clone()))
+                                .child(
+                                    Button::new(id("send_back_cancel"), "Cancel")
+                                        .label_size(LabelSize::XSmall)
+                                        .on_click(cx.listener(|panel, _, _, cx| {
+                                            panel.sending_back = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(id("send_back"), "Send back")
+                                        .label_size(LabelSize::XSmall)
+                                        .style(ButtonStyle::Filled)
+                                        .on_click(cx.listener(|panel, _, window, cx| panel.finish_sending_back(window, cx))),
+                                ),
+                        )
+                    },
                 )
                 .when(expanded, |this| {
                     this.children(steps.into_iter().enumerate().map(|(index, step)| {
@@ -10072,6 +10371,20 @@ mod tests {
             assert!(!icons[index + 1..].contains(icon), "{icon:?} is used twice");
         }
         assert_eq!(step_icon(TERMINAL_AGENT, "result"), IconName::ToolTerminal);
+    }
+
+    #[test]
+    fn private_paths_are_masked_in_shared_text() {
+        let private = vec!["secret".to_string(), "notes/plan.md".to_string()];
+        assert_eq!(
+            mask_private_mentions("Create secret/plan.txt and notes/g.txt", &private),
+            "Create [private] and notes/g.txt"
+        );
+        assert_eq!(mask_private_mentions("edit `notes/plan.md`, then ./secret/a", &private), "edit `[private]`, then [private]");
+        assert_eq!(mask_private_mentions("read src/secret/key.rs.", &private), "read [private].");
+        // A word that only looks like a private name isn't a path.
+        assert_eq!(mask_private_mentions("keep it secret", &private), "keep it secret");
+        assert_eq!(mask_private_mentions("secret/plan.txt", &[]), "secret/plan.txt");
     }
 
     #[test]

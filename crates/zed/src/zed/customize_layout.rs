@@ -81,6 +81,7 @@ impl Choice {
             Choice::RightDock => Box::new(ToggleRightDock),
             Choice::BottomDock => Box::new(ToggleBottomDock),
             Choice::FullScreen => Box::new(ToggleFullScreen),
+            // Shown for its shortcut; the pane itself does the zooming.
             Choice::ZoomPane => Box::new(ToggleZoom),
             Choice::Centered => Box::new(ToggleCenteredLayout),
             Choice::StatusBar | Choice::Align(_) => return None,
@@ -109,6 +110,17 @@ impl CustomizeLayout {
             workspace,
             focus_handle: cx.focus_handle(),
             selected: 0,
+        }
+    }
+
+    /// Why a choice can't be used right now, if it can't.
+    fn unavailable(&self, choice: Choice, cx: &App) -> Option<&'static str> {
+        let workspace = self.workspace.upgrade()?;
+        match choice {
+            Choice::ZoomPane if workspace.read(cx).active_pane().read(cx).items_len() == 0 => {
+                Some("Open a file first")
+            }
+            _ => None,
         }
     }
 
@@ -145,6 +157,12 @@ impl CustomizeLayout {
                 workspace.update(cx, |workspace, cx| {
                     workspace.set_bottom_dock_layout(layout, window, cx)
                 });
+            }
+            Choice::ZoomPane => {
+                let pane = workspace.read(cx).active_pane().clone();
+                if pane.read(cx).items_len() > 0 {
+                    pane.update(cx, |pane, cx| pane.toggle_zoom(&ToggleZoom, window, cx));
+                }
             }
             other => {
                 if let Some(action) = other.action() {
@@ -195,6 +213,7 @@ impl Render for CustomizeLayout {
             list = list.child(ListSubHeader::new(*title));
             for choice in choices.iter().copied() {
                 let on = self.is_on(choice, window, cx);
+                let unavailable = self.unavailable(choice, cx);
                 let row = index;
                 index += 1;
                 let shortcut = choice
@@ -218,7 +237,14 @@ impl Render for CustomizeLayout {
                         } else {
                             div().size(IconSize::Small.rems()).into_any_element()
                         })
-                        .child(Label::new(choice.label()))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(Label::new(choice.label()).when(unavailable.is_some(), |label| label.color(Color::Disabled)))
+                                .when_some(unavailable, |this, why| {
+                                    this.child(Label::new(why).size(LabelSize::Small).color(Color::Muted))
+                                }),
+                        )
                         .end_slot::<KeyBinding>(shortcut)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.selected = row;

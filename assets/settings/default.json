@@ -8,7 +8,7 @@
   // - "dark": Use the theme indicated by the "dark" field
   "theme": {
     "mode": "dark",
-    "light": "One Light",
+    "light": "I Light",
     "dark": "I Dark",
   },
   "icon_theme": "Default",

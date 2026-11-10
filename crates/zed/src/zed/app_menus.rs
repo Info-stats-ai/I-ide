@@ -313,9 +313,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("View Dependency Licenses", zed_actions::OpenLicenses),
                 MenuItem::action("Show Welcome", onboarding::ShowWelcome),
                 MenuItem::separator(),
-                MenuItem::action("File Bug Report...", zed_actions::feedback::FileBugReport),
-                MenuItem::action("Request Feature...", zed_actions::feedback::RequestFeature),
-                MenuItem::action("Email Us...", zed_actions::feedback::EmailZed),
+                MenuItem::action("Report a Problem…", zed_actions::feedback::FileBugReport),
                 MenuItem::separator(),
                 MenuItem::action(
                     "Documentation",
@@ -323,17 +321,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         url: "https://i-ide.dev/docs".into(),
                     },
                 ),
-                MenuItem::action("I Repository", feedback::OpenZedRepo),
                 MenuItem::action(
-                    "I Twitter",
+                    "Troubleshooting",
                     super::OpenBrowser {
-                        url: "https://twitter.com/zeddotdev".into(),
-                    },
-                ),
-                MenuItem::action(
-                    "Join the Team",
-                    super::OpenBrowser {
-                        url: "https://i-ide.dev/jobs".into(),
+                        url: "https://i-ide.dev/docs/troubleshooting".into(),
                     },
                 ),
             ],

@@ -9,41 +9,18 @@ use zed_actions::feedback::{EmailZed, FileBugReport, RequestFeature};
 actions!(
     zed,
     [
-        /// Opens the Zed repository on GitHub.
+        /// Opens the I-IDE documentation.
         OpenZedRepo,
         /// Copies installed extensions to the clipboard for bug reports.
         CopyInstalledExtensionsIntoClipboard
     ]
 );
 
-const ZED_REPO_URL: &str = "https://github.com/zed-industries/zed";
+/// Where problems and ideas go while I-IDE is in testing: a docs section that
+/// says how to send them. There's no public tracker or mailbox yet.
+const REPORT_PROBLEM_URL: &str = "https://i-ide.dev/docs/troubleshooting#report-a-problem";
 
-const REQUEST_FEATURE_URL: &str = "https://github.com/zed-industries/zed/discussions/new/choose";
-
-fn file_bug_report_url(specs: &SystemSpecs) -> String {
-    format!(
-        concat!(
-            "https://github.com/zed-industries/zed/issues/new",
-            "?",
-            "template=10_bug_report.yml",
-            "&",
-            "environment={}"
-        ),
-        urlencoding::encode(&specs.to_string())
-    )
-}
-
-fn email_zed_url(specs: &SystemSpecs) -> String {
-    format!(
-        concat!("mailto:hi@i-ide.dev", "?", "body={}"),
-        email_body(specs)
-    )
-}
-
-fn email_body(specs: &SystemSpecs) -> String {
-    let body = format!("\n\nSystem Information:\n\n{}", specs);
-    urlencoding::encode(&body).to_string()
-}
+const DOCS_URL: &str = "https://i-ide.dev/docs";
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
@@ -82,7 +59,7 @@ pub fn init(cx: &mut App) {
                 ));
             })
             .register_action(|_, _: &RequestFeature, _, cx| {
-                cx.open_url(REQUEST_FEATURE_URL);
+                cx.open_url(REPORT_PROBLEM_URL);
             })
             .register_action(move |_, _: &FileBugReport, window, cx| {
                 let specs =
@@ -90,7 +67,10 @@ pub fn init(cx: &mut App) {
                 cx.spawn_in(window, async move |_, cx| {
                     let specs = specs.await;
                     cx.update(|_, cx| {
-                        cx.open_url(&file_bug_report_url(&specs));
+                        // Copied so the report can include them, and nothing is sent
+                        // anywhere without the person choosing to.
+                        cx.write_to_clipboard(ClipboardItem::new_string(specs.to_string()));
+                        cx.open_url(REPORT_PROBLEM_URL);
                     })
                     .log_err();
                 })
@@ -102,14 +82,17 @@ pub fn init(cx: &mut App) {
                 cx.spawn_in(window, async move |_, cx| {
                     let specs = specs.await;
                     cx.update(|_, cx| {
-                        cx.open_url(&email_zed_url(&specs));
+                        // Copied so the report can include them, and nothing is sent
+                        // anywhere without the person choosing to.
+                        cx.write_to_clipboard(ClipboardItem::new_string(specs.to_string()));
+                        cx.open_url(REPORT_PROBLEM_URL);
                     })
                     .log_err();
                 })
                 .detach();
             })
             .register_action(move |_, _: &OpenZedRepo, _, cx| {
-                cx.open_url(ZED_REPO_URL);
+                cx.open_url(DOCS_URL);
             });
     })
     .detach();
