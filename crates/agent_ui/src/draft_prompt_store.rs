@@ -180,6 +180,9 @@ pub fn empty_draft_placeholder_label(
             .unwrap_or_else(|| SharedString::from(agent_id.to_string()))
     };
 
+    if agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
+        return "New thread".into();
+    }
     format!("New {} Thread", agent_name).into()
 }
 

@@ -38,6 +38,8 @@ pub struct ChangeKeybinding {
 actions!(
     zed,
     [
+        /// Opens a menu of layout controls: side bars, terminal position and modes.
+        CustomizeLayout,
         /// Opens the settings editor.
         #[action(deprecated_aliases = ["zed_actions::OpenSettingsEditor"])]
         OpenSettings,

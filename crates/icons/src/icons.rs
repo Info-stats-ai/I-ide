@@ -182,6 +182,7 @@ pub enum IconName {
     Json,
     Keyboard,
     LineHeight,
+    Layout,
     Link,
     Linux,
     ListCollapse,

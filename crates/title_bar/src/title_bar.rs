@@ -369,6 +369,17 @@ impl Render for TitleBar {
                 .child(self.render_call_controls(window, cx))
                 .children(self.render_connection_status(status, cx))
                 .child(self.update_version.clone())
+                // Like VS Code's: one place to arrange panels, the terminal
+                // and the window.
+                .child(
+                    IconButton::new("customize-layout", IconName::Layout)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text("Customize layout"))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(zed_actions::CustomizeLayout), cx);
+                        }),
+                )
                 .when(
                     !blueprint_signed_in && TitleBarSettings::get_global(cx).show_sign_in,
                     |this| this.child(self.render_sign_in_button(cx)),

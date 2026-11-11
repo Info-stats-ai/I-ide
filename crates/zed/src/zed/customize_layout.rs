@@ -1,18 +1,20 @@
 //! A small menu that gathers the layout controls in one place: which areas
-//! show, where the bottom panel sits, and the full screen and focus modes.
+//! show, where the terminal and bottom panel sit, and the full screen and
+//! focus modes.
 
 use gpui::{
     Action, App, DismissEvent, EventEmitter, FocusHandle, Focusable, WeakEntity, Window,
     prelude::*,
 };
-use settings::{BottomDockLayout, Settings as _, update_settings_file};
+use settings::{BottomDockLayout, Settings as _, TerminalDockPosition, update_settings_file};
+use terminal::terminal_settings::TerminalSettings;
 use ui::{
     Color, Context, Icon, IconName, IconSize, KeyBinding, Label, LabelSize, ListItem,
     ListItemSpacing, ListSubHeader, prelude::*, v_flex,
 };
 use workspace::{
-    ModalView, ToggleBottomDock, ToggleCenteredLayout, ToggleLeftDock, ToggleRightDock,
-    ToggleZoom, Workspace, WorkspaceSettings, StatusBarSettings,
+    ModalView, SplitDirection, StatusBarSettings, ToggleBottomDock, ToggleCenteredLayout,
+    ToggleLeftDock, ToggleRightDock, ToggleZoom, Workspace, WorkspaceSettings,
 };
 
 use super::ToggleFullScreen;
@@ -24,6 +26,10 @@ enum Choice {
     BottomDock,
     StatusBar,
     Align(BottomDockLayout),
+    TerminalAtBottom,
+    // Opens a terminal beside the editor as a split, so it's tall without
+    // taking a side bar's place (I-mode on the right, files on the left).
+    TerminalBeside(SplitDirection),
     FullScreen,
     ZoomPane,
     Centered,
@@ -37,6 +43,14 @@ const GROUPS: &[(&str, &[Choice])] = &[
             Choice::RightDock,
             Choice::BottomDock,
             Choice::StatusBar,
+        ],
+    ),
+    (
+        "Terminal",
+        &[
+            Choice::TerminalAtBottom,
+            Choice::TerminalBeside(SplitDirection::Right),
+            Choice::TerminalBeside(SplitDirection::Left),
         ],
     ),
     (
@@ -69,6 +83,9 @@ impl Choice {
             Choice::Align(BottomDockLayout::RightAligned) => "Right",
             Choice::Align(BottomDockLayout::Contained) => "Center",
             Choice::Align(BottomDockLayout::Full) => "Full width",
+            Choice::TerminalAtBottom => "At the bottom",
+            Choice::TerminalBeside(SplitDirection::Right) => "Beside the editor, right",
+            Choice::TerminalBeside(_) => "Beside the editor, left",
             Choice::FullScreen => "Full screen",
             Choice::ZoomPane => "Zoom the current pane",
             Choice::Centered => "Centered layout",
@@ -84,7 +101,9 @@ impl Choice {
             // Shown for its shortcut; the pane itself does the zooming.
             Choice::ZoomPane => Box::new(ToggleZoom),
             Choice::Centered => Box::new(ToggleCenteredLayout),
-            Choice::StatusBar | Choice::Align(_) => return None,
+            Choice::StatusBar | Choice::Align(_) | Choice::TerminalAtBottom | Choice::TerminalBeside(_) => {
+                return None;
+            }
         })
     }
 }
@@ -135,6 +154,9 @@ impl CustomizeLayout {
             Choice::BottomDock => workspace.bottom_dock().read(cx).is_open(),
             Choice::StatusBar => StatusBarSettings::get_global(cx).show,
             Choice::Align(layout) => WorkspaceSettings::get_global(cx).bottom_dock_layout == layout,
+            Choice::TerminalAtBottom => TerminalSettings::get_global(cx).dock == TerminalDockPosition::Bottom,
+            // An action, not a state: it opens another terminal each time.
+            Choice::TerminalBeside(_) => false,
             Choice::FullScreen => window.is_fullscreen() || window.is_simple_fullscreen(),
             Choice::ZoomPane => workspace.active_pane().read(cx).is_zoomed(),
             Choice::Centered => workspace.centered_layout,
@@ -157,6 +179,43 @@ impl CustomizeLayout {
                 workspace.update(cx, |workspace, cx| {
                     workspace.set_bottom_dock_layout(layout, window, cx)
                 });
+            }
+            Choice::TerminalAtBottom => {
+                if TerminalSettings::get_global(cx).dock != TerminalDockPosition::Bottom {
+                    let fs = workspace.read(cx).project().read(cx).fs().clone();
+                    update_settings_file(fs, cx, move |content, _| {
+                        content.terminal.get_or_insert_default().dock = Some(TerminalDockPosition::Bottom);
+                    });
+                }
+                workspace.update(cx, |workspace, cx| {
+                    workspace.focus_panel::<terminal_view::terminal_panel::TerminalPanel>(window, cx);
+                });
+            }
+            Choice::TerminalBeside(direction) => {
+                workspace.update(cx, |workspace, cx| {
+                    let beside_something = workspace.active_pane().read(cx).items_len() > 0;
+                    let working_directory = terminal_view::default_working_directory(workspace, cx);
+                    let opened = terminal_view::terminal_panel::TerminalPanel::add_center_terminal(
+                        workspace,
+                        window,
+                        cx,
+                        move |project, cx| project.create_terminal_shell(working_directory, cx),
+                    );
+                    cx.spawn_in(window, async move |workspace, cx| {
+                        opened.await?;
+                        if beside_something {
+                            workspace.update_in(cx, |workspace, window, cx| {
+                                let pane = workspace.active_pane().clone();
+                                workspace.split_and_move(pane, direction, window, cx);
+                            })?;
+                        }
+                        anyhow::Ok(())
+                    })
+                    .detach_and_log_err(cx);
+                });
+                // The terminal takes focus; the menu has done its job.
+                cx.emit(DismissEvent);
+                return;
             }
             Choice::ZoomPane => {
                 let pane = workspace.read(cx).active_pane().clone();

@@ -8,7 +8,7 @@ use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use clock::ReplicaId;
 use action_log::file_claims;
 use crdt_wire::{WireOperation, edits_for_diff};
-use editor::{Anchor, Editor, EditorEvent, RowHighlightOptions};
+use editor::{Anchor, Editor, EditorEvent, EditorMode, RowHighlightOptions};
 use futures::{StreamExt, channel::mpsc, pin_mut};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
@@ -371,6 +371,7 @@ const BRIEF_SECTIONS: &[(&str, &str)] = &[
     ("other_ai", "Your other AI's work"),
     ("chat", "Latest team chat"),
     ("teammates", "Teammates' agents"),
+    ("arrived", "Files teammates sent"),
     ("claims", "Code others are editing"),
     ("freed", "Code that just freed up"),
     ("sent_back", "Work sent back to you"),
@@ -390,9 +391,7 @@ fn out_of_credit_text(error: &str) -> Option<&'static str> {
         .iter()
         .any(|needle| lowered.contains(needle))
         .then_some(
-            "Your AI provider account is out of credit, so this request didn't run. Add credit on the \
-             provider's billing page (for Anthropic: console.anthropic.com → Plans & Billing), or pick another \
-             model below.",
+            "Out of AI credit. Add credit at console.anthropic.com → Plans & Billing, or pick another model below.",
         )
 }
 
@@ -454,6 +453,169 @@ fn describe_terminal_run(command: &str, success: bool, last_lines: &[String]) ->
         text.push_str(&last_lines.join("\n"));
     }
     text
+}
+
+/// Dragged to resize the message box against the chat above it.
+#[derive(Clone)]
+struct DraggedComposerEdge;
+
+impl Render for DraggedComposerEdge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// Room the message box needs besides its text lines: the tool row, the
+/// mode row and padding. Used to turn a drag into a number of lines.
+const COMPOSER_CHROME: f32 = 120.;
+const COMPOSER_LINE: f32 = 20.;
+
+/// How a line from I-IDE itself (not a person) reads in the chat: each kind
+/// has its own icon and color, so a glance tells "setting changed" from
+/// "something needs you" from "something broke".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoticeTone {
+    Info,
+    Setting,
+    Files,
+    Progress,
+    NeedsYou,
+    Problem,
+    Welcome,
+}
+
+impl NoticeTone {
+    /// Most lines say what they are in their first words.
+    fn of(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| lower.starts_with(prefix));
+        if starts(&["couldn't", "can't", "failed", "ai request failed", "out of ai credit", "disconnected", "the selected model"]) {
+            NoticeTone::Problem
+        } else if starts(&["log in", "sign in", "enter ", "open a file", "join a session", "join or create", "connect to", "no ai model", "no active file", "no project folder", "not connected"])
+            || lower.contains("reconnecting")
+            || lower.contains("may hold secrets")
+        {
+            NoticeTone::NeedsYou
+        } else if text.ends_with('…') {
+            NoticeTone::Progress
+        } else if starts(&["caught up on", "some large files"]) || lower.contains("is already up to date") {
+            NoticeTone::Files
+        } else {
+            NoticeTone::Info
+        }
+    }
+
+    fn look(self) -> (IconName, Color, Color) {
+        // (icon, icon color, text color)
+        match self {
+            NoticeTone::Info => (IconName::Info, Color::Muted, Color::Muted),
+            NoticeTone::Setting => (IconName::Check, Color::Success, Color::Muted),
+            NoticeTone::Files => (IconName::ArrowCircle, Color::Accent, Color::Muted),
+            NoticeTone::Progress => (IconName::ArrowCircle, Color::Muted, Color::Muted),
+            NoticeTone::NeedsYou => (IconName::Warning, Color::Warning, Color::Default),
+            NoticeTone::Problem => (IconName::XCircle, Color::Error, Color::Default),
+            NoticeTone::Welcome => (IconName::Sparkle, Color::Accent, Color::Default),
+        }
+    }
+}
+
+/// What of this person's work goes to the team without them pressing Sync.
+/// Asked once per account; until they answer, nothing goes on its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShareMode {
+    /// Every project file they or their agents create or change, on save.
+    EverySave,
+    /// The files an agent changed, when its run finishes.
+    AgentsFinished,
+    /// Nothing until they press Sync.
+    Manual,
+}
+
+impl ShareMode {
+    const ALL: [ShareMode; 3] = [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual];
+
+    fn key(self) -> &'static str {
+        match self {
+            ShareMode::EverySave => "every_save",
+            ShareMode::AgentsFinished => "agents_finished",
+            ShareMode::Manual => "manual",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ShareMode::EverySave => "On every save",
+            ShareMode::AgentsFinished => "When an agent finishes",
+            ShareMode::Manual => "When I press Sync",
+        }
+    }
+}
+
+/// Whether teammates' synced files land on disk right away or wait for this
+/// person to take them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AcceptMode {
+    Automatic,
+    Review,
+}
+
+impl AcceptMode {
+    fn key(self) -> &'static str {
+        match self {
+            AcceptMode::Automatic => "automatic",
+            AcceptMode::Review => "review",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        [AcceptMode::Automatic, AcceptMode::Review].into_iter().find(|mode| mode.key() == key)
+    }
+}
+
+fn share_mode_key(user_id: &str) -> String {
+    format!("blueprint_share_mode:{user_id}")
+}
+
+fn accept_mode_key(user_id: &str) -> String {
+    format!("blueprint_accept_mode:{user_id}")
+}
+
+/// Saved files larger than this aren't sent on their own; Sync still can.
+const AUTO_SHARE_MAX_BYTES: usize = 512 * 1024;
+
+/// The names a file defines (functions, classes, types), so an AI told that a
+/// teammate's file arrived knows what it can now call. A line-based guess
+/// that works across languages; enough for a short note.
+fn file_outline(content: &str, limit: usize) -> Vec<String> {
+    const STARTS: &[&str] = &[
+        "def ", "async def ", "class ", "fn ", "pub fn ", "pub async fn ", "async fn ", "pub struct ", "struct ",
+        "pub enum ", "enum ", "pub trait ", "trait ", "impl ", "function ", "async function ", "export function ",
+        "export async function ", "export default function ", "export class ", "export const ", "export interface ",
+        "export type ", "interface ", "type ", "func ", "public class ", "public interface ", "module ",
+    ];
+    content
+        .lines()
+        .filter(|line| {
+            // Top level, or one level in (methods of a class or impl).
+            let indent = line.len() - line.trim_start().len();
+            indent == 0
+                || (indent <= 4 && ["def ", "async def ", "fn ", "pub fn ", "pub async fn "].iter().any(|start| line.trim_start().starts_with(start)))
+        })
+        .map(str::trim)
+        .filter(|line| STARTS.iter().any(|start| line.starts_with(start)))
+        .map(|line| {
+            // Keep the signature, not the body opener: `fn f() {`, `def f():`.
+            let end = line.find(['{', ':']).filter(|&end| end > 0 && !line[..end].contains('(')).unwrap_or(line.len());
+            let line = line[..end].trim_end().trim_end_matches('{').trim_end();
+            let line = line.strip_suffix(':').unwrap_or(line).trim_end();
+            truncate_for_prompt(line, 100)
+        })
+        .take(limit)
+        .collect()
 }
 
 fn sharing_level_key(user_id: &str) -> String {
@@ -1155,6 +1317,12 @@ struct TeamChange {
     removed: usize,
     created: bool,
     diff_excerpt: String,
+    // What the file defines now, for the AIs' live update.
+    outline: Vec<String>,
+    // False while it waits for this person's review.
+    in_local_copy: bool,
+    // Orders it against agent steps, for "NEW" in the live update.
+    seq: u64,
 }
 
 const TEAM_CHANGE_LOG_LIMIT: usize = 40;
@@ -1193,6 +1361,8 @@ const LOCAL_ONLY_HISTORY: usize = 200;
 
 enum ConversationEntry {
     System(SharedString),
+    // A line from I-IDE with a tone of its own (see `NoticeTone`).
+    Notice { tone: NoticeTone, text: SharedString },
     Incoming(SharedString),
     Chat {
         sender: String,
@@ -1216,6 +1386,8 @@ enum ConversationEntry {
         created: bool,
         // False when we kept our own differing copy instead.
         applied: bool,
+        // Not applied because this person reviews teammates' files first.
+        review: bool,
         // What the file looked like here before, for the diff view.
         previous: Option<Arc<str>>,
         content: Arc<str>,
@@ -1509,6 +1681,18 @@ pub struct BlueprintPanel {
     private_paths_editor: Entity<Editor>,
     // Whether finished terminal tasks are shared too; off unless turned on.
     share_terminal_runs: bool,
+    // What goes to the team without pressing Sync, and whether teammates'
+    // files apply on their own. `None` until the person has been asked.
+    share_mode: Option<ShareMode>,
+    accept_mode: Option<AcceptMode>,
+    // Whether AI & sharing shows each AI's live update (long; hidden at first).
+    show_brief_preview: bool,
+    // Lines the message box shows at least, set by dragging its top edge.
+    composer_lines: usize,
+    // Project files saved since the last share, sent together after a pause.
+    saved_since_share: HashSet<String>,
+    save_share_task: Option<Task<()>>,
+    _save_watch: Option<gpui::Subscription>,
     // The last task status seen per terminal, so each run is reported once.
     // Each terminal being watched for a task finishing: its last task status.
     terminal_watch: HashMap<gpui::EntityId, (Option<terminal::TaskStatus>, Subscription)>,
@@ -1893,6 +2077,13 @@ impl BlueprintPanel {
                 send_back_editor,
                 sending_back: None,
                 share_terminal_runs: false,
+                share_mode: None,
+                accept_mode: None,
+                show_brief_preview: false,
+                composer_lines: 1,
+                saved_since_share: HashSet::default(),
+                save_share_task: None,
+                _save_watch: None,
                 terminal_watch: HashMap::default(),
                 terminal_baseline_taken: false,
                 team_agent_steps: VecDeque::new(),
@@ -2017,7 +2208,12 @@ impl BlueprintPanel {
     }
 
     fn push_system_message(&mut self, text: SharedString, cx: &mut Context<Self>) {
-        self.push_conversation(ConversationEntry::System(text), cx);
+        let tone = NoticeTone::of(&text);
+        self.push_notice(tone, text, cx);
+    }
+
+    fn push_notice(&mut self, tone: NoticeTone, text: SharedString, cx: &mut Context<Self>) {
+        self.push_conversation(ConversationEntry::Notice { tone, text }, cx);
     }
 
     fn push_chat_entry(&mut self, sender: String, text: SharedString, cx: &mut Context<Self>) {
@@ -2143,6 +2339,9 @@ impl BlueprintPanel {
             .unwrap_or_default();
         self.remember_shared_steps = read(remember_steps_key(user_id)).as_deref() == Some("true");
         self.share_terminal_runs = read(share_terminal_key(user_id)).as_deref() == Some("true");
+        self.share_mode = read(share_mode_key(user_id)).as_deref().and_then(ShareMode::from_key);
+        self.accept_mode = read(accept_mode_key(user_id)).as_deref().and_then(AcceptMode::from_key);
+        self.watch_for_saves(cx);
         self.brief_sections_off = read(brief_sections_key(user_id))
             .map(|keys| keys.split(',').filter(|key| !key.is_empty()).map(str::to_string).collect())
             .unwrap_or_default();
@@ -2164,17 +2363,17 @@ impl BlueprintPanel {
         self.sharing_level = level;
         self.sharing_paused = false;
         self.save_sharing_preference(sharing_level_key, level.key().to_string(), cx);
-        self.push_system_message(format!("Agent sharing: {}.", level.label().to_lowercase()).into(), cx);
+        self.push_notice(NoticeTone::Setting, format!("Agents share: {}", level.label().to_lowercase()).into(), cx);
     }
 
     fn toggle_sharing_paused(&mut self, cx: &mut Context<Self>) {
         self.sharing_paused = !self.sharing_paused;
         let message = if self.sharing_paused {
-            "Sharing paused. Nothing from your agents reaches the team until you resume, and what they do meanwhile is never sent."
+            "Sharing paused"
         } else {
-            "Sharing resumed."
+            "Sharing resumed"
         };
-        self.push_system_message(message.into(), cx);
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
     }
 
     /// Lets the Agent panel ask what this person's other AI and team are
@@ -2348,11 +2547,45 @@ impl BlueprintPanel {
                     format!("- {}'s {} ({}): {}{files}", self.display_name(&run.user_id), run.agent, run.status, truncate_for_prompt(&run.goal, 140))
                 })
                 .collect();
+            let arrived: Vec<String> = self
+                .team_changes
+                .iter()
+                .rev()
+                .take(5)
+                .map(|change| {
+                    let verb = if change.created { "created" } else { "changed" };
+                    let place = if change.in_local_copy {
+                        "now in your copy"
+                    } else {
+                        "NOT in your copy yet (your user is reviewing it, or kept their own edits)"
+                    };
+                    let defines = if change.outline.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n  defines: {}", change.outline.join("; "))
+                    };
+                    format!(
+                        "- {}{} {verb} {} (+{} −{}), {place}{defines}",
+                        new_mark(change.seq),
+                        self.author_label(&change.sender, change.origin.as_deref()),
+                        change.path,
+                        change.added,
+                        change.removed
+                    )
+                })
+                .collect();
+            if self.brief_on("arrived") && !arrived.is_empty() {
+                sections.push(format!(
+                    "Files teammates sent, newest first. Use what's in your copy as the real code: read it before \
+                     calling into it, and replace any stand-in you wrote for it.\n{}",
+                    arrived.join("\n")
+                ));
+            }
             if self.brief_on("teammates") && !teammates.is_empty() {
                 sections.push(format!(
-                    "Teammates' agents, newest first. Their files reach your copy only when they sync; if you need \
-                     one that isn't here, don't fake it with stand-in modules: build against the pinned decisions \
-                     and tell your user to ask them to sync.\n{}",
+                    "Teammates' agents, newest first. Their files reach your copy when they share them (see the files \
+                     teammates sent). If you need one that isn't here yet, don't fake it with stand-in modules: build \
+                     against the pinned decisions, do other work first, and tell your user which file you're waiting on.\n{}",
                     teammates.join("\n")
                 ));
             }
@@ -2546,33 +2779,191 @@ impl BlueprintPanel {
         let kvp = db::kvp::KeyValueStore::global(cx);
         db::write_and_log(cx, move || async move { kvp.write_kvp(AIS_TOGETHER_KEY.to_string(), value).await });
         let message = if together {
-            "Your two AIs now work together: the Agent panel on the left and your AI here each know what the other was asked, did and changed."
+            "Your two AIs: working together"
         } else {
-            "Your two AIs now work separately: neither sees what the other does. They still won't edit the same function at the same time."
+            "Your two AIs: working separately"
         };
-        self.push_system_message(message.into(), cx);
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
     }
 
     fn toggle_remember_shared_steps(&mut self, cx: &mut Context<Self>) {
         self.remember_shared_steps = !self.remember_shared_steps;
         self.save_sharing_preference(remember_steps_key, self.remember_shared_steps.to_string(), cx);
         let message = if self.remember_shared_steps {
-            "Shared steps and runs are now saved to team memory, so they're kept after the session ends."
+            "Team memory: saving your shared work"
         } else {
-            "Shared steps are shown live only and no longer saved."
+            "Team memory: off"
         };
-        self.push_system_message(message.into(), cx);
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
+    }
+
+    fn set_share_mode(&mut self, mode: ShareMode, cx: &mut Context<Self>) {
+        if self.share_mode == Some(mode) {
+            return;
+        }
+        self.share_mode = Some(mode);
+        self.save_sharing_preference(share_mode_key, mode.key().to_string(), cx);
+        self.watch_for_saves(cx);
+        let message = match mode {
+            ShareMode::EverySave => "Sending your files: on every save",
+            ShareMode::AgentsFinished => "Sending your files: when an agent finishes",
+            ShareMode::Manual => "Sending your files: when you press Sync",
+        };
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
+        if mode != ShareMode::Manual {
+            // What was already waiting goes now rather than on the next change.
+            let waiting = std::mem::take(&mut self.unsynced_agent_paths);
+            let waiting: Vec<String> =
+                waiting.into_iter().filter(|path| !path_is_private(path, &self.private_paths)).collect();
+            if !waiting.is_empty() && self.connection == ConnectionState::Connected && !self.sharing_paused {
+                self.share_files_from_disk(waiting, true, cx);
+            }
+        }
+    }
+
+    fn set_accept_mode(&mut self, mode: AcceptMode, cx: &mut Context<Self>) {
+        if self.accept_mode == Some(mode) {
+            return;
+        }
+        self.accept_mode = Some(mode);
+        self.save_sharing_preference(accept_mode_key, mode.key().to_string(), cx);
+        let message = match mode {
+            AcceptMode::Automatic => "Teammates' files: added automatically",
+            AcceptMode::Review => "Teammates' files: wait for your review",
+        };
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
+    }
+
+    /// With "every file I save", a project file that changes on disk (saved
+    /// by you, written by an agent or a tool) goes to the team after a short
+    /// pause. Ignored files (build output, dependencies), private paths and
+    /// secret files never do. Files that just arrived from a teammate match
+    /// the team's copy, so they aren't sent back.
+    fn watch_for_saves(&mut self, cx: &mut Context<Self>) {
+        if self.share_mode != Some(ShareMode::EverySave) {
+            self._save_watch = None;
+            self.saved_since_share.clear();
+            return;
+        }
+        if self._save_watch.is_some() {
+            return;
+        }
+        let Ok(project) = self.workspace.read_with(cx, |workspace, _| workspace.project().clone()) else {
+            return;
+        };
+        self._save_watch = Some(cx.subscribe(&project, |panel, project, event: &project::Event, cx| {
+            let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event else {
+                return;
+            };
+            if panel.share_mode != Some(ShareMode::EverySave) || panel.connection != ConnectionState::Connected {
+                return;
+            }
+            let Some(worktree) = project.read(cx).worktree_for_id(*worktree_id, cx) else {
+                return;
+            };
+            let worktree = worktree.read(cx);
+            let mut added = false;
+            for (path, _, change) in changes.iter() {
+                if !matches!(
+                    change,
+                    project::PathChange::Added | project::PathChange::Updated | project::PathChange::AddedOrUpdated
+                ) {
+                    continue;
+                }
+                let Some(entry) = worktree.entry_for_path(path) else {
+                    continue;
+                };
+                let path = path.as_unix_str().to_string();
+                if !entry.is_file()
+                    || entry.is_ignored
+                    || entry.is_external
+                    || entry.size as usize > AUTO_SHARE_MAX_BYTES
+                    || path.starts_with(".git/")
+                    || is_sensitive_path(&path)
+                    || path_is_private(&path, &panel.private_paths)
+                {
+                    continue;
+                }
+                added |= panel.saved_since_share.insert(path);
+            }
+            if added {
+                panel.save_share_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+                    this.update(cx, |panel, cx| {
+                        let paths: Vec<String> = panel.saved_since_share.drain().collect();
+                        if panel.connection == ConnectionState::Connected && !panel.sharing_paused && !paths.is_empty() {
+                            panel.share_files_from_disk(paths, true, cx);
+                        }
+                    })
+                    .ok();
+                }));
+            }
+        }));
+    }
+
+    /// Asked once: what goes to the team on its own, and whether teammates'
+    /// files apply on their own. Shown in a session until both are answered.
+    fn render_share_consent(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.connection != ConnectionState::Connected || (self.share_mode.is_some() && self.accept_mode.is_some()) {
+            return None;
+        }
+        let option = |id: String, label: &'static str, on: bool| {
+            Button::new(SharedString::from(id), label)
+                .label_size(LabelSize::Small)
+                .style(if on { ButtonStyle::Filled } else { ButtonStyle::Outlined })
+                .toggle_state(on)
+        };
+        Some(
+            v_flex()
+                .px_2()
+                .py_1p5()
+                .gap_1()
+                .bg(cx.theme().colors().editor_background)
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(IconName::ArrowCircle).size(IconSize::Small).color(Color::Accent))
+                        .child(Label::new("How should files move in this team?").size(LabelSize::Small)),
+                )
+                .child(Label::new("Send my changes").size(LabelSize::XSmall).color(Color::Muted))
+                .child(h_flex().gap_1().flex_wrap().children(ShareMode::ALL.into_iter().map(|mode| {
+                    option(format!("blueprint_consent_share_{}", mode.key()), mode.label(), self.share_mode == Some(mode))
+                        .on_click(cx.listener(move |panel, _, _, cx| panel.set_share_mode(mode, cx)))
+                })))
+                .child(Label::new("Teammates' changes").size(LabelSize::XSmall).color(Color::Muted))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(
+                            option("blueprint_consent_accept_auto".into(), "Add automatically", self.accept_mode == Some(AcceptMode::Automatic))
+                                .on_click(cx.listener(|panel, _, _, cx| panel.set_accept_mode(AcceptMode::Automatic, cx))),
+                        )
+                        .child(
+                            option("blueprint_consent_accept_review".into(), "Review first", self.accept_mode == Some(AcceptMode::Review))
+                                .on_click(cx.listener(|panel, _, _, cx| panel.set_accept_mode(AcceptMode::Review, cx))),
+                        ),
+                )
+                .child(
+                    Label::new("Secrets and private paths are never sent.")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+        )
     }
 
     fn toggle_share_terminal_runs(&mut self, cx: &mut Context<Self>) {
         self.share_terminal_runs = !self.share_terminal_runs;
         self.save_sharing_preference(share_terminal_key, self.share_terminal_runs.to_string(), cx);
         let message = if self.share_terminal_runs {
-            "Finished terminal tasks are now shared: the command, whether it passed, and the last lines of output."
+            "Terminal runs: shared"
         } else {
-            "Terminal runs are no longer shared."
+            "Terminal runs: not shared"
         };
-        self.push_system_message(message.into(), cx);
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
     }
 
     /// Reports each terminal task that finished since the last check. Your
@@ -2741,8 +3132,34 @@ impl BlueprintPanel {
             .map(|summary| redact_secrets(&truncate_for_prompt(summary.trim(), 1_500)))
             .filter(|summary| !summary.is_empty());
         run.tokens = tokens;
+        let finished_files = (status == RUN_DONE).then(|| run.files.clone());
         self.send_agent_run(run_id, cx);
+        if let Some(files) = finished_files {
+            self.auto_sync_run_files(files, cx);
+        }
         cx.notify();
+    }
+
+    /// A run that finished well hands its files to the team right away, so
+    /// teammates' agents build on the real code instead of guessing at it.
+    /// Only files an agent changed, never private or secret ones, and only
+    /// while this person shares their agents' work. Stopped and failed runs
+    /// wait for Sync to team: their files may be half done.
+    fn auto_sync_run_files(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
+        if !matches!(self.share_mode, Some(ShareMode::AgentsFinished | ShareMode::EverySave))
+            || !self.may_share_agent_work()
+        {
+            return;
+        }
+        let edited = collab_sync_indicator::agent_edited_paths(cx);
+        let paths: Vec<String> = files
+            .into_iter()
+            .filter(|path| self.agent_written_paths.contains(path) || edited.contains(path))
+            .filter(|path| !is_sensitive_path(path) && !path_is_private(path, &self.private_paths))
+            .collect();
+        if !paths.is_empty() {
+            self.share_files_from_disk(paths, true, cx);
+        }
     }
 
     /// Marks every run still going as stopped, when the person stops the AI.
@@ -4029,7 +4446,12 @@ impl BlueprintPanel {
             return "You".to_string();
         }
         if let Some(name) = self.peer_names.get(user_id) {
-            return name.clone();
+            // "dave" reads as a name when it looks like one: "Dave".
+            let mut chars = name.chars();
+            return match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => name.clone(),
+            };
         }
         chat_label(user_id)
     }
@@ -4836,11 +5258,18 @@ impl BlueprintPanel {
         }
     }
 
-    fn sync_files_from_disk(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_files_from_disk(&mut self, paths: Vec<String>, _window: &mut Window, cx: &mut Context<Self>) {
+        self.share_files_from_disk(paths, false, cx);
+    }
+
+    /// Sends each file as it is now: the open editor's text, else the disk.
+    /// `automatic`: a finished run is sharing them, so an unchanged file is
+    /// skipped quietly instead of being reported.
+    fn share_files_from_disk(&mut self, paths: Vec<String>, automatic: bool, cx: &mut Context<Self>) {
         let Some((fs, root)) = self.project_root(cx) else {
             return;
         };
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             for path in paths {
                 // An open editor may hold edits that aren't on disk yet.
                 let open_text = this.read_with(cx, |panel, cx| {
@@ -4860,7 +5289,7 @@ impl BlueprintPanel {
                         }
                     },
                 };
-                this.update(cx, |panel, cx| panel.send_file_to_team(path, content, cx))?;
+                this.update(cx, |panel, cx| panel.share_file(path, content, automatic, cx))?;
             }
             anyhow::Ok(())
         })
@@ -4868,6 +5297,10 @@ impl BlueprintPanel {
     }
 
     fn send_file_to_team(&mut self, path: String, content: String, cx: &mut Context<Self>) {
+        self.share_file(path, content, false, cx);
+    }
+
+    fn share_file(&mut self, path: String, content: String, automatic: bool, cx: &mut Context<Self>) {
         if self.connection != ConnectionState::Connected {
             self.push_system_message("Join a session to sync files with your team.".into(), cx);
             return;
@@ -4892,7 +5325,9 @@ impl BlueprintPanel {
         let content: Arc<str> = content.into();
         let previous = self.team_versions.insert(path.clone(), content.clone());
         if previous.as_deref() == Some(content.as_ref()) {
-            self.push_system_message(format!("{path} is already up to date for everyone.").into(), cx);
+            if !automatic {
+                self.push_system_message(format!("{path} is already up to date for everyone.").into(), cx);
+            }
             return;
         }
         let (added, removed) = line_change_counts(previous.as_deref().unwrap_or_default(), &content);
@@ -4914,6 +5349,7 @@ impl BlueprintPanel {
                 removed,
                 created: previous.is_none(),
                 applied: true,
+                review: false,
                 previous,
                 content,
             },
@@ -5006,6 +5442,7 @@ impl BlueprintPanel {
                             removed,
                             created: false,
                             applied: false,
+                            review: false,
                             previous: Some(local.into()),
                             content,
                         },
@@ -5051,6 +5488,8 @@ impl BlueprintPanel {
             .as_ref()
             .is_some_and(|editor| editor.read(cx).buffer().read(cx).is_dirty(cx));
         let open_text = open_editor.map(|editor| editor.read(cx).text(cx));
+        // Until this person has said files may land on their own, they wait.
+        let reviews_first = self.accept_mode != Some(AcceptMode::Automatic);
 
         cx.spawn(async move |this, cx| {
             let local = match open_text {
@@ -5058,12 +5497,10 @@ impl BlueprintPanel {
                 None if fs.is_file(&abs_path).await => Some(fs.load(&abs_path).await?),
                 None => None,
             };
-            let keeps_local = keeps_local_copy(
-                local.as_deref(),
-                &content,
-                last_team_version.as_deref(),
-                has_unsaved_edits,
-            );
+            let differs = local.as_deref() != Some(content.as_ref());
+            let holds_for_review = reviews_first && differs;
+            let keeps_local = holds_for_review
+                || keeps_local_copy(local.as_deref(), &content, last_team_version.as_deref(), has_unsaved_edits);
             let needs_write = !keeps_local && local.as_deref() != Some(content.as_ref());
             if needs_write {
                 let parent = abs_path.parent().context("file path has no parent")?;
@@ -5082,6 +5519,9 @@ impl BlueprintPanel {
                     removed,
                     created: previous.is_none(),
                     diff_excerpt: diff_excerpt(previous.as_deref().unwrap_or_default(), &content),
+                    outline: file_outline(&content, 12),
+                    in_local_copy: !keeps_local,
+                    seq: 0,
                 });
                 panel.push_conversation(
                     ConversationEntry::FileSync {
@@ -5092,6 +5532,7 @@ impl BlueprintPanel {
                         removed,
                         created: previous.is_none(),
                         applied: !keeps_local,
+                        review: holds_for_review,
                         previous,
                         content,
                     },
@@ -5336,7 +5777,9 @@ impl BlueprintPanel {
         cx.notify();
     }
 
-    fn record_team_change(&mut self, change: TeamChange) {
+    fn record_team_change(&mut self, mut change: TeamChange) {
+        self.step_seq += 1;
+        change.seq = self.step_seq;
         self.team_changes.push(change);
         if self.team_changes.len() > TEAM_CHANGE_LOG_LIMIT {
             let excess = self.team_changes.len() - TEAM_CHANGE_LOG_LIMIT;
@@ -5394,8 +5837,12 @@ impl BlueprintPanel {
             })
             .detach_and_log_err(cx);
         }
-        if let Some(ConversationEntry::FileSync { applied, .. }) = self.conversation.get_mut(index) {
+        if let Some(ConversationEntry::FileSync { applied, review, .. }) = self.conversation.get_mut(index) {
             *applied = use_theirs;
+            *review = false;
+        }
+        if let Some(change) = self.team_changes.iter_mut().rev().find(|change| change.path == path) {
+            change.in_local_copy = use_theirs;
         }
         self.conversation_entry_changed(index, cx);
     }
@@ -6641,11 +7088,7 @@ impl BlueprintPanel {
                             db::write_and_log(cx, move || async move {
                                 kvp.write_kvp(SHARING_INTRO_KEY.to_string(), "true".to_string()).await
                             });
-                            self.session_form = Some(SessionForm::AiSettings);
-                            self.push_system_message(
-                                "Welcome to your first team session. Choose what your agents share with the team in AI & sharing (opened above); you can change it anytime from the people menu.".into(),
-                                cx,
-                            );
+                            self.push_notice(NoticeTone::Welcome, "Welcome! Choose how files move, below.".into(), cx);
                         }
                     }
                     self.last_sent_claims.clear();
@@ -6716,9 +7159,9 @@ impl BlueprintPanel {
                         .clone()
                         .unwrap_or_else(|| "the session".into());
                     let message = if self.is_owner {
-                        format!("You started “{session_name}”. Invite teammates from the people menu next to the I-mode switch.")
+                        format!("You started {session_name} · invite people from the people menu")
                     } else {
-                        format!("You joined “{session_name}”.")
+                        format!("You joined {session_name}")
                     };
                     self.push_system_message(message.into(), cx);
                     self.send_wire_message(BlueprintMessage::FilesRequest, cx);
@@ -7139,24 +7582,29 @@ impl BlueprintPanel {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let id = SharedString::from(format!("blueprint_conv_{index}"));
-        let status_line = |icon: IconName, color: Color, text: SharedString| {
+        let tinted_line = |icon: IconName, color: Color, text_color: Color, text: SharedString| {
             h_flex()
                 .id(id.clone())
                 .w_full()
                 .px_2()
                 .gap_1p5()
                 .items_start()
-                .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                .child(div().pt(gpui::px(2.)).child(Icon::new(icon).size(IconSize::XSmall).color(color)))
                 .child(
                     div()
                         .flex_1()
                         .min_w(gpui::px(0.))
-                        .child(Label::new(text).color(Color::Muted).size(LabelSize::Small)),
+                        .child(Label::new(text).color(text_color).size(LabelSize::Small)),
                 )
                 .into_any_element()
         };
+        let status_line = |icon: IconName, color: Color, text: SharedString| tinted_line(icon, color, Color::Muted, text);
         match entry {
             ConversationEntry::System(text) => status_line(IconName::Info, Color::Muted, text.clone()),
+            ConversationEntry::Notice { tone, text } => {
+                let (icon, color, text_color) = tone.look();
+                tinted_line(icon, color, text_color, text.clone())
+            }
             ConversationEntry::Incoming(text) => status_line(IconName::UserGroup, Color::Accent, text.clone()),
             ConversationEntry::Presence { joined, left } => {
                 let names = |ids: &[String]| {
@@ -7166,13 +7614,13 @@ impl BlueprintPanel {
                         .join(", ")
                 };
                 let text = match (joined.is_empty(), left.is_empty()) {
-                    (false, true) => format!("{} joined.", names(joined)),
-                    (true, false) => format!("{} left.", names(left)),
-                    (false, false) => format!("{} joined · {} left.", names(joined), names(left)),
+                    (false, true) => format!("{} joined", names(joined)),
+                    (true, false) => format!("{} left", names(left)),
+                    (false, false) => format!("{} joined · {} left", names(joined), names(left)),
                     // Never stored: an entry that cancels out is removed.
                     (true, true) => String::new(),
                 };
-                status_line(IconName::UserGroup, Color::Accent, text.into())
+                status_line(IconName::Person, Color::Muted, text.into())
             }
             ConversationEntry::Tool { summary, is_error } => {
                 let (icon, color) = if *is_error {
@@ -7205,6 +7653,7 @@ impl BlueprintPanel {
                 removed,
                 created,
                 applied,
+                review,
                 previous,
                 content,
             } => {
@@ -7324,9 +7773,13 @@ impl BlueprintPanel {
                             .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
                             .when(!applied, |this| {
                                 this.child(
-                                    Label::new("kept your version — yours has edits")
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Warning),
+                                    Label::new(if *review {
+                                        "waiting for you to review"
+                                    } else {
+                                        "kept your version — yours has edits"
+                                    })
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Warning),
                                 )
                             }),
                     )
@@ -7433,12 +7886,12 @@ impl BlueprintPanel {
                 let is_agent = sender == AGENT_SENDER_ID || sender.starts_with("AI (");
                 let is_own_message = self.is_own_sender(sender);
                 let label = self.display_name(sender);
-                let sender_color = if is_agent {
-                    Color::Accent
-                } else if is_own_message {
-                    Color::Default
-                } else {
-                    Color::Muted
+                // Everyone keeps one color across the panel: their name here,
+                // a bar on their messages, their dot in Team and the editor.
+                let person = (!is_agent).then(|| self.person_color(sender, cx));
+                let sender_color = match person {
+                    Some(color) => Color::Custom(color),
+                    None => Color::Accent,
                 };
                 let colors = cx.theme().colors();
                 let bubble_background = if is_own_message {
@@ -7463,6 +7916,9 @@ impl BlueprintPanel {
                             .bg(bubble_background)
                             .border_1()
                             .border_color(colors.border_variant)
+                            // Their color, softly, around their messages.
+                            .when_some(person, |this, color| this.border_color(color.opacity(0.45)))
+                            .when(is_agent, |this| this.border_color(colors.text_accent.opacity(0.45)))
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -7473,7 +7929,10 @@ impl BlueprintPanel {
                                             .when(is_agent, |this| {
                                                 this.child(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall).color(Color::Accent))
                                             })
-                                            .child(Label::new(label).size(LabelSize::XSmall).color(sender_color)),
+                                            .when_some(person, |this, color| {
+                                                this.child(div().size(gpui::px(6.)).rounded_full().bg(color))
+                                            })
+                                            .child(Label::new(label).size(LabelSize::XSmall).weight(gpui::FontWeight::MEDIUM).color(sender_color)),
                                     )
                                     .child(
                                         h_flex()
@@ -7675,7 +8134,7 @@ impl BlueprintPanel {
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
-                Tooltip::text("Sessions"),
+                Tooltip::text("Session, invites and AI & sharing"),
             )
             .anchor(gpui::Anchor::TopRight)
             .with_handle(self.session_menu_handle.clone())
@@ -7889,9 +8348,6 @@ impl BlueprintPanel {
             )
             .child(
                 v_flex()
-                    .id("blueprint_ai_settings_scroll")
-                    .max_h(rems(30.))
-                    .overflow_y_scroll()
                     .gap_2()
                     .child(heading("Your two AIs (Agent panel on the left, My AI here)"))
                     .child(
@@ -7931,6 +8387,25 @@ impl BlueprintPanel {
                                 cx.listener(|panel, _, _, cx| panel.toggle_remember_shared_steps(cx)),
                             )),
                     )
+                    .child(heading("Send my changes to the team"))
+                    .child(h_flex().gap_1().flex_wrap().children(ShareMode::ALL.into_iter().map(|mode| {
+                        Button::new(SharedString::from(format!("blueprint_share_mode_{}", mode.key())), mode.label())
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Subtle)
+                            .toggle_state(self.share_mode == Some(mode))
+                            .on_click(cx.listener(move |panel, _, _, cx| panel.set_share_mode(mode, cx)))
+                    })))
+                    .child(heading("Teammates' changes"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(choice("blueprint_accept_auto", "Add automatically", self.accept_mode == Some(AcceptMode::Automatic)).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_accept_mode(AcceptMode::Automatic, cx)),
+                            ))
+                            .child(choice("blueprint_accept_review", "Review first", self.accept_mode == Some(AcceptMode::Review)).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_accept_mode(AcceptMode::Review, cx)),
+                            )),
+                    )
                     .child(heading("Private paths (never shared)"))
                     .child(
                         h_flex()
@@ -7954,9 +8429,23 @@ impl BlueprintPanel {
                             .toggle_state(self.brief_on(key))
                             .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_brief_section(key, cx)))
                     })))
-                    .child(heading("What your AIs see right now"))
-                    .child(preview("Agent panel AI", self.live_brief(AGENT_PANEL_AGENT, false)))
-                    .child(preview("My AI (here)", self.live_brief(I_MODE_AGENT, false))),
+                    .child(
+                        Button::new(
+                            "blueprint_toggle_brief_preview",
+                            if self.show_brief_preview { "Hide what your AIs see" } else { "Show what your AIs see right now" },
+                        )
+                        .label_size(LabelSize::Small)
+                        .style(ButtonStyle::Subtle)
+                        .start_icon(Icon::new(if self.show_brief_preview { IconName::ChevronDown } else { IconName::ChevronRight }))
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.show_brief_preview = !panel.show_brief_preview;
+                            cx.notify();
+                        })),
+                    )
+                    .when(self.show_brief_preview, |this| {
+                        this.child(preview("Agent panel AI", self.live_brief(AGENT_PANEL_AGENT, false)))
+                            .child(preview("My AI (here)", self.live_brief(I_MODE_AGENT, false)))
+                    }),
             )
     }
 
@@ -8117,7 +8606,10 @@ impl BlueprintPanel {
     /// The compact header above the tabs: which session you're in, plus
     /// whichever form you opened from the session menu.
     fn render_session_area(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
-        let form = self.session_form.map(|form| self.render_session_form(form, cx));
+        let form = self
+            .session_form
+            .filter(|form| *form != SessionForm::AiSettings)
+            .map(|form| self.render_session_form(form, cx));
         let title_row = (self.connection == ConnectionState::Connected).then(|| {
             let session_id = self.current_session_id.clone().unwrap_or_default();
             let title = self
@@ -8214,6 +8706,22 @@ impl BlueprintPanel {
         // itself lives outside that scroll region so it stays pinned at the
         // bottom even when the sections above it overflow.
         let connected = self.connection == ConnectionState::Connected;
+        // AI & sharing gets the whole middle of the panel, scrolling on its
+        // own, instead of squeezing in above the chat.
+        if self.session_form == Some(SessionForm::AiSettings) {
+            return v_flex()
+                .id("blueprint_session_view")
+                .size_full()
+                .child(
+                    v_flex()
+                        .id("blueprint_ai_settings_view")
+                        .flex_1()
+                        .min_h(gpui::px(0.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .child(self.render_ai_settings(cx)),
+                );
+        }
         let tab = if connected { self.session_tab } else { SessionTab::Chat };
         let body = match tab {
             SessionTab::Chat => self.render_conversation_list(window, cx).into_any_element(),
@@ -8242,7 +8750,58 @@ impl BlueprintPanel {
                     .min_h(gpui::px(0.))
                     .child(body),
             )
+            .child(self.render_composer_resize_handle(cx))
             .child(self.render_chat_composer(cx))
+            .on_drag_move(cx.listener(|panel, event: &gpui::DragMoveEvent<DraggedComposerEdge>, window, cx| {
+                let wanted = f32::from(event.bounds.bottom() - event.event.position.y);
+                let room = f32::from(event.bounds.size.height) * 0.75;
+                let lines = ((wanted.min(room) - COMPOSER_CHROME) / COMPOSER_LINE).floor().clamp(1., 40.) as usize;
+                panel.set_composer_lines(lines, window, cx);
+            }))
+    }
+
+    /// The line between the chat and the message box: drag it up for a
+    /// bigger message box, down for more chat. Double-click to reset.
+    fn render_composer_resize_handle(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("blueprint_composer_resize")
+            .w_full()
+            .h(gpui::px(6.))
+            .flex_shrink_0()
+            .cursor_row_resize()
+            .flex()
+            .items_center()
+            .group("composer-edge")
+            .child(
+                div()
+                    .w_full()
+                    .h(gpui::px(1.))
+                    .bg(cx.theme().colors().border)
+                    .group_hover("composer-edge", |style| style.h(gpui::px(2.)).bg(cx.theme().colors().border_focused)),
+            )
+            .tooltip(Tooltip::text("Drag to resize the message box"))
+            .on_drag(DraggedComposerEdge, |edge, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| edge.clone())
+            })
+            .on_click(cx.listener(|panel, event: &gpui::ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    panel.set_composer_lines(1, window, cx);
+                }
+            }))
+    }
+
+    fn set_composer_lines(&mut self, lines: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_lines == lines {
+            return;
+        }
+        self.composer_lines = lines;
+        self.chat_input_editor.update(cx, |editor, cx| {
+            editor.set_mode(EditorMode::AutoHeight { min_lines: lines, max_lines: Some(lines.max(5)) });
+            cx.notify();
+        });
+        let _ = window;
+        cx.notify();
     }
 
     fn may_lead(&self) -> bool {
@@ -8786,9 +9345,9 @@ impl BlueprintPanel {
             .size_full()
             .overflow_y_scroll()
             .child(self.render_presence_and_metrics(cx))
-            .child(self.render_weekly(cx))
+            .when(self.weekly.is_some(), |this| this.child(self.render_weekly(cx)))
             .children(self.render_pending_plan(cx))
-            .child(self.render_session_changes(cx))
+            .when(!self.session_changes.is_empty(), |this| this.child(self.render_session_changes(cx)))
             .when(!self.digest.is_empty(), |this| {
                 this.child(
                     v_flex()
@@ -8806,7 +9365,7 @@ impl BlueprintPanel {
                 )
             })
             .child(self.render_tracked_files(cx))
-            .child(self.render_blueprint_section(window, cx))
+            .when(!self.blueprint.is_empty(), |this| this.child(self.render_blueprint_section(window, cx)))
     }
 
     fn refresh_weekly(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9239,7 +9798,7 @@ impl BlueprintPanel {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Label::new("Reference").color(Color::Muted)))
+                    .child(div().flex_1().child(Label::new("Team plan").color(Color::Muted)))
                     .when(!self.blueprint.is_empty(), |this| {
                         this.child(
                             Button::new("blueprint_open_reference", format!("Open {REFERENCE_FILE_RELATIVE_PATH}"))
@@ -9392,83 +9951,94 @@ impl BlueprintPanel {
 
     /// Top utility row — reasoning picker, R/T/S session buttons, and the
     /// three multimodal attachment buttons (image, file, mic).
+    /// The tools above the message box. Only what everyone knows on sight is
+    /// an icon of its own (attach, speak); the rest sits behind "+" with
+    /// words, so no click needs guessing.
     fn render_composer_utility_row(&self, cx: &Context<Self>) -> impl IntoElement {
         let is_generating = self.generate_reference_task.is_some();
         let is_scoping = self.reference_scoping;
         let attachment_count = self.pending_attachments.len();
+        let in_session = self.connection == ConnectionState::Connected;
+        let is_owner = self.is_owner;
+        let weak_panel = cx.entity().downgrade();
         h_flex()
-            .gap_1()
+            .gap_0p5()
             .px_2()
             .pt_2()
-            .child(self.render_reasoning_effort_picker(cx))
             .child(
-                IconButton::new("blueprint_r_btn", IconName::FileDoc)
-                    .icon_size(IconSize::Small)
-                    .toggle_state(is_scoping)
-                    .disabled(is_generating)
-                    .tooltip(Tooltip::text(if is_scoping {
-                        "Click to generate reference now"
-                    } else {
-                        "Scope & generate reference (R)"
-                    }))
-                    .on_click(cx.listener(|panel, _, window, cx| {
-                        panel.handle_reference_button(window, cx);
-                    })),
-            )
-            .child(
-                IconButton::new("blueprint_t_btn", IconName::ListTree)
-                    .icon_size(IconSize::Small)
-                    .disabled(!self.is_owner)
-                    .tooltip(Tooltip::text("Run triage (owner only)"))
-                    .on_click(cx.listener(|panel, _, _window, cx| {
-                        panel.run_triage(cx);
-                    })),
-            )
-            .child(
-                IconButton::new("blueprint_s_btn", IconName::ArrowCircle)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text("Sync active file"))
-                    .on_click(cx.listener(|panel, _, _window, cx| {
-                        panel.sync_active_file(cx);
-                    })),
-            )
-            // Multimodal attachment buttons — image, file, voice
-            .child(
-                IconButton::new("blueprint_attach_image", IconName::Image)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text(if attachment_count > 0 {
-                        format!("{attachment_count} image(s) — add more")
-                    } else {
-                        "Attach image".to_string()
-                    }))
-                    .on_click(cx.listener(|panel, _, window, cx| {
-                        panel.pick_image_attachments(window, cx);
-                    })),
+                PopoverMenu::new("blueprint_more_tools")
+                    .trigger_with_tooltip(
+                        IconButton::new("blueprint_more_tools_trigger", IconName::Plus)
+                            .icon_size(IconSize::Small)
+                            .toggle_state(is_scoping),
+                        Tooltip::text("More: image, send file, team plan"),
+                    )
+                    .anchor(gpui::Anchor::BottomLeft)
+                    .menu(move |window, cx| {
+                        let weak_panel = weak_panel.clone();
+                        Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                            let on = |action: fn(&mut BlueprintPanel, &mut Window, &mut Context<BlueprintPanel>)| {
+                                let weak_panel = weak_panel.clone();
+                                move |window: &mut Window, cx: &mut App| {
+                                    weak_panel.update(cx, |panel, cx| action(panel, window, cx)).ok();
+                                }
+                            };
+                            menu.item(
+                                ui::ContextMenuEntry::new("Add an image")
+                                    .icon(IconName::Image)
+                                    .handler(on(|panel, window, cx| panel.pick_image_attachments(window, cx))),
+                            )
+                            .item(
+                                ui::ContextMenuEntry::new("Send this file to the team")
+                                    .icon(IconName::ArrowCircle)
+                                    .disabled(!in_session)
+                                    .handler(on(|panel, _, cx| panel.sync_active_file(cx))),
+                            )
+                            .separator()
+                            .item(
+                                ui::ContextMenuEntry::new(if is_scoping { "Write the team plan now" } else { "Write the team plan" })
+                                    .icon(IconName::FileDoc)
+                                    .disabled(!in_session || is_generating)
+                                    .handler(on(|panel, window, cx| panel.handle_reference_button(window, cx))),
+                            )
+                            .item(
+                                ui::ContextMenuEntry::new("What needs attention? (owner)")
+                                    .icon(IconName::ListTree)
+                                    .disabled(!in_session || !is_owner)
+                                    .handler(on(|panel, _, cx| panel.run_triage(cx))),
+                            )
+                        }))
+                    }),
             )
             .child(
                 IconButton::new("blueprint_attach_file", IconName::Attach)
                     .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text("Attach file"))
+                    .tooltip(Tooltip::text(if attachment_count > 0 {
+                        format!("Attach a file ({attachment_count} added)")
+                    } else {
+                        "Attach a file".to_string()
+                    }))
                     .on_click(cx.listener(|panel, _, window, cx| {
                         panel.pick_file_attachments(window, cx);
                     })),
             )
             .child(
-                IconButton::new("blueprint_voice_input", IconName::AudioOn)
+                IconButton::new("blueprint_voice_input", IconName::Mic)
                     .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text("Voice input (macOS dictation)"))
+                    .tooltip(Tooltip::text("Speak instead of typing"))
                     .on_click(cx.listener(|panel, _, _window, _cx| {
                         panel.trigger_voice_input();
                     })),
             )
-            // Badge showing staged attachment count
             .when(attachment_count > 0, |this| {
                 this.child(
-                    Label::new(format!("{attachment_count}"))
+                    Label::new(format!("{attachment_count} attached"))
                         .color(Color::Accent)
                         .size(LabelSize::XSmall),
                 )
             })
+            .child(div().flex_1())
+            .child(self.render_reasoning_effort_picker(cx))
     }
 
     /// Bottom row — mode buttons on the left, model picker and send button on the right.
@@ -9488,6 +10058,11 @@ impl BlueprintPanel {
                         .style(ButtonStyle::Subtle)
                         .label_size(LabelSize::Small)
                         .toggle_state(self.chat_mode == mode)
+                        .tooltip(Tooltip::text(match mode {
+                            ChatMode::Ask => "Ask: answers questions, changes nothing",
+                            ChatMode::Plan => "Plan: reads the code and proposes steps for you to approve",
+                            ChatMode::Agent => "Agent: writes code and runs commands (asks first)",
+                        }))
                         .on_click(cx.listener(move |panel, _, _window, cx| {
                             panel.chat_mode = mode;
                             cx.notify();
@@ -9529,10 +10104,10 @@ impl BlueprintPanel {
     /// `ask_ai` and `generate_reference`'s requests — `None` ("Default")
     /// means let the provider decide, same as not setting it at all.
     fn render_reasoning_effort_picker(&self, cx: &Context<Self>) -> impl IntoElement {
-        let current_label = self
-            .reasoning_effort
-            .map(|effort| effort.label())
-            .unwrap_or("Default");
+        let current_label = format!(
+            "Thinking: {}",
+            self.reasoning_effort.map(|effort| effort.label()).unwrap_or("Auto").to_lowercase()
+        );
 
         let weak_panel = cx.entity().downgrade();
         PopoverMenu::new("blueprint_reasoning_effort_picker")
@@ -9541,14 +10116,15 @@ impl BlueprintPanel {
                     .start_icon(Icon::new(IconName::ThinkingMode).size(IconSize::Small))
                     .end_icon(Icon::new(IconName::ChevronDown).color(Color::Muted).size(IconSize::XSmall))
                     .label_size(LabelSize::Small)
+                    .tooltip(Tooltip::text("How hard the AI thinks before answering"))
                     .tab_index(0isize),
             )
-            .anchor(gpui::Anchor::BottomLeft)
+            .anchor(gpui::Anchor::BottomRight)
             .with_handle(self.reasoning_effort_picker_handle.clone())
             .menu(move |window, cx| {
                 let weak_panel = weak_panel.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
-                    menu = menu.entry("Default", None, {
+                    menu = menu.entry("Auto", None, {
                         let weak_panel = weak_panel.clone();
                         move |_window, cx| {
                             weak_panel
@@ -9652,6 +10228,7 @@ impl BlueprintPanel {
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().colors().border)
+            .children(self.render_share_consent(cx))
             .when(in_session && !self.unsynced_agent_paths.is_empty(), |this| {
                 let count = self.unsynced_agent_paths.len();
                 let paths = self.unsynced_agent_paths.clone();
@@ -9714,17 +10291,7 @@ impl BlueprintPanel {
                         .gap_1()
                         .child(Label::new("Send to").size(LabelSize::XSmall).color(Color::Muted))
                         .child(target_button("blueprint_send_team", "Team", false))
-                        .child(target_button("blueprint_send_ai", "My AI", true))
-                        .child(div().flex_1())
-                        .child(
-                            Label::new(match (self.send_to_ai, self.ais_together) {
-                                (false, _) => "to the people in this session",
-                                (true, true) => "works with your Agent panel AI",
-                                (true, false) => "works apart from your Agent panel AI",
-                            })
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                        ),
+                        .child(target_button("blueprint_send_ai", "My AI", true)),
                 )
             })
             .child(self.render_composer_utility_row(cx))
@@ -11310,6 +11877,29 @@ mod tests {
         assert!(!rule(false, TERMINAL_AGENT, I_MODE_AGENT), "terminal runs are the person's own");
         assert!(!rule(false, &left, AGENT_PANEL_AGENT), "threads in the same panel still see each other");
         assert!(!rule(true, &left, I_MODE_AGENT));
+    }
+
+    #[test]
+    fn file_outline_lists_what_a_file_defines() {
+        let python = "import json\n\nclass Inventory:\n    def reserve(self, sku, qty):\n        pass\n\n    def _helper(self):\n        x = 1\n\ndef release(sku):\n    return 1\n";
+        assert_eq!(
+            file_outline(python, 10),
+            vec!["class Inventory", "def reserve(self, sku, qty)", "def _helper(self)", "def release(sku)"]
+        );
+        let rust = "pub struct Cart {\n    items: Vec<u32>,\n}\n\nimpl Cart {\n    pub fn total(&self) -> u32 {\n        0\n    }\n}\n";
+        assert_eq!(file_outline(rust, 10), vec!["pub struct Cart", "impl Cart", "pub fn total(&self) -> u32"]);
+        let typescript = "export function checkout(cart: Cart): Order {\n  return x;\n}\nconst y = 2;\n";
+        assert_eq!(file_outline(typescript, 10), vec!["export function checkout(cart: Cart): Order"]);
+        assert_eq!(file_outline(python, 2).len(), 2);
+    }
+
+    #[test]
+    fn share_modes_round_trip() {
+        for mode in ShareMode::ALL {
+            assert_eq!(ShareMode::from_key(mode.key()), Some(mode));
+        }
+        assert_eq!(AcceptMode::from_key("review"), Some(AcceptMode::Review));
+        assert_eq!(ShareMode::from_key("nonsense"), None);
     }
 
     #[test]

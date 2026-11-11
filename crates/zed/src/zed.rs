@@ -146,8 +146,6 @@ actions!(
         ShowAll,
         /// Toggles fullscreen mode.
         ToggleFullScreen,
-        /// Opens a menu of layout controls: side bars, panel alignment and modes.
-        CustomizeLayout,
         /// Zooms the window.
         Zoom,
         /// Triggers a test panic for debugging.
@@ -1067,7 +1065,7 @@ fn register_actions(
                 ..Default::default()
             })
         })
-        .register_action(|workspace, _: &CustomizeLayout, window, cx| {
+        .register_action(|workspace, _: &zed_actions::CustomizeLayout, window, cx| {
             let weak = cx.entity().downgrade();
             workspace.toggle_modal(window, cx, |_window, cx| {
                 customize_layout::CustomizeLayout::new(weak, cx)

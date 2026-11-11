@@ -29,7 +29,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::action("Toggle Right Dock", workspace::ToggleRightDock),
         MenuItem::action("Toggle Bottom Dock", workspace::ToggleBottomDock),
         MenuItem::action("Toggle All Docks", workspace::ToggleAllDocks),
-        MenuItem::action("Customize Layout…", super::CustomizeLayout),
+        MenuItem::action("Customize Layout…", zed_actions::CustomizeLayout),
         MenuItem::submenu(Menu {
             name: "Editor Layout".into(),
             disabled: false,

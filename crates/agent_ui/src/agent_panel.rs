@@ -5951,7 +5951,7 @@ impl AgentPanel {
                 Some(ContextMenu::build(window, cx, |menu, _window, cx| {
                     menu.context(focus_handle.clone())
                         .item(
-                            ContextMenuEntry::new("I Agent")
+                            ContextMenuEntry::new("I-IDE Agent")
                                 .when(
                                     !showing_terminal && is_agent_selected(Agent::NativeAgent),
                                     |this| this.action(Box::new(NewThread)),
@@ -6209,7 +6209,11 @@ impl AgentPanel {
             .justify_between();
 
         let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
-            Label::new(format!("New {} Thread", selected_agent_label))
+            Label::new(if selected_agent_label.as_ref() == "I-IDE Agent" {
+                "New thread".to_string()
+            } else {
+                format!("New {} Thread", selected_agent_label)
+            })
                 .color(Color::Muted)
                 .truncate()
                 .into_any_element()

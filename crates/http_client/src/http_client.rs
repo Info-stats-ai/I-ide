@@ -279,10 +279,21 @@ impl HttpClientWithUrl {
 
     /// Builds a Zed API URL using the given path.
     pub fn build_zed_api_url(&self, path: &str, query: &[(&str, &str)]) -> Result<Url> {
+        // I-IDE serves its API, the extension store included, from its own
+        // site under /api. I_IDE_API_URL points a build at another server,
+        // such as a local one for testing.
+        if let Ok(api_url) = std::env::var("I_IDE_API_URL")
+            && !api_url.trim().is_empty()
+        {
+            return Ok(Url::parse_with_params(
+                &format!("{}{}", api_url.trim().trim_end_matches('/'), path),
+                query,
+            )?);
+        }
         let base_url = self.base_url();
         let base_api_url = match base_url.as_ref() {
-            "https://i-ide.dev" => "https://api.i-ide.dev",
-            "https://staging.i-ide.dev" => "https://api-staging.i-ide.dev",
+            "https://i-ide.dev" => "https://i-ide.dev/api",
+            "https://staging.i-ide.dev" => "https://staging.i-ide.dev/api",
             "http://localhost:3000" => "http://localhost:8080",
             other => other,
         };

@@ -605,7 +605,7 @@ fn render_zed_agent_button() -> impl IntoElement {
                 .size(IconSize::XSmall)
                 .color(Color::Muted),
         )
-        .name("I Agent")
+        .name("I-IDE Agent")
         .state(
             Label::new("Set Up")
                 .size(LabelSize::XSmall)
