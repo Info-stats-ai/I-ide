@@ -218,6 +218,9 @@ struct AgentStep {
     path: Option<String>,
     #[serde(default)]
     run_id: Option<String>,
+    // Order of arrival here, for marking what's new in a live update.
+    #[serde(skip)]
+    seq: u64,
 }
 
 /// One task an agent took on, from goal to review. The server relays these;
@@ -235,6 +238,8 @@ struct AgentRunRecord {
     summary: Option<String>,
     #[serde(default)]
     reviews: Vec<RunReviewRecord>,
+    #[serde(default)]
+    tokens: Option<u64>,
     // Whether this person's own run reached the team; never set by the server.
     #[serde(skip)]
     shared: bool,
@@ -345,6 +350,66 @@ fn new_run_id() -> String {
 }
 
 const I_MODE_AGENT: &str = "I-mode agent";
+/// A decision the team pinned from its chat; every agent is given these.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct DecisionRecord {
+    id: i64,
+    text: String,
+    pinned_by: String,
+}
+
+/// One item from team memory search.
+#[derive(Clone, Debug, Deserialize)]
+struct MemoryHit {
+    kind: String,
+    text: String,
+}
+
+/// Parts of the live update a person can switch off (AI & sharing).
+const BRIEF_SECTIONS: &[(&str, &str)] = &[
+    ("decisions", "Pinned decisions"),
+    ("other_ai", "Your other AI's work"),
+    ("chat", "Latest team chat"),
+    ("teammates", "Teammates' agents"),
+    ("claims", "Code others are editing"),
+    ("freed", "Code that just freed up"),
+    ("sent_back", "Work sent back to you"),
+    ("memory", "Relevant team memory"),
+];
+
+fn brief_sections_key(user_id: &str) -> String {
+    format!("blueprint_brief_sections_off:{user_id}")
+}
+
+const SHARING_INTRO_KEY: &str = "blueprint_sharing_intro_seen";
+
+/// Plain words for an AI provider's billing error, or `None` for any other.
+fn out_of_credit_text(error: &str) -> Option<&'static str> {
+    let lowered = error.to_lowercase();
+    ["credit balance", "insufficient_quota", "exceeded your current quota", "billing", "payment required"]
+        .iter()
+        .any(|needle| lowered.contains(needle))
+        .then_some(
+            "Your AI provider account is out of credit, so this request didn't run. Add credit on the \
+             provider's billing page (for Anthropic: console.anthropic.com → Plans & Billing), or pick another \
+             model below.",
+        )
+}
+
+/// "1.2k tokens".
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M tokens", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k tokens", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens} tokens")
+    }
+}
+
+/// Tools the I-mode agent may use in Plan mode: it reads, never writes.
+const PLAN_MODE_TOOLS: &[&str] = &["read_file", "list_files"];
+
 /// One Agent panel thread, as the I-mode panel follows it.
 struct PartnerThread {
     number: usize,
@@ -733,6 +798,13 @@ enum BlueprintMessage {
         files: Vec<String>,
         summary: Option<String>,
         remember: bool,
+        tokens: Option<u64>,
+    },
+    PinDecision {
+        text: String,
+    },
+    UnpinDecision {
+        id: i64,
     },
     // This person's verdict on a teammate's finished run.
     AgentRunReview {
@@ -907,6 +979,8 @@ enum ServerNotice {
         #[serde(default)]
         agent_runs: Vec<AgentRunRecord>,
         #[serde(default)]
+        decisions: Vec<DecisionRecord>,
+        #[serde(default)]
         claims: Vec<WireClaim>,
     },
     ChatPage {
@@ -940,6 +1014,9 @@ enum ServerNotice {
     AgentStep(AgentStep),
     AgentRun {
         run: AgentRunRecord,
+    },
+    Decisions {
+        decisions: Vec<DecisionRecord>,
     },
     Claims {
         claims: Vec<WireClaim>,
@@ -1209,10 +1286,11 @@ impl ChatMode {
                  changed, say in one line that Agent mode will do it (or Plan mode to design it first)."
             }
             ChatMode::Plan => {
-                "You are helping this software team plan their work. Given the recent \
-                 conversation and reference doc, propose or refine a concrete plan as a short \
-                 bulleted list: who does what, which files, in what order. Be concise. When the plan \
-                 is settled, say in one line that Agent mode can carry it out."
+                "You are helping this software team plan their work. First read the code the plan \
+                 touches with your read-only tools, then propose or refine a concrete plan as a short \
+                 numbered list: what changes, in which files and functions, in what order, and how to \
+                 test it. Be concise. You can't change files in this mode; the user approves the plan \
+                 with Approve & run."
             }
             ChatMode::Agent => {
                 "You are an AI coding agent for a software team. You have tools to create files, \
@@ -1452,6 +1530,24 @@ pub struct BlueprintPanel {
     // Agent panel threads, by thread id: their number ("thread 2"), the run
     // their current turn belongs to, and the files that turn changed.
     partner_threads: HashMap<String, PartnerThread>,
+    // Steps get increasing numbers as they arrive; each AI's live update
+    // marks those newer than the last update it got.
+    step_seq: u64,
+    brief_seen: std::cell::RefCell<HashMap<String, u64>>,
+    // Command prefixes this person chose to always run for their AI here,
+    // e.g. "python3 -m unittest"; for this window only.
+    always_run_commands: HashSet<String>,
+    // An Agent panel thread waiting for this person's approval: its number
+    // and what it wants to do.
+    partner_waiting: Option<(usize, String)>,
+    // The team's pinned decisions.
+    decisions: Vec<DecisionRecord>,
+    // Teammates' claims that recently went away, for "just freed up".
+    freed_claims: VecDeque<(String, std::time::Instant)>,
+    // Team memory most relevant to the Agent panel's current task.
+    partner_memory: Vec<MemoryHit>,
+    // Live-update sections this person switched off.
+    brief_sections_off: HashSet<String>,
     // The Agent panel AI's latest step and when it happened, for the status line.
     partner_last: Option<(String, std::time::Instant)>,
     // The teammate's run this person is sending back, while they write why.
@@ -1500,7 +1596,7 @@ enum SessionForm {
     Share,
     Preview,
     GithubRepo,
-    PrivatePaths,
+    AiSettings,
 }
 
 /// Mirrors `blueprint-server`'s `stats::Summary`.
@@ -1812,6 +1908,14 @@ impl BlueprintPanel {
                 partner_seq: 0,
                 partner_task: None,
                 partner_threads: HashMap::default(),
+                step_seq: 0,
+                brief_seen: Default::default(),
+                always_run_commands: HashSet::new(),
+                partner_waiting: None,
+                decisions: Vec::new(),
+                freed_claims: VecDeque::new(),
+                partner_memory: Vec::new(),
+                brief_sections_off: HashSet::new(),
                 partner_last: None,
                 session_tab: SessionTab::Chat,
                 session_form: None,
@@ -2039,6 +2143,9 @@ impl BlueprintPanel {
             .unwrap_or_default();
         self.remember_shared_steps = read(remember_steps_key(user_id)).as_deref() == Some("true");
         self.share_terminal_runs = read(share_terminal_key(user_id)).as_deref() == Some("true");
+        self.brief_sections_off = read(brief_sections_key(user_id))
+            .map(|keys| keys.split(',').filter(|key| !key.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
         self.private_paths = read(private_paths_key(user_id))
             .map(|paths| paths.split(',').map(|path| path.trim().to_string()).filter(|path| !path.is_empty()).collect())
             .unwrap_or_default();
@@ -2083,7 +2190,7 @@ impl BlueprintPanel {
         action_log::team_context::set_live_brief_provider(cx, move |cx| {
             let panel = weak_panel.upgrade()?;
             let panel = panel.read(cx);
-            panel.live_brief(AGENT_PANEL_AGENT)
+            panel.live_brief(AGENT_PANEL_AGENT, true)
         });
         // The Agent panel's activity arrives the moment it's recorded.
         let weak_panel = cx.entity().downgrade();
@@ -2118,15 +2225,27 @@ impl BlueprintPanel {
                 .entry(activity.thread.clone())
                 .or_insert_with(|| PartnerThread { number: next_number, run_id: None, files: Vec::new() });
             let agent = format!("{AGENT_PANEL_AGENT} · thread {}", thread.number);
+            if activity.kind != Kind::Waiting
+                && self.partner_waiting.as_ref().is_some_and(|(number, _)| *number == self.partner_threads[&activity.thread].number)
+            {
+                self.partner_waiting = None;
+            }
+            let thread = self.partner_threads.get_mut(&activity.thread).expect("just inserted");
             match activity.kind {
+                Kind::Waiting => {
+                    let number = thread.number;
+                    self.partner_waiting = Some((number, activity.text.clone()));
+                    self.partner_last = Some((format!("thread {number} needs your approval: {}", activity.text), std::time::Instant::now()));
+                }
                 Kind::Task => {
                     // A new task while the last turn is still open means that
                     // turn ended without telling us; close it first.
                     if let Some(run_id) = thread.run_id.take() {
                         let files = std::mem::take(&mut thread.files);
-                        self.finish_agent_run(&run_id, RUN_DONE, files, None, cx);
+                        self.finish_agent_run(&run_id, RUN_DONE, files, None, None, cx);
                     }
                     let run_id = self.start_agent_run(&agent, &activity.text, cx);
+                    self.fetch_partner_memory(activity.text.clone(), cx);
                     if let Some(thread) = self.partner_threads.get_mut(&activity.thread) {
                         thread.run_id = Some(run_id);
                     }
@@ -2156,7 +2275,7 @@ impl BlueprintPanel {
                         if activity.kind == Kind::Done && !activity.text.is_empty() {
                             self.share_agent_step(&agent, Some(&run_id), StepKind::Result, &activity.text, None, cx);
                         }
-                        self.finish_agent_run(&run_id, status, files, summary, cx);
+                        self.finish_agent_run(&run_id, status, files, summary, activity.tokens, cx);
                     }
                     self.partner_last = Some((format!("thread {number}: {}", run_status_look(status).2.to_lowercase()), std::time::Instant::now()));
                 }
@@ -2169,8 +2288,18 @@ impl BlueprintPanel {
     /// AI is doing, what the team just said and decided, who is changing
     /// what, and work that was sent back. Kept under ~1,800 characters, and
     /// empty when there's nobody around (solo and working separately).
-    fn live_brief(&self, asking_agent: &str) -> Option<String> {
+    /// `mark_seen`: the AI is about to get this note, so what's in it is no
+    /// longer new to that AI next time. Previews pass `false`.
+    fn live_brief(&self, asking_agent: &str, mark_seen: bool) -> Option<String> {
+        let last_seen = self.brief_seen.borrow().get(asking_agent).copied().unwrap_or(0);
+        let new_mark = |seq: u64| if seq > last_seen { "NEW " } else { "" };
         let mut sections: Vec<String> = Vec::new();
+        if self.brief_on("decisions") {
+            let decisions = self.decisions_context();
+            if !decisions.is_empty() {
+                sections.push(decisions);
+            }
+        }
         // The other AI on this machine.
         let running: Vec<String> = self
             .agent_runs
@@ -2185,9 +2314,9 @@ impl BlueprintPanel {
             .rev()
             .filter(|step| step.agent != asking_agent && !self.hidden_from(&step.agent, asking_agent))
             .take(4)
-            .map(|step| format!("- {} [{}]: {}", step.agent, step.kind, truncate_for_prompt(&step.text, 140)))
+            .map(|step| format!("- {}{} [{}]: {}", new_mark(step.seq), step.agent, step.kind, truncate_for_prompt(&step.text, 140)))
             .collect();
-        if !running.is_empty() || !own.is_empty() {
+        if self.brief_on("other_ai") && (!running.is_empty() || !own.is_empty()) {
             sections.push(format!("Your user's other AI:\n{}", running.into_iter().chain(own).collect::<Vec<_>>().join("\n")));
         }
         if self.connection == ConnectionState::Connected {
@@ -2205,7 +2334,7 @@ impl BlueprintPanel {
                 .take(6)
                 .collect();
             chat.reverse();
-            if !chat.is_empty() {
+            if self.brief_on("chat") && !chat.is_empty() {
                 sections.push(format!("Latest team chat, oldest first:\n{}", chat.join("\n")));
             }
             let teammates: Vec<String> = self
@@ -2219,8 +2348,13 @@ impl BlueprintPanel {
                     format!("- {}'s {} ({}): {}{files}", self.display_name(&run.user_id), run.agent, run.status, truncate_for_prompt(&run.goal, 140))
                 })
                 .collect();
-            if !teammates.is_empty() {
-                sections.push(format!("Teammates' agents, newest first:\n{}", teammates.join("\n")));
+            if self.brief_on("teammates") && !teammates.is_empty() {
+                sections.push(format!(
+                    "Teammates' agents, newest first. Their files reach your copy only when they sync; if you need \
+                     one that isn't here, don't fake it with stand-in modules: build against the pinned decisions \
+                     and tell your user to ask them to sync.\n{}",
+                    teammates.join("\n")
+                ));
             }
             let claims: Vec<String> = self
                 .team_claims
@@ -2232,8 +2366,17 @@ impl BlueprintPanel {
                     format!("- {} in {} ({})", what, claim.path, claim.holder)
                 })
                 .collect();
-            if !claims.is_empty() {
+            if self.brief_on("claims") && !claims.is_empty() {
                 sections.push(format!("Being edited by others right now; don't touch these:\n{}", claims.join("\n")));
+            }
+            let freed: Vec<String> = self
+                .freed_claims
+                .iter()
+                .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(180))
+                .map(|(what, _)| format!("- {what}"))
+                .collect();
+            if self.brief_on("freed") && !freed.is_empty() {
+                sections.push(format!("Just freed up; you can change these now if you were waiting:\n{}", freed.join("\n")));
             }
         }
         let sent_back: Vec<String> = self
@@ -2247,11 +2390,119 @@ impl BlueprintPanel {
             })
             .take(3)
             .collect();
-        if !sent_back.is_empty() {
+        if self.brief_on("sent_back") && !sent_back.is_empty() {
             sections.push(format!("Your user's work the team sent back, and why:\n{}", sent_back.join("\n")));
         }
-        let brief = sections.join("\n\n");
-        (!brief.is_empty()).then(|| truncate_for_prompt(&brief, 1_800))
+        if self.brief_on("memory") && asking_agent == AGENT_PANEL_AGENT && !self.partner_memory.is_empty() {
+            let lines: Vec<String> = self
+                .partner_memory
+                .iter()
+                .map(|hit| format!("- [{}] {}", hit.kind, truncate_for_prompt(&hit.text, 220)))
+                .collect();
+            sections.push(format!("From team memory, most relevant to this task:\n{}", lines.join("\n")));
+        }
+        if sections.is_empty() {
+            return None;
+        }
+        if mark_seen {
+            self.brief_seen.borrow_mut().insert(asking_agent.to_string(), self.step_seq);
+        }
+        let brief = format!(
+            "Steps marked NEW happened since your last update; the rest you've already seen, so don't react to them again.\n\n{}",
+            sections.join("\n\n")
+        );
+        Some(truncate_for_prompt(&brief, 1_900))
+    }
+
+    fn brief_on(&self, section: &str) -> bool {
+        !self.brief_sections_off.contains(section)
+    }
+
+    fn toggle_brief_section(&mut self, section: &'static str, cx: &mut Context<Self>) {
+        if !self.brief_sections_off.remove(section) {
+            self.brief_sections_off.insert(section.to_string());
+        }
+        let mut keys: Vec<&str> = self.brief_sections_off.iter().map(String::as_str).collect();
+        keys.sort();
+        self.save_sharing_preference(brief_sections_key, keys.join(","), cx);
+        cx.notify();
+    }
+
+    fn pin_decision(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = truncate_for_prompt(text.trim(), 500);
+        if text.is_empty() || self.connection != ConnectionState::Connected {
+            return;
+        }
+        self.send_wire_message(BlueprintMessage::PinDecision { text }, cx);
+    }
+
+    fn unpin_decision(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.send_wire_message(BlueprintMessage::UnpinDecision { id }, cx);
+    }
+
+    fn decisions_context(&self) -> String {
+        if self.decisions.is_empty() {
+            return String::new();
+        }
+        let lines: Vec<String> = self
+            .decisions
+            .iter()
+            .map(|decision| format!("- {} (pinned by {})", truncate_for_prompt(&decision.text, 300), self.display_name(&decision.pinned_by)))
+            .collect();
+        format!("Decisions the team pinned; follow them:\n{}", lines.join("\n"))
+    }
+
+    /// Looks up team memory for the Agent panel's new task, for its live update.
+    fn fetch_partner_memory(&mut self, task: String, cx: &mut Context<Self>) {
+        self.partner_memory.clear();
+        let (AuthState::LoggedIn { token, .. }, Some(session_id), ConnectionState::Connected) =
+            (&self.auth, self.current_session_id.clone(), self.connection)
+        else {
+            return;
+        };
+        let token = token.clone();
+        cx.spawn(async move |this, cx| {
+            let hits = search_team_memory(cx, token, session_id.to_string(), task).await;
+            this.update(cx, |panel, cx| {
+                panel.partner_memory = hits;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Plan mode's plan, approved: run it in Agent mode.
+    fn approve_plan(&mut self, plan: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_mode = ChatMode::Agent;
+        self.push_system_message("Running the approved plan in Agent mode.".into(), cx);
+        self.ask_ai(
+            format!("Carry out this plan, which the user approved. Stick to it; if something in it turns out wrong, say so instead of improvising.\n\n{plan}"),
+            window,
+            cx,
+        );
+    }
+
+    /// A run the team sent back: do what the reviewers asked.
+    fn fix_from_review(&mut self, run: AgentRunRecord, window: &mut Window, cx: &mut Context<Self>) {
+        let notes: Vec<String> = run
+            .changes_from()
+            .map(|review| match &review.note {
+                Some(note) => format!("{}: {note}", self.display_name(&review.reviewer_id)),
+                None => format!("{} asked for changes without a note", self.display_name(&review.reviewer_id)),
+            })
+            .collect();
+        let files = if run.files.is_empty() { "none recorded".to_string() } else { run.files.join(", ") };
+        self.chat_mode = ChatMode::Agent;
+        self.ask_ai(
+            format!(
+                "The team sent back earlier work. Make the changes they asked for, then run the tests.\n\nThe work: {}\nFiles it changed: {files}\nWhat they said:\n- {}",
+                run.goal,
+                notes.join("\n- ")
+            ),
+            window,
+            cx,
+        );
     }
 
     /// What the Agent panel's AI gets when it asks: the team in a session, and
@@ -2402,7 +2653,10 @@ impl BlueprintPanel {
             .map(|path| path.trim().trim_matches('/').to_string())
             .filter(|path| !path.is_empty())
             .collect();
-        self.session_form = None;
+        // Saved from AI & sharing, which stays open.
+        if self.session_form != Some(SessionForm::AiSettings) {
+            self.session_form = None;
+        }
         self.save_sharing_preference(private_paths_key, self.private_paths.join(","), cx);
         let message = if self.private_paths.is_empty() {
             "No private paths. Only files that usually hold secrets are kept private.".to_string()
@@ -2449,6 +2703,7 @@ impl BlueprintPanel {
             files: Vec::new(),
             summary: None,
             reviews: Vec::new(),
+            tokens: None,
             shared: false,
         });
         while self.agent_runs.len() > AGENT_RUN_HISTORY {
@@ -2461,7 +2716,15 @@ impl BlueprintPanel {
     }
 
     /// Finish: how the run ended, the files it changed, and its last answer.
-    fn finish_agent_run(&mut self, run_id: &str, status: &str, files: Vec<String>, summary: Option<String>, cx: &mut Context<Self>) {
+    fn finish_agent_run(
+        &mut self,
+        run_id: &str,
+        status: &str,
+        files: Vec<String>,
+        summary: Option<String>,
+        tokens: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(run) = self
             .agent_runs
             .iter_mut()
@@ -2477,6 +2740,7 @@ impl BlueprintPanel {
         run.summary = summary
             .map(|summary| redact_secrets(&truncate_for_prompt(summary.trim(), 1_500)))
             .filter(|summary| !summary.is_empty());
+        run.tokens = tokens;
         self.send_agent_run(run_id, cx);
         cx.notify();
     }
@@ -2490,7 +2754,7 @@ impl BlueprintPanel {
             .map(|run| (run.run_id.clone(), run.files.clone()))
             .collect();
         for (run_id, files) in running {
-            self.finish_agent_run(&run_id, RUN_STOPPED, files, None, cx);
+            self.finish_agent_run(&run_id, RUN_STOPPED, files, None, None, cx);
         }
     }
 
@@ -2513,6 +2777,7 @@ impl BlueprintPanel {
             .into_iter()
             .filter(|path| !is_sensitive_path(path) && !path_is_private(path, &self.private_paths))
             .collect();
+        let tokens = run.tokens;
         let summary = run
             .summary
             .filter(|_| self.sharing_level.allows(StepKind::Result))
@@ -2533,6 +2798,7 @@ impl BlueprintPanel {
                 files,
                 summary,
                 remember: self.remember_shared_steps,
+                tokens,
             },
             cx,
         );
@@ -2675,6 +2941,10 @@ impl BlueprintPanel {
             text: text.clone(),
             path: path.clone(),
             run_id: run_id.map(str::to_string),
+            seq: {
+                self.step_seq += 1;
+                self.step_seq
+            },
         });
         while self.own_agent_steps.len() > AGENT_STEP_HISTORY {
             self.own_agent_steps.pop_front();
@@ -2967,6 +3237,9 @@ impl BlueprintPanel {
         // Teammates' runs belong to the session; this person's stay with them.
         self.agent_runs.retain(|run| run.user_id == LOCAL_SENDER_ID);
         self.expanded_runs.clear();
+        self.decisions.clear();
+        self.freed_claims.clear();
+        self.partner_memory.clear();
         self.sending_back = None;
         self.terminal_watch.clear();
         self.terminal_baseline_taken = false;
@@ -3841,6 +4114,29 @@ impl BlueprintPanel {
         receiver
     }
 
+    /// The start of a command that "Always run" remembers: its first three
+    /// words, e.g. "python3 -m unittest". Commands chaining others (&&, ;, |)
+    /// are never remembered, so one approval can't cover something else.
+    fn command_prefix(command: &str) -> Option<String> {
+        if ["&&", ";", "|", "`", "$("].iter().any(|chain| command.contains(chain)) {
+            return None;
+        }
+        let words: Vec<&str> = command.split_whitespace().take(3).collect();
+        (!words.is_empty()).then(|| words.join(" "))
+    }
+
+    fn always_runs(&self, command: &str) -> bool {
+        Self::command_prefix(command).is_some_and(|prefix| self.always_run_commands.contains(&prefix))
+    }
+
+    fn always_run(&mut self, id: usize, command: &str, cx: &mut Context<Self>) {
+        if let Some(prefix) = Self::command_prefix(command) {
+            self.push_system_message(format!("Your AI here will run `{prefix} …` without asking, until you close this window.").into(), cx);
+            self.always_run_commands.insert(prefix);
+        }
+        self.resolve_command_approval(id, true, cx);
+    }
+
     fn resolve_command_approval(&mut self, id: usize, approved: bool, cx: &mut Context<Self>) {
         if let Some(sender) = self.pending_command_approvals.remove(&id) {
             // The receiving task is gone if the AI was stopped meanwhile;
@@ -4015,7 +4311,13 @@ impl BlueprintPanel {
         // Every agent task is a run: planned here, finished when the loop ends.
         let run_id = (mode == ChatMode::Agent).then(|| self.start_agent_run(I_MODE_AGENT, &prompt, cx));
         let attachments: Vec<PendingAttachment> = std::mem::take(&mut self.pending_attachments);
-        let agent_tools = if mode == ChatMode::Agent {
+        let agent_tools = if mode == ChatMode::Plan {
+            // Plan reads the code it plans for; it never writes.
+            agent_tool_definitions()
+                .into_iter()
+                .filter(|tool| PLAN_MODE_TOOLS.contains(&tool.name.as_str()))
+                .collect()
+        } else if mode == ChatMode::Agent {
             agent_tool_definitions()
         } else {
             Vec::new()
@@ -4028,8 +4330,20 @@ impl BlueprintPanel {
         self.ai_replies_pending += 1;
         cx.notify();
 
+        let memory_lookup = match (&self.auth, self.current_session_id.clone(), self.connection) {
+            (AuthState::LoggedIn { token, .. }, Some(session_id), ConnectionState::Connected) if self.brief_on("memory") => {
+                Some((token.clone(), session_id.to_string()))
+            }
+            _ => None,
+        };
         let task = cx.spawn_in(window, async move |this, cx| {
             let outcome: anyhow::Result<(String, TokenUsage, Vec<String>, String)> = async {
+                // Team memory relevant to this request (keyword and, with an
+                // embedding key on the server, semantic search).
+                let memory = match memory_lookup {
+                    Some((token, session_id)) => search_team_memory(cx, token, session_id, prompt.clone()).await,
+                    None => Vec::new(),
+                };
                 let mut file_context = String::new();
                 let mut user_content: Vec<MessageContent> = Vec::new();
                 for attachment in attachments {
@@ -4043,9 +4357,21 @@ impl BlueprintPanel {
                         }
                     }
                 }
+                let memory_section = if memory.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n\nFrom team memory, most relevant to this request:\n{}",
+                        memory
+                            .iter()
+                            .map(|hit| format!("- [{}] {}", hit.kind, truncate_for_prompt(&hit.text, 220)))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                };
                 user_content.push(MessageContent::Text(format!(
                     "{file_context}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
-                     Project:\n{project_overview}{session_section}"
+                     Project:\n{project_overview}{session_section}{memory_section}"
                 )));
 
                 let mut messages = vec![
@@ -4074,7 +4400,7 @@ impl BlueprintPanel {
                     // other AI's progress, new team chat, who's editing what.
                     let mut request_messages = messages.clone();
                     if turn > 0
-                        && let Some(brief) = this.update(cx, |panel, _| panel.live_brief(I_MODE_AGENT))?
+                        && let Some(brief) = this.update(cx, |panel, _| panel.live_brief(I_MODE_AGENT, true))?
                     {
                         request_messages.push(LanguageModelRequestMessage {
                             role: Role::User,
@@ -4165,11 +4491,16 @@ impl BlueprintPanel {
                         let step_path = input["path"].as_str().map(str::to_string);
                         let approved = if tool_use.name.as_ref() == "run_command" {
                             let command = input["command"].as_str().unwrap_or_default().to_string();
-                            let approval = this.update(cx, |panel, cx| {
-                                panel.request_command_approval(command, cx)
-                            })?;
-                            // A dropped sender means the AI was stopped.
-                            approval.await.unwrap_or(false)
+                            let always = this.update(cx, |panel, _| panel.always_runs(&command))?;
+                            if always {
+                                true
+                            } else {
+                                let approval = this.update(cx, |panel, cx| {
+                                    panel.request_command_approval(command, cx)
+                                })?;
+                                // A dropped sender means the AI was stopped.
+                                approval.await.unwrap_or(false)
+                            }
                         } else {
                             true
                         };
@@ -4226,6 +4557,8 @@ impl BlueprintPanel {
                             if let Some((path, _)) = &result.written_file {
                                 panel.note_agent_wrote(path.clone(), cx);
                                 written_this_run.push(path.clone());
+                                // Offer it for syncing now, not only when the run ends.
+                                panel.remind_to_sync(vec![path.clone()], cx);
                             }
                         })?;
 
@@ -4265,11 +4598,16 @@ impl BlueprintPanel {
                 }
                 if let Some(run_id) = run_id.as_deref() {
                     match &outcome {
-                        Ok((_, _, written, answer)) => {
-                            panel.finish_agent_run(run_id, RUN_DONE, written.clone(), Some(answer.clone()), cx)
-                        }
+                        Ok((_, usage, written, answer)) => panel.finish_agent_run(
+                            run_id,
+                            RUN_DONE,
+                            written.clone(),
+                            Some(answer.clone()),
+                            Some(usage.total_tokens()),
+                            cx,
+                        ),
                         Err(error) => {
-                            panel.finish_agent_run(run_id, RUN_FAILED, Vec::new(), Some(format!("{error:#}")), cx)
+                            panel.finish_agent_run(run_id, RUN_FAILED, Vec::new(), Some(format!("{error:#}")), None, cx)
                         }
                     }
                 }
@@ -4286,6 +4624,10 @@ impl BlueprintPanel {
                         }
                         let reply = redact_secrets(&reply);
                         let label = format!("AI ({})", mode.label());
+                        if mode == ChatMode::Plan {
+                            // The plan is part of this person's AIs' shared picture.
+                            panel.share_agent_step(I_MODE_AGENT, None, StepKind::Plan, &reply, None, cx);
+                        }
                         // The full answer is a result: shared only at "everything".
                         let shares_reply = panel.may_share_agent_work() && panel.sharing_level.allows(StepKind::Result);
                         if shares_reply {
@@ -4304,7 +4646,12 @@ impl BlueprintPanel {
                         }
                     }
                     Err(error) => {
-                        panel.push_system_message(format!("AI request failed: {error:#}").into(), cx);
+                        let error = format!("{error:#}");
+                        let message = match out_of_credit_text(&error) {
+                            Some(friendly) => friendly.to_string(),
+                            None => format!("AI request failed: {error}"),
+                        };
+                        panel.push_system_message(message.into(), cx);
                     }
                 }
             })
@@ -4863,8 +5210,9 @@ impl BlueprintPanel {
             let holder = conflict.describe();
             return Some(AgentToolResult::failure(
                 format!(
-                    "{path} is being edited right now by {holder}. Don't change that part: work on other \
-                     functions or files, or tell your user it's taken and ask whether to wait."
+                    "{path} is being edited right now by {holder}. Don't change that part yet, and don't run \
+                     sleep or wait commands to check: work on other functions or files first. Your live update \
+                     will say when it frees up. If there's nothing else to do, tell your user it's taken."
                 ),
                 format!("{path} is taken by {holder}"),
             ));
@@ -4968,6 +5316,21 @@ impl BlueprintPanel {
             }
         }
         file_claims::set_team_claims(cx, others);
+        // What teammates' agents let go of, for "just freed up".
+        for old in &self.team_claims {
+            let Some(user_id) = old.user_id.as_deref() else { continue };
+            if self.is_own_sender(user_id) {
+                continue;
+            }
+            let still_held = claims.iter().any(|new| new.path == old.path && new.user_id == old.user_id && new.symbols == old.symbols);
+            if !still_held {
+                let what = if old.symbols.is_empty() { "the whole file".to_string() } else { old.symbols.join(", ") };
+                self.freed_claims.push_back((format!("{what} in {} ({})", old.path, old.holder), std::time::Instant::now()));
+            }
+        }
+        while self.freed_claims.len() > 10 {
+            self.freed_claims.pop_front();
+        }
         self.team_claims = claims;
         self.refresh_file_editors(cx);
         cx.notify();
@@ -5131,6 +5494,10 @@ impl BlueprintPanel {
     /// so sharing context between agents costs no extra model calls.
     fn team_context(&self) -> String {
         let mut sections = Vec::new();
+        let decisions = self.decisions_context();
+        if !decisions.is_empty() {
+            sections.push(decisions);
+        }
         let steps = self.agent_steps_context(I_MODE_AGENT);
         if !steps.is_empty() {
             sections.push(steps);
@@ -6218,6 +6585,7 @@ impl BlueprintPanel {
                     agent_activity,
                     agent_steps,
                     agent_runs,
+                    decisions,
                     claims,
                     previews,
                     github_repo,
@@ -6252,13 +6620,33 @@ impl BlueprintPanel {
                     self.task_board = tasks;
                     self.session_changes = changes;
                     self.peer_agent_activity = agent_activity;
-                    self.team_agent_steps = agent_steps
+                    let mut agent_steps: Vec<AgentStep> = agent_steps
                         .into_iter()
                         .filter(|step| !self.is_own_sender(&step.user_id))
                         .collect();
+                    for step in &mut agent_steps {
+                        self.step_seq += 1;
+                        step.seq = self.step_seq;
+                    }
+                    self.team_agent_steps = agent_steps.into();
                     self.agent_runs.retain(|run| run.user_id == LOCAL_SENDER_ID);
                     for run in agent_runs {
                         self.apply_agent_run(run);
+                    }
+                    self.decisions = decisions;
+                    // The first session ever: say what's shared, once.
+                    if !rejoined {
+                        let kvp = db::kvp::KeyValueStore::global(cx);
+                        if kvp.read_kvp(SHARING_INTRO_KEY).log_err().flatten().is_none() {
+                            db::write_and_log(cx, move || async move {
+                                kvp.write_kvp(SHARING_INTRO_KEY.to_string(), "true".to_string()).await
+                            });
+                            self.session_form = Some(SessionForm::AiSettings);
+                            self.push_system_message(
+                                "Welcome to your first team session. Choose what your agents share with the team in AI & sharing (opened above); you can change it anytime from the people menu.".into(),
+                                cx,
+                            );
+                        }
                     }
                     self.last_sent_claims.clear();
                     self.apply_team_claims(claims, cx);
@@ -6446,8 +6834,14 @@ impl BlueprintPanel {
                     self.apply_agent_run(run);
                     cx.notify();
                 }
-                ServerNotice::AgentStep(step) => {
+                ServerNotice::Decisions { decisions } => {
+                    self.decisions = decisions;
+                    cx.notify();
+                }
+                ServerNotice::AgentStep(mut step) => {
                     if !self.is_own_sender(&step.user_id) {
+                        self.step_seq += 1;
+                        step.seq = self.step_seq;
                         self.team_agent_steps.push_back(step);
                         while self.team_agent_steps.len() > AGENT_STEP_HISTORY {
                             self.team_agent_steps.pop_front();
@@ -6705,6 +7099,8 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::AgentActivity { .. })
             | Ok(BlueprintMessage::AgentStep { .. })
             | Ok(BlueprintMessage::AgentRun { .. })
+            | Ok(BlueprintMessage::PinDecision { .. })
+            | Ok(BlueprintMessage::UnpinDecision { .. })
             | Ok(BlueprintMessage::AgentRunReview { .. })
             | Ok(BlueprintMessage::SetClaims { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
@@ -7006,6 +7402,16 @@ impl BlueprintPanel {
                                         panel.resolve_command_approval(approval_id, false, cx);
                                     })),
                             )
+                            .when_some(Self::command_prefix(command), |this, prefix| {
+                                let command = command.to_string();
+                                this.child(
+                                    Button::new(SharedString::from(format!("blueprint_always_{approval_id}")), "Always run")
+                                        .tooltip(Tooltip::text(format!("Run commands starting with `{prefix}` without asking, until you close this window")))
+                                        .on_click(cx.listener(move |panel, _, _window, cx| {
+                                            panel.always_run(approval_id, &command, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new(SharedString::from(format!("blueprint_allow_{approval_id}")), "Run")
                                     .style(ButtonStyle::Filled)
@@ -7069,17 +7475,44 @@ impl BlueprintPanel {
                                             })
                                             .child(Label::new(label).size(LabelSize::XSmall).color(sender_color)),
                                     )
-                                    .child(CopyButton::new(
-                                        SharedString::from(format!("blueprint_copy_conv_{index}")),
-                                        text.clone(),
-                                    )),
+                                    .child(
+                                        h_flex()
+                                            .gap_0p5()
+                                            .when(self.connection == ConnectionState::Connected, |this| {
+                                                let pin_text = text.to_string();
+                                                this.child(
+                                                    IconButton::new(SharedString::from(format!("blueprint_pin_conv_{index}")), IconName::Pin)
+                                                        .icon_size(IconSize::XSmall)
+                                                        .icon_color(Color::Muted)
+                                                        .tooltip(Tooltip::text("Pin as decision: every agent in the session will follow it"))
+                                                        .on_click(cx.listener(move |panel, _, _, cx| panel.pin_decision(pin_text.clone(), cx))),
+                                                )
+                                            })
+                                            .child(CopyButton::new(
+                                                SharedString::from(format!("blueprint_copy_conv_{index}")),
+                                                text.clone(),
+                                            )),
+                                    ),
                             )
                             .child(
                                 div().text_sm().child(MarkdownElement::new(
                                     markdown.clone(),
                                     MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
                                 )),
-                            ),
+                            )
+                            .when(sender == "AI (Plan)", |this| {
+                                let plan = text.to_string();
+                                this.child(
+                                    h_flex().pt_1().child(
+                                        Button::new(SharedString::from(format!("blueprint_approve_plan_{index}")), "Approve & run")
+                                            .label_size(LabelSize::Small)
+                                            .style(ButtonStyle::Filled)
+                                            .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::XSmall))
+                                            .tooltip(Tooltip::text("Your AI carries out this plan in Agent mode"))
+                                            .on_click(cx.listener(move |panel, _, window, cx| panel.approve_plan(plan.clone(), window, cx))),
+                                    ),
+                                )
+                            }),
                     )
                     .into_any_element()
             }
@@ -7216,9 +7649,11 @@ impl BlueprintPanel {
             SessionForm::Share => &self.share_scope_editor,
             SessionForm::Preview => &self.preview_port_editor,
             SessionForm::GithubRepo => &self.github_repo_editor,
-            SessionForm::PrivatePaths => &self.private_paths_editor,
+            SessionForm::AiSettings => &self.private_paths_editor,
         };
-        window.focus(&editor.focus_handle(cx), cx);
+        if form != SessionForm::AiSettings {
+            window.focus(&editor.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -7236,10 +7671,6 @@ impl BlueprintPanel {
         let github_repo = self.github_repo.clone();
         let agent_listens = self.agent_listens;
         let invite_token = self.invite_token.clone();
-        let sharing_level = self.sharing_level;
-        let sharing_paused = self.sharing_paused;
-        let remember_shared_steps = self.remember_shared_steps;
-        let share_terminal_runs = self.share_terminal_runs;
         let ais_together = self.ais_together;
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
@@ -7254,15 +7685,6 @@ impl BlueprintPanel {
                 let github_repo = github_repo.clone();
                 let invite_token = invite_token.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
-                    // About this person's own AIs, so it's here signed in or not.
-                    menu = menu.header("Your two AIs (left and right panels)");
-                    for (label, together) in [("Work together", true), ("Work separately", false)] {
-                        let weak_panel = weak_panel.clone();
-                        menu = menu.toggleable_entry(label, ais_together == together, IconPosition::Start, None, move |_window, cx| {
-                            weak_panel.update(cx, |panel, cx| panel.set_ais_together(together, cx)).ok();
-                        });
-                    }
-                    menu = menu.separator();
                     let action = |form: SessionForm| {
                         let weak_panel = weak_panel.clone();
                         move |window: &mut Window, cx: &mut App| {
@@ -7271,6 +7693,14 @@ impl BlueprintPanel {
                                 .ok();
                         }
                     };
+                    // Your AIs and what they share, signed in or not.
+                    menu = menu
+                        .entry(
+                            if ais_together { "AI & sharing… (AIs work together)" } else { "AI & sharing… (AIs work separately)" },
+                            None,
+                            action(SessionForm::AiSettings),
+                        )
+                        .separator();
                     if !signed_in {
                         let weak_panel = weak_panel.clone();
                         return menu.entry("Sign in", None, move |window, cx| {
@@ -7329,56 +7759,7 @@ impl BlueprintPanel {
                                     action(SessionForm::GithubRepo),
                                 );
                             }
-                            menu = menu.separator().header("Your agents' work");
-                            for level in SharingLevel::ALL {
-                                let weak_panel = weak_panel.clone();
-                                menu = menu.toggleable_entry(
-                                    level.label(),
-                                    sharing_level == level,
-                                    IconPosition::Start,
-                                    None,
-                                    move |_window, cx| {
-                                        weak_panel.update(cx, |panel, cx| panel.set_sharing_level(level, cx)).ok();
-                                    },
-                                );
-                            }
-                            {
-                                let weak_panel = weak_panel.clone();
-                                menu = menu.toggleable_entry(
-                                    "Pause sharing",
-                                    sharing_paused,
-                                    IconPosition::Start,
-                                    None,
-                                    move |_window, cx| {
-                                        weak_panel.update(cx, |panel, cx| panel.toggle_sharing_paused(cx)).ok();
-                                    },
-                                );
-                            }
-                            {
-                                let weak_panel = weak_panel.clone();
-                                menu = menu.toggleable_entry(
-                                    "Save shared steps to team memory",
-                                    remember_shared_steps,
-                                    IconPosition::Start,
-                                    None,
-                                    move |_window, cx| {
-                                        weak_panel.update(cx, |panel, cx| panel.toggle_remember_shared_steps(cx)).ok();
-                                    },
-                                );
-                            }
-                            {
-                                let weak_panel = weak_panel.clone();
-                                menu = menu.toggleable_entry(
-                                    "Share terminal runs",
-                                    share_terminal_runs,
-                                    IconPosition::Start,
-                                    None,
-                                    move |_window, cx| {
-                                        weak_panel.update(cx, |panel, cx| panel.toggle_share_terminal_runs(cx)).ok();
-                                    },
-                                );
-                            }
-                            menu = menu.entry("Private paths…", None, action(SessionForm::PrivatePaths)).separator();
+                            menu = menu.separator();
                             if let Some(session_id) = session_id.clone() {
                                 let invite_token = invite_token.clone();
                                 menu = menu.entry("Copy invite link", None, move |_window, cx| {
@@ -7420,6 +7801,25 @@ impl BlueprintPanel {
     /// While the two AIs work together, what the Agent panel's AI did last,
     /// for a few minutes after it happened.
     fn render_partner_status(&self) -> Option<AnyElement> {
+        // Waiting on the person is shown whatever the pairing: it's about them.
+        if let Some((number, what)) = &self.partner_waiting {
+            return Some(
+                h_flex()
+                    .id("blueprint_partner_waiting")
+                    .px_2()
+                    .pt_1()
+                    .gap_1()
+                    .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Warning))
+                    .child(
+                        Label::new(format!("Agent panel thread {number} needs your approval: {}", truncate_for_prompt(what, 80)))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning)
+                            .truncate(),
+                    )
+                    .tooltip(Tooltip::text("Open the Agent panel to allow or deny it"))
+                    .into_any_element(),
+            );
+        }
         if !self.ais_together {
             return None;
         }
@@ -7439,6 +7839,125 @@ impl BlueprintPanel {
                 .tooltip(Tooltip::text("Your AI in the Agent panel. Your AI here knows what it's doing (Work together)."))
                 .into_any_element(),
         )
+    }
+
+    /// Everything about this person's AIs and what they share, in one place:
+    /// the pairing, the sharing level and extras, private paths, which parts
+    /// of the live update the AIs get, and exactly what they see right now.
+    fn render_ai_settings(&self, cx: &Context<Self>) -> gpui::Div {
+        let heading = |text: &'static str| Label::new(text).size(LabelSize::Small).color(Color::Muted);
+        let choice = |id: &'static str, label: &'static str, on: bool| {
+            Button::new(id, label).label_size(LabelSize::Small).toggle_state(on).style(ButtonStyle::Subtle)
+        };
+        let field = div()
+            .w_full()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .child(self.private_paths_editor.clone());
+        let preview = |title: &'static str, brief: Option<String>| {
+            v_flex()
+                .gap_0p5()
+                .child(Label::new(title).size(LabelSize::XSmall).color(Color::Muted))
+                .child(
+                    div()
+                        .p_1p5()
+                        .rounded_md()
+                        .bg(cx.theme().colors().editor_background)
+                        .font_buffer(cx)
+                        .text_xs()
+                        .child(brief.unwrap_or_else(|| "(nothing right now)".to_string())),
+                )
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(Label::new("AI & sharing").size(LabelSize::Small))
+                    .child(
+                        Button::new("blueprint_ai_settings_done", "Done")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.session_form = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("blueprint_ai_settings_scroll")
+                    .max_h(rems(30.))
+                    .overflow_y_scroll()
+                    .gap_2()
+                    .child(heading("Your two AIs (Agent panel on the left, My AI here)"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(choice("blueprint_ais_together", "Work together", self.ais_together).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_ais_together(true, cx)),
+                            ))
+                            .child(choice("blueprint_ais_apart", "Work separately", !self.ais_together).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_ais_together(false, cx)),
+                            )),
+                    )
+                    .child(muted_text(
+                        "Together, each knows what the other was asked, is doing and changed. Either way they never edit the same function at once.",
+                        cx,
+                    ))
+                    .child(heading("What your agents share with the team"))
+                    .child(h_flex().gap_1().flex_wrap().children(SharingLevel::ALL.iter().map(|level| {
+                        let level = *level;
+                        Button::new(SharedString::from(format!("blueprint_level_{}", level.key())), level.label())
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Subtle)
+                            .toggle_state(self.sharing_level == level)
+                            .on_click(cx.listener(move |panel, _, _, cx| panel.set_sharing_level(level, cx)))
+                    })))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(choice("blueprint_pause", "Pause sharing", self.sharing_paused).on_click(
+                                cx.listener(|panel, _, _, cx| panel.toggle_sharing_paused(cx)),
+                            ))
+                            .child(choice("blueprint_terminal", "Share terminal runs", self.share_terminal_runs).on_click(
+                                cx.listener(|panel, _, _, cx| panel.toggle_share_terminal_runs(cx)),
+                            ))
+                            .child(choice("blueprint_memory", "Save to team memory", self.remember_shared_steps).on_click(
+                                cx.listener(|panel, _, _, cx| panel.toggle_remember_shared_steps(cx)),
+                            )),
+                    )
+                    .child(heading("Private paths (never shared)"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(div().flex_1().child(field))
+                            .child(
+                                Button::new("blueprint_save_private_paths_inline", "Save")
+                                    .label_size(LabelSize::Small)
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.save_private_paths(cx);
+                                        panel.session_form = Some(SessionForm::AiSettings);
+                                    })),
+                            ),
+                    )
+                    .child(heading("Your AIs' live update includes"))
+                    .child(h_flex().gap_1().flex_wrap().children(BRIEF_SECTIONS.iter().map(|(key, label)| {
+                        let key: &'static str = key;
+                        Button::new(SharedString::from(format!("blueprint_brief_{key}")), *label)
+                            .label_size(LabelSize::XSmall)
+                            .style(ButtonStyle::Subtle)
+                            .toggle_state(self.brief_on(key))
+                            .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_brief_section(key, cx)))
+                    })))
+                    .child(heading("What your AIs see right now"))
+                    .child(preview("Agent panel AI", self.live_brief(AGENT_PANEL_AGENT, false)))
+                    .child(preview("My AI (here)", self.live_brief(I_MODE_AGENT, false))),
+            )
     }
 
     fn render_session_form(&self, form: SessionForm, cx: &Context<Self>) -> gpui::AnyElement {
@@ -7571,25 +8090,7 @@ impl BlueprintPanel {
                             })),
                     ),
                 ),
-            SessionForm::PrivatePaths => v_flex()
-                .gap_2()
-                .child(Label::new("Private paths").size(LabelSize::Small).color(Color::Muted))
-                .child(muted_text(
-                    "Your agents' steps in these folders or files are never shared, at any sharing level. \
-                     Files that usually hold secrets, like .env, are always private.",
-                    cx,
-                ))
-                .child(field(&self.private_paths_editor))
-                .child(
-                    h_flex().gap_1().justify_end().child(cancel).child(
-                        Button::new("blueprint_save_private_paths", "Save")
-                            .label_size(LabelSize::Small)
-                            .style(ButtonStyle::Filled)
-                            .on_click(cx.listener(|panel, _, _window, cx| {
-                                panel.save_private_paths(cx);
-                            })),
-                    ),
-                ),
+            SessionForm::AiSettings => self.render_ai_settings(cx),
             SessionForm::GithubRepo => v_flex()
                 .gap_2()
                 .child(Label::new("GitHub repo").size(LabelSize::Small).color(Color::Muted))
@@ -8052,6 +8553,9 @@ impl BlueprintPanel {
                 .when_some(run.summary.as_ref().filter(|_| run.is_finished()), |this, summary| {
                     this.child(Label::new(truncate_for_prompt(summary, 140)).size(LabelSize::XSmall).color(Color::Muted).truncate())
                 })
+                .when_some(run.tokens, |this, tokens| {
+                    this.child(Label::new(format_tokens(tokens)).size(LabelSize::XSmall).color(Color::Muted))
+                })
                 .child(
                     h_flex()
                         .w_full()
@@ -8109,6 +8613,28 @@ impl BlueprintPanel {
                         })
                         .when(own && in_session && run.is_finished() && run.shared && run.reviews.is_empty(), |this| {
                             this.child(Label::new("Waiting for review").size(LabelSize::XSmall).color(Color::Muted))
+                        })
+                        // Sent back: one click to do what the reviewers asked.
+                        .when(own && run.is_finished() && !changes.is_empty(), |this| {
+                            let run = run.clone();
+                            this.child(
+                                Button::new(id("fix"), "Fix this")
+                                    .label_size(LabelSize::XSmall)
+                                    .start_icon(Icon::new(IconName::Rerun).size(IconSize::XSmall))
+                                    .tooltip(Tooltip::text("Your AI makes the changes the team asked for"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.fix_from_review(run.clone(), window, cx))),
+                            )
+                        })
+                        // Accepted: send its files to the team.
+                        .when(own && in_session && !accepted.is_empty() && changes.is_empty() && !run.files.is_empty(), |this| {
+                            let files = run.files.clone();
+                            this.child(
+                                Button::new(id("sync"), "Sync files")
+                                    .label_size(LabelSize::XSmall)
+                                    .start_icon(Icon::new(IconName::ArrowCircle).size(IconSize::XSmall))
+                                    .tooltip(Tooltip::text("Send the accepted run's files to everyone in the session"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.sync_files_from_disk(files.clone(), window, cx))),
+                            )
                         }),
                 )
                 // Why it was sent back, so the owner (and their next agent) know.
@@ -8166,12 +8692,60 @@ impl BlueprintPanel {
                     }))
                 })
         });
+        let total_tokens: u64 = self.agent_runs.iter().filter_map(|run| run.tokens).sum();
         Some(
             v_flex()
                 .w_full()
                 .gap_1p5()
-                .child(Label::new("Agent runs").color(Color::Muted).size(LabelSize::Small))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Label::new("Agent runs").color(Color::Muted).size(LabelSize::Small))
+                        .when(total_tokens > 0, |this| {
+                            this.child(Label::new(format!("· {}", format_tokens(total_tokens))).color(Color::Muted).size(LabelSize::XSmall))
+                        }),
+                )
                 .children(cards)
+                .into_any_element(),
+        )
+    }
+
+    /// The team's pinned decisions, which every agent follows.
+    fn render_decisions(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.decisions.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(Label::new("Decisions").color(Color::Muted).size(LabelSize::Small))
+                .children(self.decisions.iter().map(|decision| {
+                    let id = decision.id;
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .items_start()
+                        .child(Icon::new(IconName::Pin).size(IconSize::XSmall).color(Color::Accent))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(gpui::px(0.))
+                                .child(Label::new(decision.text.clone()).size(LabelSize::Small))
+                                .child(
+                                    Label::new(format!("pinned by {}", self.display_name(&decision.pinned_by)))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                        .child(
+                            IconButton::new(SharedString::from(format!("blueprint_unpin_{id}")), IconName::Close)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::text("Unpin"))
+                                .on_click(cx.listener(move |panel, _, _, cx| panel.unpin_decision(id, cx))),
+                        )
+                }))
                 .into_any_element(),
         )
     }
@@ -8497,6 +9071,7 @@ impl BlueprintPanel {
                             )
                     }))
             })
+            .children(self.render_decisions(cx))
             .children(self.render_agent_runs(cx))
             .children(self.render_loose_agent_steps(cx))
             .when(
@@ -9241,7 +9816,8 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
 // else in the request.
 const AGENT_TOOL_OUTPUT_LIMIT: usize = 20_000;
 const AGENT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-const AGENT_MAX_TURNS: usize = 12;
+// Real building work (read, write, test, fix) needs room; 12 ran out in testing.
+const AGENT_MAX_TURNS: usize = 40;
 
 struct AgentToolResult {
     output: String,
@@ -10171,6 +10747,26 @@ where
     .await
 }
 
+/// Team memory most relevant to `query`, from the session server. Empty on
+/// any failure: memory is a help, never a reason for a request to fail.
+async fn search_team_memory(cx: &gpui::AsyncApp, token: String, session_id: String, query: String) -> Vec<MemoryHit> {
+    let query: String = query.chars().take(400).collect();
+    Tokio::spawn_result(cx, async move {
+        let url = format!("{}/sessions/{session_id}/memory", blueprint_http_base_url());
+        let response = reqwest::Client::new()
+            .get(url)
+            .bearer_auth(token)
+            .query(&[("q", query.as_str()), ("limit", "5")])
+            .timeout(std::time::Duration::from_secs(4))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json::<Vec<MemoryHit>>().await?)
+    })
+    .await
+    .unwrap_or_default()
+}
+
 struct AuthResult {
     token: String,
     user_id: String,
@@ -10714,6 +11310,39 @@ mod tests {
         assert!(!rule(false, TERMINAL_AGENT, I_MODE_AGENT), "terminal runs are the person's own");
         assert!(!rule(false, &left, AGENT_PANEL_AGENT), "threads in the same panel still see each other");
         assert!(!rule(true, &left, I_MODE_AGENT));
+    }
+
+    #[test]
+    fn billing_errors_are_explained_and_others_left_alone() {
+        assert!(out_of_credit_text("Your credit balance is too low to access the Anthropic API.").is_some());
+        assert!(out_of_credit_text("Error code 429: insufficient_quota").is_some());
+        assert!(out_of_credit_text("connection reset by peer").is_none());
+    }
+
+    #[test]
+    fn token_counts_read_naturally() {
+        assert_eq!(format_tokens(950), "950 tokens");
+        assert_eq!(format_tokens(12_340), "12.3k tokens");
+        assert_eq!(format_tokens(2_500_000), "2.5M tokens");
+    }
+
+    #[test]
+    fn always_run_covers_a_command_start_but_never_a_chain() {
+        assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest discover -s tests").as_deref(), Some("python3 -m unittest"));
+        assert_eq!(BlueprintPanel::command_prefix("ls"), Some("ls".to_string()));
+        assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest && rm -rf build"), None);
+        assert_eq!(BlueprintPanel::command_prefix("cat x | sh"), None);
+    }
+
+    #[test]
+    fn plan_mode_can_only_read() {
+        let names: Vec<String> = agent_tool_definitions()
+            .into_iter()
+            .filter(|tool| PLAN_MODE_TOOLS.contains(&tool.name.as_str()))
+            .map(|tool| tool.name)
+            .collect();
+        assert!(names.contains(&"read_file".to_string()));
+        assert!(!names.iter().any(|name| ["create_file", "edit_file", "run_command"].contains(&name.as_str())));
     }
 
     #[test]

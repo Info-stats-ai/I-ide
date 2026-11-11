@@ -11928,9 +11928,10 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let callout = match self.thread_error.as_ref()? {
-            ThreadError::Other { message, .. } => {
-                self.render_any_thread_error(message.clone(), window, cx)
-            }
+            ThreadError::Other { message, .. } => match out_of_credit_message(message) {
+                Some(friendly) => self.render_error_callout("Out of AI credit", friendly, true, false, cx),
+                None => self.render_any_thread_error(message.clone(), window, cx),
+            },
             ThreadError::Refusal => self.render_refusal_error(cx),
             ThreadError::DataRetentionConsentRequired => {
                 self.render_data_retention_consent_error(cx)
@@ -11995,9 +11996,10 @@ impl ThreadView {
 
                 self.render_error_callout("Permission Denied", message, false, false, cx)
             }
-            ThreadError::ProviderRejection { message } => {
-                self.render_error_callout("Request Failed", message.clone(), true, false, cx)
-            }
+            ThreadError::ProviderRejection { message } => match out_of_credit_message(message) {
+                Some(friendly) => self.render_error_callout("Out of AI credit", friendly, true, false, cx),
+                None => self.render_error_callout("Request Failed", message.clone(), true, false, cx),
+            },
             ThreadError::MaxOutputTokens => self.render_error_callout(
                 "Output Limit Reached",
                 "The model stopped because it reached its maximum output length. \
@@ -14949,4 +14951,20 @@ pub(crate) fn reset_fast_mode_warnings(cx: &mut App) {
             .log_err();
     })
     .detach();
+}
+
+
+/// Billing errors from AI providers, said plainly: what happened and what to
+/// do, instead of the provider's raw text.
+fn out_of_credit_message(message: &str) -> Option<SharedString> {
+    let lowered = message.to_lowercase();
+    let is_billing = ["credit balance", "insufficient_quota", "exceeded your current quota", "billing", "payment required"]
+        .iter()
+        .any(|needle| lowered.contains(needle));
+    is_billing.then(|| {
+        "Your AI provider account is out of credit, so this request didn't run. Add credit on the provider's \
+         billing page (for Anthropic: console.anthropic.com → Plans & Billing), or pick another model below, \
+         then select Retry."
+            .into()
+    })
 }

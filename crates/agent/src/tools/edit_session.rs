@@ -596,8 +596,9 @@ impl EditPipeline {
                         action_log::file_claims::find_conflict(cx, &path, &symbols, agent)
                     }) {
                         return Err(format!(
-                            "{path}: {} Don't change that code. Edit other functions, or tell your user \
-                             it's taken and ask whether to wait.",
+                            "{path}: {} Don't change that code yet, and don't run sleep or wait commands to \
+                             check: work on other parts first. Your live update will say when it frees up; then \
+                             try this edit again. If there's nothing else to do, tell your user it's taken.",
                             format!("{} is being changed right now by {}.", symbols.join(", "), conflict.describe())
                         ));
                     }
@@ -737,8 +738,9 @@ impl EditSession {
                 EditSessionMode::Edit => action_log::file_claims::whole_file_conflict(cx, &relative_path, agent),
             }) {
                 return Err(format!(
-                    "{relative_path} is being edited right now by {holder}. Don't change it: work on other files, \
-                     or tell your user it's taken and ask whether to wait."
+                    "{relative_path} is being edited right now by {holder}. Don't change it yet, and don't run \
+                     sleep or wait commands to check: work on other files first. Your live update will say when \
+                     it frees up. If there's nothing else to do, tell your user it's taken."
                 ));
             }
             // Checked before claiming, since claiming replaces the other

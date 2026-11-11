@@ -2940,7 +2940,11 @@ impl Thread {
                                 Some(Message::Agent(message)) => message.to_markdown(),
                                 _ => String::new(),
                             };
-                            record(cx, &thread, Kind::Done, answer);
+                            let tokens = this
+                                .last_user_message_id()
+                                .and_then(|id| this.request_token_usage.get(&id))
+                                .map(|usage| usage.total_tokens());
+                            action_log::partner_activity::record_with_tokens(cx, &thread, Kind::Done, answer, tokens);
                         }
                         Err(error) => record(cx, &thread, Kind::Failed, format!("{error:#}")),
                     }

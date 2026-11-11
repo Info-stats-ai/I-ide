@@ -1049,14 +1049,17 @@ scratch = { path = "tooling/corgi/patches/scratch" }
 split-debuginfo = "unpacked"
 incremental = true
 codegen-units = 16
-debug = "limited"
+# File and line numbers for backtraces, without full variable info: roughly
+# halves target/ and speeds up linking. Use `--profile dbg` for full debugging.
+debug = "line-tables-only"
 
 # mirror configuration for crates compiled for the build platform
 # (without this cargo will compile ~400 crates twice)
 [profile.dev.build-override]
 codegen-units = 16
 split-debuginfo = "unpacked"
-debug = "limited"
+# Build scripts and proc macros don't need debug info.
+debug = false
 
 # "debug" is a reserved profile name.
 [profile.dbg]

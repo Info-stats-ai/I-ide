@@ -24,6 +24,8 @@ pub enum Kind {
     Failed,
     /// The user stopped the turn.
     Stopped,
+    /// The thread is waiting for the user to approve something (`text`).
+    Waiting,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub struct Activity {
     pub thread: String,
     pub kind: Kind,
     pub text: String,
+    /// For a finished turn, the tokens it used, when known.
+    pub tokens: Option<u64>,
     /// Increases with every entry, so a reader can ask for what's new.
     pub seq: u64,
 }
@@ -52,14 +56,19 @@ pub fn on_record(cx: &mut App, listener: impl Fn(&mut App) + 'static) {
 impl Global for PartnerActivity {}
 
 pub fn record(cx: &mut App, thread: &str, kind: Kind, text: String) {
+    record_with_tokens(cx, thread, kind, text, None);
+}
+
+/// Like `record`, for a finished turn whose token use is known.
+pub fn record_with_tokens(cx: &mut App, thread: &str, kind: Kind, text: String, tokens: Option<u64>) {
     let text: String = text.trim().chars().take(1_500).collect();
-    if text.is_empty() && matches!(kind, Kind::Task | Kind::Action) {
+    if text.is_empty() && matches!(kind, Kind::Task | Kind::Action | Kind::Waiting) {
         return;
     }
     let log = cx.default_global::<PartnerActivity>();
     log.next_seq += 1;
     let seq = log.next_seq;
-    log.entries.push_back(Activity { thread: thread.to_string(), kind, text, seq });
+    log.entries.push_back(Activity { thread: thread.to_string(), kind, text, tokens, seq });
     while log.entries.len() > KEEP {
         log.entries.pop_front();
     }
