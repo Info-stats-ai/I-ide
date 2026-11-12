@@ -1,8 +1,6 @@
 mod crdt_wire;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -93,7 +91,7 @@ Ask for questions and explanations (changes nothing), Plan for designing or brea
 Be specific to this project; never pad. Under 900 words.\n\n\
 Participants (id — name): {participants}";
 
-actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode, LogOut]);
+actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode, LogOut, ToggleTeamActivity]);
 
 /// Mirrors `self.auth`'s logged-in/out status outside the panel entity, so
 /// UI that exists independent of the panel (the title bar's sign-in slot)
@@ -457,51 +455,17 @@ fn describe_terminal_run(command: &str, success: bool, last_lines: &[String]) ->
     text
 }
 
-/// The two lines in the panel that can be dragged: under the session box at
-/// the top, and above the message box at the bottom.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PanelEdge {
-    Header,
-    Composer,
-}
+/// How long a passing notice stays above the message box.
+const TOAST_DURATION: std::time::Duration = std::time::Duration::from_secs(6);
 
-impl PanelEdge {
-    fn height_key(self) -> &'static str {
-        match self {
-            PanelEdge::Header => "blueprint_header_height",
-            PanelEdge::Composer => "blueprint_composer_height",
-        }
-    }
-}
-
-/// What is being dragged while a panel edge moves.
-#[derive(Clone)]
-struct DraggedPanelEdge(PanelEdge);
-
-impl Render for DraggedPanelEdge {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        gpui::Empty
-    }
-}
-
-/// Where a drag started, so the box follows the pointer exactly.
-#[derive(Clone, Copy)]
-struct ResizeDrag {
-    edge: PanelEdge,
-    start_y: f32,
-    start_height: f32,
-}
-
-/// Smallest sizes a drag can make: one line of text, one row of the header.
-const COMPOSER_MIN_HEIGHT: f32 = 44.;
-const HEADER_MIN_HEIGHT: f32 = 36.;
-/// The session box is as tall as what it holds, up to this, until dragged.
+/// The box at the top (join requests, shared apps) is as tall as what it
+/// holds, up to this.
 const HEADER_DEFAULT_MAX: f32 = 280.;
 
-/// Height of a dragged box, rounded to whole pixels and kept in range.
-fn clamp_box_height(height: f32, min: f32, room: f32) -> f32 {
-    height.round().clamp(min, room.max(min))
-}
+/// The message box grows with what's typed between these, as the Agent
+/// panel's does; the expand button makes it fill most of the panel.
+const COMPOSER_MIN_LINES: usize = 4;
+const COMPOSER_MAX_LINES: usize = 8;
 
 /// How a line from I-IDE itself (not a person) reads in the chat: each kind
 /// has its own icon and color, so a glance tells "setting changed" from
@@ -514,7 +478,6 @@ enum NoticeTone {
     Progress,
     NeedsYou,
     Problem,
-    Welcome,
 }
 
 impl NoticeTone {
@@ -547,7 +510,6 @@ impl NoticeTone {
             NoticeTone::Progress => (IconName::ArrowCircle, Color::Muted, Color::Muted),
             NoticeTone::NeedsYou => (IconName::Warning, Color::Warning, Color::Default),
             NoticeTone::Problem => (IconName::XCircle, Color::Error, Color::Default),
-            NoticeTone::Welcome => (IconName::Sparkle, Color::Accent, Color::Default),
         }
     }
 }
@@ -607,16 +569,6 @@ impl AcceptMode {
     fn from_key(key: &str) -> Option<Self> {
         [AcceptMode::Automatic, AcceptMode::Review].into_iter().find(|mode| mode.key() == key)
     }
-}
-
-/// A size the person dragged a box to earlier, if any.
-fn read_box_height(edge: PanelEdge, cx: &App) -> Option<f32> {
-    db::kvp::KeyValueStore::global(cx)
-        .read_kvp(edge.height_key())
-        .log_err()
-        .flatten()
-        .and_then(|value| value.parse::<f32>().ok())
-        .filter(|height| height.is_finite() && *height > 0.)
 }
 
 fn share_mode_key(user_id: &str) -> String {
@@ -784,6 +736,16 @@ fn open_panel_at_form(workspace: &mut Workspace, form: SessionForm, window: &mut
 }
 
 pub fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+        workspace.register_action(|workspace, _: &ToggleTeamActivity, window, cx| {
+            if workspace.toggle_panel_focus::<TeamActivityPanel>(window, cx)
+                && let Some(panel) = workspace.panel::<BlueprintPanel>(cx)
+            {
+                panel.update(cx, |panel, cx| panel.refresh_weekly(window, cx));
+            }
+        });
+    })
+    .detach();
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         // Someone who turned I-mode on expects the panel back after a
         // restart; solo setups keep the stock layout until it's asked for.
@@ -1501,11 +1463,25 @@ impl ChatMode {
                  changed, say in one line that Agent mode will do it (or Plan mode to design it first)."
             }
             ChatMode::Plan => {
-                "You are helping this software team plan their work. First read the code the plan \
-                 touches with your read-only tools, then propose or refine a concrete plan as a short \
-                 numbered list: what changes, in which files and functions, in what order, and how to \
-                 test it. Be concise. You can't change files in this mode; the user approves the plan \
-                 with Approve & run."
+                "You are in Plan mode, planning a change with the user before anything is built. \
+                 You can't change files in this mode.\n\n\
+                 1. Research first: read the code the request touches with your read-only tools, \
+                 and use the team context you're given (spec, owners, decisions, teammates' work).\n\
+                 2. If something important is unclear, ask up to 3 short clarifying questions and \
+                 stop there, without a plan. Write each question on its own line starting with \
+                 `Question:`, followed by 2 to 4 likely answers, each on a line starting with `- `.\n\
+                 3. Once you know enough (or the user says to go ahead), write the plan in this \
+                 shape and nothing else:\n\
+                 # Plan: <short title>\n\
+                 ## Goal\n<one or two sentences>\n\
+                 ## Steps\n1. <what changes> (`file`, `function`) [owner: <name>]\n\
+                 ## Tests\n- <how to check it works>\n\
+                 ## Risks\n- <what could go wrong>\n\
+                 In a team session, give every step an owner: whoever the spec or the team chat \
+                 says owns that part, otherwise whoever is best placed among the people present; \
+                 use \"me\" for the user you're working for. Without a team, leave owners out. \
+                 Keep the whole plan short. The user can edit it, then presses Build to have it \
+                 carried out."
             }
             ChatMode::Agent => {
                 "You are an AI coding agent for a software team. You have tools to create files, \
@@ -1526,6 +1502,65 @@ impl ChatMode {
         }
     }
 }
+
+/// What a Plan mode reply asks for: clarifying questions with likely answers,
+/// and whether it is a finished plan.
+#[derive(Debug, Default, PartialEq)]
+struct PlanReply {
+    questions: Vec<(String, Vec<String>)>,
+    is_plan: bool,
+}
+
+fn parse_plan_reply(text: &str) -> PlanReply {
+    let mut reply = PlanReply::default();
+    for line in text.lines() {
+        let line = line.trim();
+        let bare = line.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '*' || c == ' ');
+        if line.starts_with("# Plan") {
+            reply.is_plan = true;
+        } else if let Some(question) = bare.strip_prefix("Question:") {
+            let question = question.trim().trim_matches('*').trim();
+            if !question.is_empty() {
+                reply.questions.push((question.to_string(), Vec::new()));
+            }
+        } else if let Some(option) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            if let Some((_, options)) = reply.questions.last_mut()
+                && options.len() < 4
+            {
+                options.push(option.trim().to_string());
+            }
+        } else if line.is_empty() {
+            continue;
+        } else if reply.questions.last().is_some_and(|(_, options)| !options.is_empty()) {
+            // Text after a question's answers ends that question.
+            reply.questions.push((String::new(), Vec::new()));
+        }
+    }
+    reply.questions.retain(|(question, options)| !question.is_empty() && !options.is_empty());
+    if reply.is_plan {
+        reply.questions.clear();
+    }
+    reply
+}
+
+/// The words a Plan reply says before its first question.
+fn plan_reply_intro(text: &str) -> String {
+    text.lines()
+        .take_while(|line| {
+            let bare = line
+                .trim()
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '*' || c == ' ');
+            !bare.starts_with("Question:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .replace("**", "")
+}
+
+/// Where Edit plan puts the plan so it can be changed in the editor. The
+/// folder is never sent to the team.
+const PLAN_FILE: &str = ".i-ide/plan.md";
 
 /// A file open in a tab that's joined the shared CRDT buffer, auto-synced on
 /// every edit. `buffer` is the safe mirror (constructed from the
@@ -1730,14 +1765,8 @@ pub struct BlueprintPanel {
     accept_mode: Option<AcceptMode>,
     // Whether AI & sharing shows each AI's live update (long; hidden at first).
     show_brief_preview: bool,
-    // Heights set by dragging the panel's lines; `None` sizes to the content.
-    composer_height: Option<f32>,
-    header_height: Option<f32>,
-    resize_drag: Option<ResizeDrag>,
-    save_height_task: Option<Task<()>>,
-    // Where the message box and session box were last drawn.
-    composer_box: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
-    header_box: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+    // The message box fills most of the panel (the expand button).
+    composer_expanded: bool,
     // Project files saved since the last share, sent together after a pause.
     saved_since_share: HashSet<String>,
     save_share_task: Option<Task<()>>,
@@ -1786,7 +1815,6 @@ pub struct BlueprintPanel {
     // The teammate's run this person is sending back, while they write why.
     sending_back: Option<(String, String)>,
     send_back_editor: Entity<Editor>,
-    session_tab: SessionTab,
     session_form: Option<SessionForm>,
     session_menu_handle: PopoverMenuHandle<ContextMenu>,
     reconnect_attempts: u32,
@@ -1794,6 +1822,12 @@ pub struct BlueprintPanel {
     // In a session, whether the composer talks to this user's AI (every
     // message is still shared with the team) or only to the team.
     send_to_ai: bool,
+    // The passing line above the message box (see `show_toast`).
+    toast: Option<(NoticeTone, SharedString)>,
+    toast_seq: usize,
+    toast_task: Option<Task<()>>,
+    // The plan file opened with Edit plan; Build and Share read it.
+    edited_plan: Option<std::path::PathBuf>,
     planning_error: Option<String>,
     // Agent-panel edits already offered for syncing, so each is offered once.
     reminded_agent_paths: HashSet<String>,
@@ -1890,12 +1924,6 @@ struct TeamPreview {
     token: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SessionTab {
-    Chat,
-    Tasks,
-    Team,
-}
 
 struct ChangeReview {
     editor: WeakEntity<Editor>,
@@ -1908,7 +1936,13 @@ impl BlueprintPanel {
         mut cx: AsyncWindowContext,
     ) -> anyhow::Result<Entity<Self>> {
         workspace.update_in(&mut cx, |workspace, window, cx| {
-            Self::new(workspace, window, cx)
+            let panel = Self::new(workspace, window, cx);
+            // Team activity reads the same session, beside the files.
+            if workspace.panel::<TeamActivityPanel>(cx).is_none() {
+                let activity = cx.new(|cx| TeamActivityPanel::new(panel.clone(), cx));
+                workspace.add_panel(activity, window, cx);
+            }
+            panel
         })
     }
 
@@ -1975,16 +2009,8 @@ impl BlueprintPanel {
                 editor
             });
 
-            let composer_height = read_box_height(PanelEdge::Composer, cx);
             let chat_input_editor = cx.new(|cx| {
-                let mut editor = Editor::auto_height(1, 5, window, cx);
-                if composer_height.is_some() {
-                    editor.set_mode(EditorMode::Full {
-                        scale_ui_elements_with_buffer_font_size: false,
-                        show_active_line_background: false,
-                        sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-                    });
-                }
+                let mut editor = Editor::auto_height(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES, window, cx);
                 editor.set_placeholder_text("Ask the AI, or tell it what to build…", window, cx);
                 editor
             });
@@ -2137,12 +2163,7 @@ impl BlueprintPanel {
                 share_mode: None,
                 accept_mode: None,
                 show_brief_preview: false,
-                composer_height,
-                header_height: read_box_height(PanelEdge::Header, cx),
-                resize_drag: None,
-                save_height_task: None,
-                composer_box: Rc::default(),
-                header_box: Rc::default(),
+                composer_expanded: false,
                 saved_since_share: HashSet::default(),
                 save_share_task: None,
                 _save_watch: None,
@@ -2170,12 +2191,15 @@ impl BlueprintPanel {
                 partner_memory: Vec::new(),
                 brief_sections_off: HashSet::new(),
                 partner_last: None,
-                session_tab: SessionTab::Chat,
                 session_form: None,
                 session_menu_handle: PopoverMenuHandle::default(),
                 reconnect_attempts: 0,
                 rejoining: false,
                 send_to_ai: false,
+                toast: None,
+                toast_seq: 0,
+                toast_task: None,
+                edited_plan: None,
                 planning_error: None,
                 reminded_agent_paths: HashSet::default(),
                 expanded_tasks: HashSet::default(),
@@ -2275,6 +2299,11 @@ impl BlueprintPanel {
     }
 
     fn push_notice(&mut self, tone: NoticeTone, text: SharedString, cx: &mut Context<Self>) {
+        // A changed setting matters now, not later: it passes by.
+        if tone == NoticeTone::Setting {
+            self.show_toast(tone, text, cx);
+            return;
+        }
         self.push_conversation(ConversationEntry::Notice { tone, text }, cx);
     }
 
@@ -2767,15 +2796,94 @@ impl BlueprintPanel {
         .detach();
     }
 
-    /// Plan mode's plan, approved: run it in Agent mode.
-    fn approve_plan(&mut self, plan: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.chat_mode = ChatMode::Agent;
-        self.push_system_message("Running the approved plan in Agent mode.".into(), cx);
+    /// Build: carry out the plan in Agent mode, using the edited copy if the
+    /// person opened it with Edit plan. In a team, only their own steps.
+    fn build_plan(&mut self, plan: String, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = self
+            .edited_plan
+            .take()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(plan);
+        self.set_compose_mode(Some(ChatMode::Agent), window, cx);
+        self.show_toast(NoticeTone::Progress, "Building the plan in Agent mode…".into(), cx);
+        let scope = if self.connection == ConnectionState::Connected {
+            " Do only the steps whose owner is me (or that have no owner); teammates do theirs."
+        } else {
+            ""
+        };
         self.ask_ai(
-            format!("Carry out this plan, which the user approved. Stick to it; if something in it turns out wrong, say so instead of improvising.\n\n{plan}"),
+            format!(
+                "Carry out this plan, which the user approved.{scope} Stick to it; if something in it turns out wrong, say so instead of improvising. Run the tests at the end.\n\n{plan}"
+            ),
             window,
             cx,
         );
+    }
+
+    /// Edit plan: open the plan as a Markdown file the person can change
+    /// before pressing Build.
+    fn edit_plan(&mut self, plan: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, root)) = self.project_root(cx) else {
+            self.push_system_message("Open a project folder to edit the plan.".into(), cx);
+            return;
+        };
+        let path = root.join(PLAN_FILE);
+        if let Some(folder) = path.parent()
+            && std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&path, &plan)).is_err()
+        {
+            self.push_system_message("Couldn't write the plan file.".into(), cx);
+            return;
+        }
+        self.edited_plan = Some(path.clone());
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_abs_path(path, workspace::OpenOptions::default(), window, cx)
+                    .detach_and_log_err(cx);
+            })
+            .ok();
+        self.show_toast(NoticeTone::Info, "Edit the plan, then press Build.".into(), cx);
+    }
+
+    /// Share with team: the plan goes to the team chat, and its steps become
+    /// the team's tasks with the owners it names.
+    fn share_plan(&mut self, plan: String, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = self
+            .edited_plan
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(plan);
+        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
+            return;
+        };
+        self.send_wire_message(
+            BlueprintMessage::Chat {
+                sender: user_id.clone(),
+                text: mask_private_mentions(&plan, &self.private_paths),
+                author: None,
+                id: None,
+                local_agent: false,
+            },
+            cx,
+        );
+        if self.may_lead() {
+            self.assign_tasks(cx);
+            self.show_toast(NoticeTone::Progress, "Shared. Turning the steps into tasks…".into(), cx);
+        } else {
+            self.show_toast(NoticeTone::Info, "Shared with the team. The session lead turns it into tasks.".into(), cx);
+        }
+        let _ = window;
+    }
+
+    /// A clarifying question answered by clicking one of its answers.
+    fn answer_plan_question(&mut self, question: String, answer: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_compose_mode(Some(ChatMode::Plan), window, cx);
+        self.chat_input_editor.update(cx, |editor, cx| {
+            editor.set_text(format!("{question} {answer}"), window, cx);
+        });
+        self.send_chat(window, cx);
     }
 
     /// A run the team sent back: do what the reviewers asked.
@@ -3722,7 +3830,6 @@ impl BlueprintPanel {
         self.sending_back = None;
         self.terminal_watch.clear();
         self.terminal_baseline_taken = false;
-        self.session_tab = SessionTab::Chat;
         self.session_form = None;
         collab_sync_indicator::clear_file_editors(cx);
         cx.refresh_windows();
@@ -4235,7 +4342,9 @@ impl BlueprintPanel {
         }
 
         self.connection = ConnectionState::Connecting;
-        self.set_send_to_ai(self.send_to_ai, window, cx);
+        // A session starts on Team: messages go to people until you pick
+        // your AI in the mode menu.
+        self.set_compose_mode(None, window, cx);
         // No separate "Connecting…" line — `create_session`/`join_session`
         // already posted a starting message, and the "Connected to session
         // X." message below lands within moments; a third line in between
@@ -4300,6 +4409,9 @@ impl BlueprintPanel {
         }
         self.chat_input_editor
             .update(cx, |editor, cx| editor.clear(window, cx));
+        if self.composer_expanded {
+            self.set_composer_expanded(false, window, cx);
+        }
         let agent_prompt = agent_mention_prompt(&text);
         let (wants_ai, prompt) = match &agent_prompt {
             Some(prompt) => (true, prompt.clone()),
@@ -4334,9 +4446,9 @@ impl BlueprintPanel {
         if agent_prompt.is_some() && !self.send_to_ai {
             // Tagging the agent once keeps the conversation with your AI going.
             self.set_send_to_ai(true, window, cx);
-            self.push_system_message(
-                "Your AI is handling this and your next messages. Switch \"Send to\" back to Team to talk to people only."
-                    .into(),
+            self.show_toast(
+                NoticeTone::Info,
+                "Your AI has this and your next messages. Pick Team below to talk to people only.".into(),
                 cx,
             );
         }
@@ -4356,14 +4468,73 @@ impl BlueprintPanel {
     }
 
     fn set_send_to_ai(&mut self, send_to_ai: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_to_ai = send_to_ai;
-        let placeholder = if send_to_ai {
-            "Ask your AI, or tell it what to build…"
-        } else {
-            "Message the team…"
+        let mode = send_to_ai.then_some(self.chat_mode);
+        self.set_compose_mode(mode, window, cx);
+    }
+
+    /// Who the message box talks to: `None` is the team (people only, no
+    /// AI); otherwise your AI in Ask, Plan or Agent mode.
+    fn set_compose_mode(&mut self, mode: Option<ChatMode>, window: &mut Window, cx: &mut Context<Self>) {
+        let in_session = self.connection != ConnectionState::Disconnected;
+        // Outside a session there's no team to talk to.
+        let mode = if in_session { mode } else { Some(mode.unwrap_or(self.chat_mode)) };
+        self.send_to_ai = mode.is_some();
+        if let Some(mode) = mode {
+            self.chat_mode = mode;
+        }
+        let placeholder = match mode {
+            None => "Message the team…",
+            Some(ChatMode::Ask) => "Ask your AI about the code…",
+            Some(ChatMode::Plan) => "What should we plan? Your AI reads the code and asks first…",
+            Some(ChatMode::Agent) => "Tell your AI what to build or change…",
         };
         self.chat_input_editor
             .update(cx, |editor, cx| editor.set_placeholder_text(placeholder, window, cx));
+        cx.notify();
+    }
+
+    /// The modes in order, as Shift+Tab moves through them.
+    fn compose_modes(&self) -> Vec<Option<ChatMode>> {
+        let mut modes = Vec::new();
+        if self.connection != ConnectionState::Disconnected {
+            modes.push(None);
+        }
+        modes.extend([Some(ChatMode::Ask), Some(ChatMode::Plan), Some(ChatMode::Agent)]);
+        modes
+    }
+
+    fn current_compose_mode(&self) -> Option<ChatMode> {
+        let in_session = self.connection != ConnectionState::Disconnected;
+        (!in_session || self.send_to_ai).then_some(self.chat_mode)
+    }
+
+    fn cycle_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let modes = self.compose_modes();
+        let current = self.current_compose_mode();
+        let next = modes
+            .iter()
+            .position(|mode| *mode == current)
+            .map_or(0, |ix| (ix + 1) % modes.len());
+        self.set_compose_mode(modes[next], window, cx);
+    }
+
+    /// A short line above the message box that goes away by itself: settings
+    /// changed, someone joined. The chat keeps only what matters later.
+    fn show_toast(&mut self, tone: NoticeTone, text: SharedString, cx: &mut Context<Self>) {
+        self.toast_seq += 1;
+        let seq = self.toast_seq;
+        self.toast = Some((tone, text));
+        self.toast_task = Some(cx.spawn(async move |panel, cx| {
+            cx.background_executor().timer(TOAST_DURATION).await;
+            panel
+                .update(cx, |panel, cx| {
+                    if panel.toast_seq == seq {
+                        panel.toast = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+        }));
         cx.notify();
     }
 
@@ -4540,7 +4711,11 @@ impl BlueprintPanel {
     /// The person's slot in `REMOTE_CURSOR_COLORS`, which their in-editor
     /// line highlight uses, so it matches their name color everywhere else.
     fn participant_slot(&self, user_id: &str) -> usize {
-        self.participant_index(user_id) as usize % REMOTE_CURSOR_COLORS.len()
+        // Neighbouring palette colors look alike (two oranges), so people are
+        // spread across it: the first few in a session get clearly different
+        // colors.
+        const SPREAD: [usize; 7] = [2, 5, 1, 4, 0, 3, 6];
+        SPREAD[self.participant_index(user_id) as usize % SPREAD.len()]
     }
 
     /// Solid, readable color for someone's name, chips and dots.
@@ -5191,6 +5366,13 @@ impl BlueprintPanel {
     }
 
     fn note_presence_change(&mut self, user_id: String, joined: bool, cx: &mut Context<Self>) {
+        let name = self.display_name(&user_id);
+        let text = if joined { format!("{name} joined") } else { format!("{name} left") };
+        self.show_toast(NoticeTone::Info, text.into(), cx);
+    }
+
+    #[allow(dead_code)]
+    fn note_presence_change_in_chat(&mut self, user_id: String, joined: bool, cx: &mut Context<Self>) {
         let Some(ConversationEntry::Presence {
             joined: joined_ids,
             left: left_ids,
@@ -7150,7 +7332,7 @@ impl BlueprintPanel {
                             db::write_and_log(cx, move || async move {
                                 kvp.write_kvp(SHARING_INTRO_KEY.to_string(), "true".to_string()).await
                             });
-                            self.push_notice(NoticeTone::Welcome, "Welcome! Choose how files move, below.".into(), cx);
+                            // The "How should files move" card says it all.
                         }
                     }
                     self.last_sent_claims.clear();
@@ -7225,7 +7407,7 @@ impl BlueprintPanel {
                     } else {
                         format!("You joined {session_name}")
                     };
-                    self.push_system_message(message.into(), cx);
+                    self.show_toast(NoticeTone::Info, message.into(), cx);
                     self.send_wire_message(BlueprintMessage::FilesRequest, cx);
                 }
                 ServerNotice::SessionFiles { files, truncated } => {
@@ -7963,24 +8145,21 @@ impl BlueprintPanel {
                 } else {
                     colors.element_background
                 };
+                let _ = bubble_background;
+                let group = SharedString::from(format!("blueprint_message_{index}"));
                 v_flex()
                     .id(id)
                     .w_full()
-                    .px_2()
-                    .when(is_own_message, |this| this.items_end())
+                    .px_1()
                     .child(
                         v_flex()
-                            .max_w_full()
+                            .group(group.clone())
+                            .w_full()
                             .gap_0p5()
                             .px_2()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(bubble_background)
-                            .border_1()
-                            .border_color(colors.border_variant)
-                            // Their color, softly, around their messages.
-                            .when_some(person, |this, color| this.border_color(color.opacity(0.45)))
-                            .when(is_agent, |this| this.border_color(colors.text_accent.opacity(0.45)))
+                            .py_1()
+                            .rounded_sm()
+                            .hover(|style| style.bg(colors.ghost_element_hover))
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -7999,6 +8178,7 @@ impl BlueprintPanel {
                                     .child(
                                         h_flex()
                                             .gap_0p5()
+                                            .visible_on_hover(group.clone())
                                             .when(self.connection == ConnectionState::Connected, |this| {
                                                 let pin_text = text.to_string();
                                                 this.child(
@@ -8015,24 +8195,24 @@ impl BlueprintPanel {
                                             )),
                                     ),
                             )
-                            .child(
-                                div().text_sm().child(MarkdownElement::new(
-                                    markdown.clone(),
-                                    MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                )),
-                            )
+                            .map(|this| {
+                                // Clarifying questions read as questions with
+                                // answers to pick, not as a bullet list.
+                                let asks = sender == "AI (Plan)" && !parse_plan_reply(text).questions.is_empty();
+                                if asks {
+                                    let intro = plan_reply_intro(text);
+                                    this.when(!intro.is_empty(), |this| {
+                                        this.child(Label::new(intro).size(LabelSize::Small))
+                                    })
+                                } else {
+                                    this.child(div().text_sm().child(MarkdownElement::new(
+                                        markdown.clone(),
+                                        MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                                    )))
+                                }
+                            })
                             .when(sender == "AI (Plan)", |this| {
-                                let plan = text.to_string();
-                                this.child(
-                                    h_flex().pt_1().child(
-                                        Button::new(SharedString::from(format!("blueprint_approve_plan_{index}")), "Approve & run")
-                                            .label_size(LabelSize::Small)
-                                            .style(ButtonStyle::Filled)
-                                            .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::XSmall))
-                                            .tooltip(Tooltip::text("Your AI carries out this plan in Agent mode"))
-                                            .on_click(cx.listener(move |panel, _, window, cx| panel.approve_plan(plan.clone(), window, cx))),
-                                    ),
-                                )
+                                this.child(self.render_plan_actions(index, text, cx))
                             }),
                     )
                     .into_any_element()
@@ -8092,7 +8272,7 @@ impl BlueprintPanel {
                     })
                     .child(self.render_conversation_list(window, cx)),
             )
-            .child(self.render_chat_composer(cx))
+            .child(self.render_chat_composer(window, cx))
     }
 
     /// renders while logged out — no session/blueprint/chat UI is reachable
@@ -8193,6 +8373,8 @@ impl BlueprintPanel {
         let agent_listens = self.agent_listens;
         let invite_token = self.invite_token.clone();
         let ais_together = self.ais_together;
+        let peer_count = self.peer_count.max(1);
+        let open_tasks = self.task_board.tasks.iter().filter(|task| task.status != "done").count();
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
@@ -8231,6 +8413,18 @@ impl BlueprintPanel {
                     match connection {
                         ConnectionState::Connected => {
                             menu = menu
+                                .item(
+                                    ui::ContextMenuEntry::new(if open_tasks > 0 {
+                                        format!("Team activity ({peer_count} here, {open_tasks} tasks open)")
+                                    } else {
+                                        format!("Team activity ({peer_count} here)")
+                                    })
+                                    .icon(IconName::ListTodo)
+                                    .handler(|window, cx| {
+                                        window.dispatch_action(Box::new(ToggleTeamActivity), cx);
+                                    }),
+                                )
+                                .separator()
                                 .entry("Invite by email…", None, action(SessionForm::Invite))
                                 .item(
                                     // Members still send single files with the tab's Sync
@@ -8672,7 +8866,7 @@ impl BlueprintPanel {
             .session_form
             .filter(|form| *form != SessionForm::AiSettings)
             .map(|form| self.render_session_form(form, cx));
-        let title_row = (self.connection == ConnectionState::Connected).then(|| {
+        let _title_row = (self.connection == ConnectionState::Connected && false).then(|| {
             let session_id = self.current_session_id.clone().unwrap_or_default();
             let title = self
                 .current_session_name
@@ -8696,9 +8890,6 @@ impl BlueprintPanel {
                 })
                 .into_any_element()
         });
-        if form.is_none() && title_row.is_none() {
-            return None;
-        }
         let join_requests = (self.connection == ConnectionState::Connected && !self.join_requests.is_empty()).then(|| {
             v_flex().gap_1().children(self.join_requests.iter().map(|request| {
                 let approve_id = request.user_id.clone();
@@ -8748,10 +8939,12 @@ impl BlueprintPanel {
                     )
             }))
         });
+        if form.is_none() && join_requests.is_none() && previews.is_none() {
+            return None;
+        }
         Some(
             v_flex()
                 .gap_2()
-                .children(title_row)
                 .children(join_requests)
                 .children(previews)
                 .children(form)
@@ -8784,37 +8977,22 @@ impl BlueprintPanel {
                         .child(self.render_ai_settings(cx)),
                 );
         }
-        let tab = if connected { self.session_tab } else { SessionTab::Chat };
-        let body = match tab {
-            SessionTab::Chat => self.render_conversation_list(window, cx).into_any_element(),
-            SessionTab::Tasks => self.render_tasks_tab(cx).into_any_element(),
-            SessionTab::Team => self.render_team_tab(window, cx).into_any_element(),
-        };
+        let _ = connected;
+        let body = self.render_conversation_list(window, cx).into_any_element();
         v_flex()
             .id("blueprint_session_view")
             .size_full()
             .children(self.render_session_area(cx).map(|area| {
-                let header_box = self.header_box.clone();
                 v_flex()
+                    .id("blueprint_session_header")
                     .flex_shrink_0()
-                    .child(
-                        v_flex()
-                            .id("blueprint_session_header")
-                            .relative()
-                            .flex_shrink_0()
-                            .max_h(gpui::px(self.header_height.unwrap_or(HEADER_DEFAULT_MAX)))
-                            .overflow_y_scroll()
-                            .p_2()
-                            .child(
-                                gpui::canvas(move |bounds, _, _| header_box.set(bounds), |_, _, _, _| {})
-                                    .absolute()
-                                    .size_full(),
-                            )
-                            .child(area),
-                    )
-                    .child(self.render_resize_handle(PanelEdge::Header, cx))
+                    .max_h(gpui::px(HEADER_DEFAULT_MAX))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(area)
             }))
-            .when(connected, |this| this.child(self.render_session_tabs(cx)))
             .child(
                 v_flex()
                     .id("blueprint_session_body")
@@ -8822,208 +9000,12 @@ impl BlueprintPanel {
                     .min_h(gpui::px(0.))
                     .child(body),
             )
-            .child(self.render_resize_handle(PanelEdge::Composer, cx))
-            .child(self.render_chat_composer(cx))
-            .on_drag_move(cx.listener(|panel, event: &gpui::DragMoveEvent<DraggedPanelEdge>, _window, cx| {
-                let Some(drag) = panel.resize_drag else {
-                    return;
-                };
-                if event.drag(cx).0 != drag.edge {
-                    return;
-                }
-                let moved = f32::from(event.event.position.y) - drag.start_y;
-                let panel_height = f32::from(event.bounds.size.height);
-                match drag.edge {
-                    // Up makes the message box taller.
-                    PanelEdge::Composer => {
-                        let height = clamp_box_height(drag.start_height - moved, COMPOSER_MIN_HEIGHT, panel_height * 0.7);
-                        panel.set_composer_height(Some(height), cx);
-                    }
-                    // Down makes the session box taller.
-                    PanelEdge::Header => {
-                        let height = clamp_box_height(drag.start_height + moved, HEADER_MIN_HEIGHT, panel_height * 0.7);
-                        if panel.header_height != Some(height) {
-                            panel.header_height = Some(height);
-                            cx.notify();
-                        }
-                    }
-                }
-                panel.save_box_height(drag.edge, cx);
-            }))
-    }
-
-    /// A line between two parts of the panel that can be dragged to resize
-    /// them; the grip in its middle shows it moves. Double-click to reset.
-    fn render_resize_handle(&self, edge: PanelEdge, cx: &Context<Self>) -> impl IntoElement {
-        let (id, group, tip) = match edge {
-            PanelEdge::Header => (
-                "blueprint_header_resize",
-                "header-edge",
-                "Drag to resize the session box · double-click to reset",
-            ),
-            PanelEdge::Composer => (
-                "blueprint_composer_resize",
-                "composer-edge",
-                "Drag to resize the message box · double-click to reset",
-            ),
-        };
-        let colors = cx.theme().colors();
-        let active = cx.has_active_drag() && self.resize_drag.is_some_and(|drag| drag.edge == edge);
-        let line = if active { colors.border_focused } else { colors.border };
-        let grip = if active { colors.border_focused } else { colors.text_muted.opacity(0.35) };
-        let hover = colors.border_focused;
-        let panel = cx.entity().downgrade();
-        div()
-            .id(id)
-            .relative()
-            .w_full()
-            .h(gpui::px(9.))
-            .flex_shrink_0()
-            .cursor_row_resize()
-            .group(group)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(gpui::px(4.))
-                    .h(gpui::px(1.))
-                    .bg(line)
-                    .group_hover(group, move |style| style.bg(hover)),
-            )
-            .child(
-                div()
-                    .w(gpui::px(28.))
-                    .h(gpui::px(4.))
-                    .rounded_full()
-                    .bg(grip)
-                    .group_hover(group, move |style| style.bg(hover)),
-            )
-            .tooltip(Tooltip::text(tip))
-            .on_drag(DraggedPanelEdge(edge), move |dragged, _, window, cx| {
-                let start_y = f32::from(window.mouse_position().y);
-                panel
-                    .update(cx, |panel, cx| panel.start_resize(dragged.0, start_y, cx))
-                    .ok();
-                cx.stop_propagation();
-                cx.new(|_| dragged.clone())
-            })
-            .on_click(cx.listener(move |panel, event: &gpui::ClickEvent, _window, cx| {
-                if event.click_count() == 2 {
-                    panel.reset_box_height(edge, cx);
-                }
-            }))
-    }
-
-    fn start_resize(&mut self, edge: PanelEdge, start_y: f32, cx: &mut Context<Self>) {
-        let drawn = match edge {
-            PanelEdge::Composer => self.composer_box.get(),
-            PanelEdge::Header => self.header_box.get(),
-        };
-        self.resize_drag = Some(ResizeDrag {
-            edge,
-            start_y,
-            start_height: f32::from(drawn.size.height),
-        });
-        cx.notify();
-    }
-
-    fn reset_box_height(&mut self, edge: PanelEdge, cx: &mut Context<Self>) {
-        match edge {
-            PanelEdge::Composer => self.set_composer_height(None, cx),
-            PanelEdge::Header => {
-                self.header_height = None;
-                cx.notify();
-            }
-        }
-        self.save_box_height(edge, cx);
-    }
-
-    /// A message box of a set height scrolls inside it; without one it grows
-    /// with what's typed, up to five lines.
-    fn set_composer_height(&mut self, height: Option<f32>, cx: &mut Context<Self>) {
-        if self.composer_height == height {
-            return;
-        }
-        let mode_changes = self.composer_height.is_some() != height.is_some();
-        self.composer_height = height;
-        if mode_changes {
-            self.chat_input_editor.update(cx, |editor, cx| {
-                editor.set_mode(match height {
-                    Some(_) => EditorMode::Full {
-                        scale_ui_elements_with_buffer_font_size: false,
-                        show_active_line_background: false,
-                        sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-                    },
-                    None => EditorMode::AutoHeight { min_lines: 1, max_lines: Some(5) },
-                });
-                cx.notify();
-            });
-        }
-        cx.notify();
-    }
-
-    /// Remembers a dragged size once the drag settles.
-    fn save_box_height(&mut self, edge: PanelEdge, cx: &mut Context<Self>) {
-        let height = match edge {
-            PanelEdge::Composer => self.composer_height,
-            PanelEdge::Header => self.header_height,
-        };
-        let value = height.map_or_else(|| "auto".to_string(), |height| height.to_string());
-        self.save_height_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
-            cx.update(|cx| {
-                let kvp = db::kvp::KeyValueStore::global(cx);
-                db::write_and_log(cx, move || async move { kvp.write_kvp(edge.height_key().to_string(), value).await });
-            });
-        }));
+            .child(self.render_chat_composer(window, cx))
     }
 
     fn may_lead(&self) -> bool {
         !self.has_leader
             || matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if self.leader_id.as_deref() == Some(user_id.as_str()))
-    }
-
-    fn render_session_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
-        let open_tasks = self
-            .task_board
-            .tasks
-            .iter()
-            .filter(|task| task.status != "done")
-            .count();
-        let tab_button = |id: &'static str, label: String, tab: SessionTab| {
-            Button::new(id, label)
-                .label_size(LabelSize::Small)
-                .toggle_state(self.session_tab == tab)
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    panel.session_tab = tab;
-                    if tab == SessionTab::Team {
-                        panel.refresh_weekly(window, cx);
-                    }
-                    cx.notify();
-                }))
-        };
-        h_flex()
-            .flex_shrink_0()
-            .px_2()
-            .py_1()
-            .gap_1()
-            .border_b_1()
-            .border_color(cx.theme().colors().border)
-            .child(tab_button("blueprint_tab_chat", "Chat".to_string(), SessionTab::Chat))
-            .child(tab_button(
-                "blueprint_tab_tasks",
-                if open_tasks > 0 { format!("Tasks · {open_tasks}") } else { "Tasks".to_string() },
-                SessionTab::Tasks,
-            ))
-            .child(tab_button(
-                "blueprint_tab_team",
-                format!("Team · {}", self.peer_count.max(1)),
-                SessionTab::Team,
-            ))
     }
 
     fn render_tasks_tab(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -9032,14 +9014,12 @@ impl BlueprintPanel {
         let has_tasks = !self.task_board.tasks.is_empty();
         v_flex()
             .id("blueprint_tasks")
-            .size_full()
-            .overflow_y_scroll()
             .p_2()
             .gap_2()
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Label::new("Task board").color(Color::Muted)))
+                    .child(div().flex_1().child(Label::new("Tasks").size(LabelSize::Small).color(Color::Muted)))
                     .child(
                         Button::new(
                             "blueprint_assign_tasks",
@@ -9070,9 +9050,8 @@ impl BlueprintPanel {
             })
             .when(!has_tasks, |this| {
                 this.child(muted_text(
-                    "Talk through the plan in Chat — what you're building and who's good at what. \
-                     Then Assign tasks splits the work by role, one owner per task, with files kept apart \
-                     so agents don't collide.",
+                    "Plan with your AI in I-mode (Plan in the mode menu), then press Share with team: \
+                     the plan's steps become tasks here, each with an owner.",
                     cx,
                 ))
             })
@@ -9087,11 +9066,12 @@ impl BlueprintPanel {
                     .as_deref()
                     .map(|assignee| self.display_name(assignee))
                     .unwrap_or_else(|| "Unassigned".to_string());
-                let (status_label, status_color) = match task.status.as_str() {
-                    "done" => ("Done", Color::Success),
-                    "in_progress" => ("In progress", Color::Accent),
-                    _ => ("To do", Color::Muted),
+                let (status_label, tone) = match task.status.as_str() {
+                    "done" => ("done", PillTone::Done),
+                    "in_progress" => ("doing", PillTone::Working),
+                    _ => ("to do", PillTone::Quiet),
                 };
+                let owner_color = task.assignee.as_deref().map(|assignee| self.person_color(assignee, cx));
                 let depends = self
                     .task_board
                     .tasks
@@ -9113,13 +9093,21 @@ impl BlueprintPanel {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(task.title.clone())))
-                            .child(Label::new(status_label).size(LabelSize::XSmall).color(status_color)),
+                            .child(status_pill(status_label, tone, cx))
+                            .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(task.title.clone()).size(LabelSize::Small))),
                     )
                     .child(
-                        Label::new(if is_mine { format!("{owner} (you)") } else { owner })
-                            .size(LabelSize::XSmall)
-                            .color(if is_mine { Color::Accent } else { Color::Muted }),
+                        h_flex()
+                            .gap_1()
+                            .when_some(owner_color, |this, color| this.child(Indicator::dot().color(Color::Custom(color))))
+                            .child(
+                                Label::new(owner)
+                                    .size(LabelSize::XSmall)
+                                    .color(match owner_color {
+                                        Some(color) => Color::Custom(color),
+                                        None => Color::Muted,
+                                    }),
+                            ),
                     )
                     .when(!task.detail.is_empty(), |this| {
                         // Planner details run long; a few lines each keeps the
@@ -9517,12 +9505,34 @@ impl BlueprintPanel {
         )
     }
 
-    fn render_team_tab(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    /// Everything about the team at a glance, for the Team activity panel:
+    /// who's here and which file each has open, the tasks, what changed.
+    fn render_activity(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        if self.connection != ConnectionState::Connected {
+            return v_flex()
+                .p_3()
+                .gap_1()
+                .child(Label::new("Not in a session").size(LabelSize::Small))
+                .child(
+                    Label::new("Start or join one in I-mode. Who's here, what each is editing, the tasks and the latest changes show up here.")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .into_any_element();
+        }
         v_flex()
-            .id("blueprint_team")
+            .id("blueprint_activity")
             .size_full()
             .overflow_y_scroll()
             .child(self.render_presence_and_metrics(cx))
+            .child(self.render_tasks_tab(cx))
+            .child(self.render_team_tab(window, cx))
+            .into_any_element()
+    }
+
+    fn render_team_tab(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("blueprint_team")
             // Only when there's something to show: a row of zeros is noise.
             .when(
                 self.weekly.as_ref().is_some_and(|week| {
@@ -9539,12 +9549,16 @@ impl BlueprintPanel {
                         .p_2()
                         .border_b_1()
                         .border_color(cx.theme().colors().border)
-                        .child(Label::new("Discussion summary").color(Color::Muted))
+                        .child(Label::new("Discussion summary").size(LabelSize::Small).color(Color::Muted))
                         .children(self.digest_markdown.clone().map(|markdown| {
-                            div().text_sm().child(MarkdownElement::new(
-                                markdown,
-                                MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                            ))
+                            div()
+                                .text_xs()
+                                .max_h(gpui::px(180.))
+                                .overflow_hidden()
+                                .child(MarkdownElement::new(
+                                    markdown,
+                                    MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                                ))
                         })),
                 )
             })
@@ -9715,20 +9729,13 @@ impl BlueprintPanel {
             .border_b_1()
             .border_color(cx.theme().colors().border)
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(Label::new("Collaborators").color(Color::Muted))
-                    .when(self.peer_count > 0, |this| {
-                        this.child(
-                            Label::new(format!("{}", self.peer_count))
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
-                        )
-                    }),
+                Label::new(format!("People · {} here", self.peer_count.max(1)))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
             )
-            .child(
+            .when(self.has_leader, |this| this.child(
                 Label::new(if !self.has_leader {
-                    "No leader — everyone has equal access.".to_string()
+                    String::new()
                 } else {
                     match (&self.auth, self.leader_id.as_deref()) {
                         (AuthState::LoggedIn { user_id, .. }, Some(leader_id))
@@ -9742,8 +9749,9 @@ impl BlueprintPanel {
                         (_, None) => "Leader: unknown".to_string(),
                     }
                 })
+                .size(LabelSize::XSmall)
                 .color(Color::Muted),
-            )
+            ))
             .when(!self.has_other_peers(), |this| {
                 this.child(Label::new("No one else here yet.").color(Color::Muted))
             })
@@ -9766,10 +9774,13 @@ impl BlueprintPanel {
                         .presence_activity
                         .get(user_id)
                         .is_some_and(|last| last.elapsed() < PRESENCE_ACTIVE_WINDOW);
-                    let (status_label, status_color) = if editing {
-                        ("Editing", Color::Success)
+                    let agent = self.peer_agent_activity.get(user_id);
+                    let (status_label, tone) = if agent.is_some() {
+                        ("agent running", PillTone::Working)
+                    } else if editing {
+                        ("editing", PillTone::Busy)
                     } else {
-                        ("Idle", Color::Muted)
+                        ("idle", PillTone::Quiet)
                     };
                     let location = match (path, self.presence_row.get(user_id)) {
                         // `row` is 0-indexed internally; +1 to show the
@@ -9783,36 +9794,21 @@ impl BlueprintPanel {
                         .w_full()
                         .gap_2()
                         .child(Indicator::dot().color(Color::Custom(self.person_color(user_id, cx))))
-                        .child(Label::new(self.display_name(user_id)))
+                        .child(Label::new(self.display_name(user_id)).size(LabelSize::Small))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w(gpui::px(0.))
-                                .child(Label::new(location).truncate().color(Color::Muted)),
+                            div().flex_1().min_w(gpui::px(0.)).child(
+                                Label::new(
+                                    agent
+                                        .and_then(|activity| activity.detail.clone())
+                                        .unwrap_or(location),
+                                )
+                                .size(LabelSize::Small)
+                                .truncate()
+                                .color(Color::Muted),
+                            ),
                         )
-                        .child(Label::new(status_label).color(status_color))
+                        .child(status_pill(status_label, tone, cx))
                 }))
-            })
-            .when(!self.peer_agent_activity.is_empty(), |this| {
-                let mut working: Vec<_> = self.peer_agent_activity.iter().collect();
-                working.sort_by_key(|(user_id, _)| user_id.as_str());
-                this.child(Label::new("Agents working").color(Color::Muted).size(LabelSize::Small))
-                    .children(working.into_iter().map(|(user_id, activity)| {
-                        h_flex()
-                            .id(SharedString::from(format!("blueprint_agent_{user_id}")))
-                            .w_full()
-                            .gap_1p5()
-                            .child(Indicator::dot().color(Color::Custom(self.person_color(user_id, cx))))
-                            .child(Label::new(self.author_label(user_id, Some(ORIGIN_AGENT))).size(LabelSize::Small))
-                            .child(
-                                div().flex_1().min_w(gpui::px(0.)).child(
-                                    Label::new(activity.detail.clone().unwrap_or_else(|| activity.status.clone()))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .truncate(),
-                                ),
-                            )
-                    }))
             })
             .children(self.render_decisions(cx))
             .children(self.render_agent_runs(cx))
@@ -9831,28 +9827,29 @@ impl BlueprintPanel {
                 h_flex()
                     .gap_3()
                     .flex_wrap()
-                    .child(Label::new(format!("Merges: {}", self.metrics.merges_applied)).color(Color::Muted))
-                    .child(
-                        Label::new(format!("Divergences: {}", self.metrics.divergences_caught))
-                            .color(Color::Muted),
+                    .children(
+                        [
+                            ("Merges", self.metrics.merges_applied),
+                            ("Divergences", self.metrics.divergences_caught),
+                            ("Lane warnings", self.metrics.lane_warnings),
+                            ("Agent collisions", self.metrics.agent_collisions),
+                        ]
+                        .into_iter()
+                        .filter(|(_, count)| *count > 0)
+                        .map(|(name, count)| {
+                            Label::new(format!("{name}: {count}")).size(LabelSize::XSmall).color(Color::Muted)
+                        }),
                     )
-                    .child(
-                        Label::new(format!("Lane warnings: {}", self.metrics.lane_warnings))
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(format!("Agent collisions: {}", self.metrics.agent_collisions))
-                            .color(Color::Muted),
-                    )
-                    .child(
+                    .when(self.metrics.estimated_cost_usd > 0.0, |this| this.child(
                         // Explicitly "Shared key" — this is blueprint-server's
                         // own spend, not the viewer's. `local_usage_cost_usd`
                         // below is the other half, and the two must never be
                         // added together: they're different money, from
                         // different keys, tracked in different places.
                         Label::new(format!("Shared key cost: ${:.4}", self.metrics.estimated_cost_usd))
+                            .size(LabelSize::XSmall)
                             .color(Color::Muted),
-                    ),
+                    )),
             ))
             .when(self.local_usage_tokens > 0, |this| {
                 this.child(
@@ -9863,6 +9860,7 @@ impl BlueprintPanel {
                     } else {
                         format!("Your AI use: {}", format_tokens(self.local_usage_tokens))
                     })
+                    .size(LabelSize::XSmall)
                     .color(Color::Muted),
                 )
             })
@@ -10222,42 +10220,208 @@ impl BlueprintPanel {
                 )
             })
             .child(div().flex_1())
-            .child(self.render_reasoning_effort_picker(cx))
+            .children(self.render_files_button(cx))
+            .when(self.current_compose_mode().is_some(), |this| {
+                this.child(self.render_reasoning_effort_picker(cx))
+            })
     }
 
-    /// Bottom row — mode buttons on the left, model picker and send button on the right.
+    /// How files move in this session, changeable at any time.
+    fn render_files_button(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if self.connection != ConnectionState::Connected {
+            return None;
+        }
+        let share = self.share_mode?;
+        let accept = self.accept_mode.unwrap_or(AcceptMode::Review);
+        let summary = format!(
+            "Your files: {} · Teammates' files: {}",
+            share.label().to_lowercase(),
+            match accept {
+                AcceptMode::Automatic => "added automatically",
+                AcceptMode::Review => "you review first",
+            }
+        );
+        let weak_panel = cx.entity().downgrade();
+        Some(
+            PopoverMenu::new("blueprint_files_menu")
+                .trigger_with_tooltip(
+                    Button::new("blueprint_files_trigger", "Files")
+                        .start_icon(Icon::new(IconName::ArrowCircle).size(IconSize::XSmall).color(Color::Accent))
+                        .label_size(LabelSize::Small),
+                    Tooltip::text(format!("{summary}. Click to change.")),
+                )
+                .anchor(gpui::Anchor::BottomRight)
+                .menu(move |window, cx| {
+                    let weak_panel = weak_panel.clone();
+                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        menu = menu.header("Send my changes");
+                        for mode in [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual] {
+                            let weak_panel = weak_panel.clone();
+                            menu = menu.toggleable_entry(
+                                mode.label(),
+                                share == mode,
+                                ui::IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    weak_panel.update(cx, |panel, cx| panel.set_share_mode(mode, cx)).ok();
+                                },
+                            );
+                        }
+                        menu = menu.separator().header("Teammates' changes");
+                        for (mode, label) in [
+                            (AcceptMode::Automatic, "Add automatically"),
+                            (AcceptMode::Review, "Review first"),
+                        ] {
+                            let weak_panel = weak_panel.clone();
+                            menu = menu.toggleable_entry(
+                                label,
+                                accept == mode,
+                                ui::IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    weak_panel.update(cx, |panel, cx| panel.set_accept_mode(mode, cx)).ok();
+                                },
+                            );
+                        }
+                        menu
+                    }))
+                }),
+        )
+    }
+
+    /// Clarifying questions to answer with a click, or a finished plan to
+    /// edit, build or share.
+    fn render_plan_actions(&self, index: usize, text: &SharedString, cx: &Context<Self>) -> AnyElement {
+        let reply = parse_plan_reply(text);
+        if !reply.questions.is_empty() {
+            let colors = cx.theme().colors();
+            let (border, hover) = (colors.border, colors.ghost_element_hover);
+            return v_flex()
+                .pt_1()
+                .gap_2()
+                .children(reply.questions.into_iter().enumerate().map(|(q, (question, options))| {
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new(question.clone()).size(LabelSize::Small).weight(gpui::FontWeight::MEDIUM))
+                        .children(options.into_iter().enumerate().map(|(o, option)| {
+                            let question = question.clone();
+                            let answer = option.clone();
+                            h_flex()
+                                .id(SharedString::from(format!("blueprint_plan_answer_{index}_{q}_{o}")))
+                                .w_full()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(border)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .child(Icon::new(IconName::ArrowRight).size(IconSize::XSmall).color(Color::Accent))
+                                .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(option).size(LabelSize::Small)))
+                                .tooltip(Tooltip::text("Answer with this"))
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.answer_plan_question(question.clone(), answer.clone(), window, cx);
+                                }))
+                        }))
+                }))
+                .child(Label::new("Or type your own answer below.").size(LabelSize::XSmall).color(Color::Muted))
+                .into_any_element();
+        }
+        if !reply.is_plan {
+            return div().into_any_element();
+        }
+        let in_session = self.connection == ConnectionState::Connected;
+        let (build, edit, share) = (text.to_string(), text.to_string(), text.to_string());
+        h_flex()
+            .pt_1()
+            .gap_1()
+            .child(
+                Button::new(SharedString::from(format!("blueprint_build_plan_{index}")), "Build")
+                    .style(ButtonStyle::Filled)
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::XSmall))
+                    .tooltip(Tooltip::text(if in_session {
+                        "Your AI builds your steps of this plan in Agent mode"
+                    } else {
+                        "Your AI builds this plan in Agent mode"
+                    }))
+                    .on_click(cx.listener(move |panel, _, window, cx| panel.build_plan(build.clone(), window, cx))),
+            )
+            .child(
+                Button::new(SharedString::from(format!("blueprint_edit_plan_{index}")), "Edit plan")
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::Pencil).size(IconSize::XSmall))
+                    .tooltip(Tooltip::text("Open the plan in the editor to change it before building"))
+                    .on_click(cx.listener(move |panel, _, window, cx| panel.edit_plan(edit.clone(), window, cx))),
+            )
+            .when(in_session, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("blueprint_share_plan_{index}")), "Share with team")
+                        .label_size(LabelSize::Small)
+                        .start_icon(Icon::new(IconName::UserGroup).size(IconSize::XSmall))
+                        .tooltip(Tooltip::text("Post the plan to the team and turn its steps into tasks with owners"))
+                        .on_click(cx.listener(move |panel, _, window, cx| panel.share_plan(share.clone(), window, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Bottom row: who you're talking to (Team, or your AI in Ask, Plan or
+    /// Agent mode) on the left; the model and send on the right.
     fn render_chat_mode_selector(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current = self.current_compose_mode();
+        let (icon, label) = compose_mode_look(current);
+        let modes = self.compose_modes();
+        let weak_panel = cx.entity().downgrade();
         h_flex()
             .gap_1()
             .px_2()
             .py_1()
             .justify_between()
             .child(
-                h_flex().gap_1().children(
-                    [ChatMode::Ask, ChatMode::Plan, ChatMode::Agent].map(|mode| {
-                        Button::new(
-                            SharedString::from(format!("blueprint_chat_mode_{}", mode.label())),
-                            mode.label(),
-                        )
-                        .style(ButtonStyle::Subtle)
-                        .label_size(LabelSize::Small)
-                        .toggle_state(self.chat_mode == mode)
-                        .tooltip(Tooltip::text(match mode {
-                            ChatMode::Ask => "Ask: answers questions, changes nothing",
-                            ChatMode::Plan => "Plan: reads the code and proposes steps for you to approve",
-                            ChatMode::Agent => "Agent: writes code and runs commands (asks first)",
-                        }))
-                        .on_click(cx.listener(move |panel, _, _window, cx| {
-                            panel.chat_mode = mode;
-                            cx.notify();
+                PopoverMenu::new("blueprint_mode_menu")
+                    .trigger_with_tooltip(
+                        Button::new("blueprint_mode_trigger", label)
+                            .start_icon(Icon::new(icon).size(IconSize::XSmall).color(Color::Accent))
+                            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall).color(Color::Muted))
+                            .label_size(LabelSize::Small),
+                        Tooltip::text("Who you're talking to · Shift+Tab to switch"),
+                    )
+                    .anchor(gpui::Anchor::BottomLeft)
+                    .menu(move |window, cx| {
+                        let weak_panel = weak_panel.clone();
+                        let modes = modes.clone();
+                        Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                            for mode in modes.iter().copied() {
+                                let (icon, label) = compose_mode_look(mode);
+                                let weak_panel = weak_panel.clone();
+                                if mode == Some(ChatMode::Ask) && modes.first() == Some(&None) {
+                                    menu = menu.separator();
+                                }
+                                let is_current = mode == current;
+                                menu = menu.item(
+                                    ui::ContextMenuEntry::new(label)
+                                        .icon(icon)
+                                        .icon_color(if is_current { Color::Accent } else { Color::Muted })
+                                        .documentation_aside(ui::DocumentationSide::Right, move |_| {
+                                            Label::new(compose_mode_help(mode)).into_any_element()
+                                        })
+                                        .handler(move |window, cx| {
+                                            weak_panel
+                                                .update(cx, |panel, cx| panel.set_compose_mode(mode, window, cx))
+                                                .ok();
+                                        }),
+                                );
+                            }
+                            menu
                         }))
                     }),
-                ),
             )
             .child(
                 h_flex()
                     .gap_1()
-                    .child(self.render_model_picker(cx))
+                    .when(current.is_some(), |this| this.child(self.render_model_picker(cx)))
                     .child(self.render_send_button(cx)),
             )
     }
@@ -10408,6 +10572,26 @@ impl BlueprintPanel {
 
     /// The message box text, in the interface font on the panel's own
     /// background, whether it grows with the text or has a dragged height.
+    /// Expanded, the message box fills most of the panel and scrolls inside;
+    /// otherwise it grows with the text, as in the Agent panel.
+    fn set_composer_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_expanded = expanded;
+        self.chat_input_editor.update(cx, |editor, cx| {
+            editor.set_mode(if expanded {
+                EditorMode::Full {
+                    scale_ui_elements_with_buffer_font_size: false,
+                    show_active_line_background: false,
+                    sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
+                }
+            } else {
+                EditorMode::AutoHeight { min_lines: COMPOSER_MIN_LINES, max_lines: Some(COMPOSER_MAX_LINES) }
+            });
+            cx.notify();
+        });
+        window.focus(&self.chat_input_editor.focus_handle(cx), cx);
+        cx.notify();
+    }
+
     fn render_chat_input(&self, cx: &Context<Self>) -> impl IntoElement {
         let settings = theme_settings::ThemeSettings::get_global(cx);
         let text = gpui::TextStyle {
@@ -10433,12 +10617,23 @@ impl BlueprintPanel {
         )
     }
 
-    fn render_chat_composer(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_chat_composer(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let in_session = self.connection == ConnectionState::Connected;
         v_flex()
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().colors().border)
+            .children(self.toast.clone().map(|(tone, text)| {
+                let (icon, icon_color, text_color) = tone.look();
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(Icon::new(icon).size(IconSize::XSmall).color(icon_color))
+                    .child(Label::new(text).size(LabelSize::XSmall).color(text_color).truncate())
+            }))
             .children(self.render_share_consent(cx))
             .when(in_session && !self.unsynced_agent_paths.is_empty(), |this| {
                 let count = self.unsynced_agent_paths.len();
@@ -10483,47 +10678,42 @@ impl BlueprintPanel {
             })
             // Solo or in a session: what the other half of the pair is doing.
             .children(self.render_partner_status())
-            .when(in_session, |this| {
-                // Talking to teammates shouldn't spend an AI call per
-                // message, so in a session the AI is something you aim at.
-                let target_button = |id: &'static str, label: &'static str, to_ai: bool| {
-                    Button::new(id, label)
-                        .label_size(LabelSize::Small)
-                        .style(ButtonStyle::Subtle)
-                        .toggle_state(self.send_to_ai == to_ai)
-                        .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.set_send_to_ai(to_ai, window, cx);
-                        }))
-                };
-                this.child(
-                    h_flex()
-                        .px_2()
-                        .pt_1()
-                        .gap_1()
-                        .child(Label::new("Send to").size(LabelSize::XSmall).color(Color::Muted))
-                        .child(target_button("blueprint_send_team", "Team", false))
-                        .child(target_button("blueprint_send_ai", "My AI", true)),
-                )
-            })
             .child(self.render_composer_utility_row(cx))
             .child({
-                let composer_box = self.composer_box.clone();
+                let expanded = self.composer_expanded;
+                let (icon, tooltip) = if expanded {
+                    (IconName::Minimize, "Make the message box smaller")
+                } else {
+                    (IconName::Maximize, "Make the message box bigger")
+                };
                 v_flex()
                     .relative()
-                    .px_2()
+                    .pl_2()
+                    .pr_6()
                     .pt_1()
                     .pb_2()
-                    .child(
-                        gpui::canvas(move |bounds, _, _| composer_box.set(bounds), |_, _, _, _| {})
-                            .absolute()
-                            .size_full(),
-                    )
-                    .map(|this| match self.composer_height {
-                        Some(height) => this.h(gpui::px(height)).child(
-                            div().flex_1().min_h(gpui::px(0.)).child(self.render_chat_input(cx)),
-                        ),
-                        None => this.child(self.render_chat_input(cx)),
+                    .when(expanded, |this| {
+                        this.h(window.viewport_size().height * 0.55)
+                            .child(div().flex_1().min_h(gpui::px(0.)).child(self.render_chat_input(cx)))
                     })
+                    .when(!expanded, |this| this.child(self.render_chat_input(cx)))
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .top_1()
+                            .right_1()
+                            .opacity(0.5)
+                            .hover(|style| style.opacity(1.0))
+                            .child(
+                                IconButton::new("blueprint_expand_composer", icon)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .tooltip(Tooltip::text(tooltip))
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.set_composer_expanded(!panel.composer_expanded, window, cx);
+                                    })),
+                            ),
+                    )
             })
             .child(
                 div()
@@ -10721,6 +10911,9 @@ fn ensure_no_symlink_escape(
 /// files it writes are shared with the whole session, so these never pass
 /// through an agent or a sync.
 fn is_sensitive_path(path: &str) -> bool {
+    if path.starts_with(".i-ide/") {
+        return true;
+    }
     path.split('/').any(|part| {
         let part = part.to_ascii_lowercase();
         part == ".ssh"
@@ -10821,6 +11014,52 @@ impl gpui::Global for AutoChosenDefaultModel {}
 
 /// Whether a message in a session is meant for this user's AI (the "My AI"
 /// target is selected), and the prompt to give it.
+/// What a status pill means, and so its color.
+#[derive(Clone, Copy)]
+enum PillTone {
+    Busy,
+    Working,
+    Done,
+    Quiet,
+}
+
+/// A small colored label for a status: editing, agent running, done, idle.
+fn status_pill(label: &'static str, tone: PillTone, cx: &App) -> impl IntoElement {
+    let status = cx.theme().status();
+    let colors = cx.theme().colors();
+    let (background, text) = match tone {
+        PillTone::Busy => (status.warning_background, status.warning),
+        PillTone::Working => (status.info_background, status.info),
+        PillTone::Done => (status.success_background, status.success),
+        PillTone::Quiet => (colors.element_background, colors.text_muted),
+    };
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded_sm()
+        .bg(background)
+        .child(Label::new(label).size(LabelSize::XSmall).color(Color::Custom(text)))
+}
+
+/// The icon and name of a compose mode (`None` is the team).
+fn compose_mode_look(mode: Option<ChatMode>) -> (IconName, &'static str) {
+    match mode {
+        None => (IconName::UserGroup, "Team"),
+        Some(ChatMode::Ask) => (IconName::Chat, "Ask"),
+        Some(ChatMode::Plan) => (IconName::ListTodo, "Plan"),
+        Some(ChatMode::Agent) => (IconName::ZedAssistant, "Agent"),
+    }
+}
+
+fn compose_mode_help(mode: Option<ChatMode>) -> &'static str {
+    match mode {
+        None => "Message the people in this session. No AI.",
+        Some(ChatMode::Ask) => "Your AI answers questions about the code. It changes nothing.",
+        Some(ChatMode::Plan) => "Your AI reads the code, asks what it needs, then writes a plan you can edit and build.",
+        Some(ChatMode::Agent) => "Your AI writes code and runs commands, asking before it runs one.",
+    }
+}
+
 fn ai_request(text: &str, send_to_ai: bool) -> (bool, String) {
     // Team chat is for people; your AIs are "My AI" here and the Agent panel.
     (send_to_ai, text.to_string())
@@ -11948,6 +12187,13 @@ impl Render for BlueprintPanel {
                 panel.cycle_form_field(true, window, cx);
             }))
             .capture_action(cx.listener(|panel, _: &editor::actions::Backtab, window, cx| {
+                // Shift+Tab in the message box moves through Team, Ask, Plan
+                // and Agent, as in Cursor.
+                if panel.chat_input_editor.focus_handle(cx).is_focused(window) {
+                    panel.cycle_compose_mode(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 panel.cycle_form_field(false, window, cx);
             }))
             .size_full()
@@ -11965,7 +12211,21 @@ impl Render for BlueprintPanel {
                             .gap_2()
                             .min_w(gpui::px(0.))
                             .child(Label::new("I-mode"))
-                            .child(Label::new(self.status_summary(i_mode_on)).color(Color::Muted).size(LabelSize::Small).truncate()),
+                            .child({
+                                let connected = self.connection == ConnectionState::Connected;
+                                let status = match (connected, self.current_session_name.clone()) {
+                                    (true, Some(name)) => format!("{name} · {}", self.status_summary(i_mode_on)),
+                                    _ => self.status_summary(i_mode_on).to_string(),
+                                };
+                                div()
+                                    .id("blueprint_header_status")
+                                    .min_w(gpui::px(0.))
+                                    .child(Label::new(status).color(Color::Muted).size(LabelSize::Small).truncate())
+                                    .when_some(
+                                        self.current_session_goal.clone().filter(|_| connected),
+                                        |this, goal| this.tooltip(Tooltip::text(goal)),
+                                    )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -11980,6 +12240,88 @@ impl Render for BlueprintPanel {
                     ),
             )
             .child(div().flex_1().min_h(gpui::px(0.)).child(content))
+    }
+}
+
+/// The session at a glance, beside your files: who's here and what each is
+/// editing, the tasks and who owns them, and what changed. I-mode on the
+/// right stays the conversation.
+pub struct TeamActivityPanel {
+    blueprint: Entity<BlueprintPanel>,
+    focus_handle: FocusHandle,
+    _observe: Subscription,
+}
+
+impl TeamActivityPanel {
+    fn new(blueprint: Entity<BlueprintPanel>, cx: &mut Context<Self>) -> Self {
+        let _observe = cx.observe(&blueprint, |_, _, cx| cx.notify());
+        Self {
+            blueprint,
+            focus_handle: cx.focus_handle(),
+            _observe,
+        }
+    }
+}
+
+impl Focusable for TeamActivityPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<PanelEvent> for TeamActivityPanel {}
+
+impl Render for TeamActivityPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self
+            .blueprint
+            .update(cx, |panel, cx| panel.render_activity(window, cx));
+        v_flex()
+            .key_context("TeamActivityPanel")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(cx.theme().colors().panel_background)
+            .child(div().flex_1().min_h(gpui::px(0.)).child(content))
+    }
+}
+
+impl Panel for TeamActivityPanel {
+    fn persistent_name() -> &'static str {
+        "TeamActivityPanel"
+    }
+
+    fn panel_key() -> &'static str {
+        "TeamActivityPanel"
+    }
+
+    fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+        DockPosition::Left
+    }
+
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        position != DockPosition::Bottom
+    }
+
+    fn set_position(&mut self, _position: DockPosition, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn default_size(&self, _window: &Window, _cx: &App) -> gpui::Pixels {
+        gpui::px(300.)
+    }
+
+    fn icon(&self, _window: &Window, cx: &App) -> Option<IconName> {
+        CollabModeSetting::is_multi_user(cx).then_some(IconName::ListTodo)
+    }
+
+    fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+        Some("Team activity")
+    }
+
+    fn toggle_action(&self) -> Box<dyn gpui::Action> {
+        Box::new(ToggleTeamActivity)
+    }
+
+    fn activation_priority(&self) -> u32 {
+        2
     }
 }
 
@@ -12117,12 +12459,21 @@ mod tests {
     }
 
     #[test]
-    fn dragged_heights_stay_in_range() {
-        assert_eq!(clamp_box_height(10., COMPOSER_MIN_HEIGHT, 500.), COMPOSER_MIN_HEIGHT);
-        assert_eq!(clamp_box_height(900., COMPOSER_MIN_HEIGHT, 500.), 500.);
-        assert_eq!(clamp_box_height(120.4, COMPOSER_MIN_HEIGHT, 500.), 120.);
-        // A panel too short for the minimum still gets the minimum.
-        assert_eq!(clamp_box_height(80., HEADER_MIN_HEIGHT, 20.), HEADER_MIN_HEIGHT);
+    fn plan_replies_offer_answers_or_a_plan() {
+        let questions = parse_plan_reply(
+            "I read cart.py.\n\nQuestion: Should totals include tax?\n- Yes, 8%\n- No\n\n2. **Question:** Where do discount codes live?\n- In money.py\n- In a new discounts.py\n",
+        );
+        assert_eq!(questions.questions.len(), 2);
+        assert_eq!(questions.questions[0].0, "Should totals include tax?");
+        assert_eq!(questions.questions[0].1, vec!["Yes, 8%", "No"]);
+        assert!(!questions.is_plan);
+
+        let plan = parse_plan_reply("# Plan: Discounts\n## Steps\n1. Add codes (`money.py`) [owner: Carol]\n");
+        assert!(plan.is_plan);
+        assert!(plan.questions.is_empty());
+
+        // A bullet list that isn't under a question offers nothing to click.
+        assert_eq!(parse_plan_reply("Notes:\n- one\n- two"), PlanReply::default());
     }
 
     #[test]
