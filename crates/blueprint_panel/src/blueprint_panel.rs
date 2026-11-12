@@ -1,6 +1,8 @@
 mod crdt_wire;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -8,7 +10,7 @@ use async_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use clock::ReplicaId;
 use action_log::file_claims;
 use crdt_wire::{WireOperation, edits_for_diff};
-use editor::{Anchor, Editor, EditorEvent, EditorMode, RowHighlightOptions};
+use editor::{Anchor, Editor, EditorEvent, EditorMode, RowHighlightOptions, SizingBehavior};
 use futures::{StreamExt, channel::mpsc, pin_mut};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
@@ -455,20 +457,51 @@ fn describe_terminal_run(command: &str, success: bool, last_lines: &[String]) ->
     text
 }
 
-/// Dragged to resize the message box against the chat above it.
-#[derive(Clone)]
-struct DraggedComposerEdge;
+/// The two lines in the panel that can be dragged: under the session box at
+/// the top, and above the message box at the bottom.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PanelEdge {
+    Header,
+    Composer,
+}
 
-impl Render for DraggedComposerEdge {
+impl PanelEdge {
+    fn height_key(self) -> &'static str {
+        match self {
+            PanelEdge::Header => "blueprint_header_height",
+            PanelEdge::Composer => "blueprint_composer_height",
+        }
+    }
+}
+
+/// What is being dragged while a panel edge moves.
+#[derive(Clone)]
+struct DraggedPanelEdge(PanelEdge);
+
+impl Render for DraggedPanelEdge {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         gpui::Empty
     }
 }
 
-/// Room the message box needs besides its text lines: the tool row, the
-/// mode row and padding. Used to turn a drag into a number of lines.
-const COMPOSER_CHROME: f32 = 120.;
-const COMPOSER_LINE: f32 = 20.;
+/// Where a drag started, so the box follows the pointer exactly.
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    edge: PanelEdge,
+    start_y: f32,
+    start_height: f32,
+}
+
+/// Smallest sizes a drag can make: one line of text, one row of the header.
+const COMPOSER_MIN_HEIGHT: f32 = 44.;
+const HEADER_MIN_HEIGHT: f32 = 36.;
+/// The session box is as tall as what it holds, up to this, until dragged.
+const HEADER_DEFAULT_MAX: f32 = 280.;
+
+/// Height of a dragged box, rounded to whole pixels and kept in range.
+fn clamp_box_height(height: f32, min: f32, room: f32) -> f32 {
+    height.round().clamp(min, room.max(min))
+}
 
 /// How a line from I-IDE itself (not a person) reads in the chat: each kind
 /// has its own icon and color, so a glance tells "setting changed" from
@@ -574,6 +607,16 @@ impl AcceptMode {
     fn from_key(key: &str) -> Option<Self> {
         [AcceptMode::Automatic, AcceptMode::Review].into_iter().find(|mode| mode.key() == key)
     }
+}
+
+/// A size the person dragged a box to earlier, if any.
+fn read_box_height(edge: PanelEdge, cx: &App) -> Option<f32> {
+    db::kvp::KeyValueStore::global(cx)
+        .read_kvp(edge.height_key())
+        .log_err()
+        .flatten()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|height| height.is_finite() && *height > 0.)
 }
 
 fn share_mode_key(user_id: &str) -> String {
@@ -1687,8 +1730,14 @@ pub struct BlueprintPanel {
     accept_mode: Option<AcceptMode>,
     // Whether AI & sharing shows each AI's live update (long; hidden at first).
     show_brief_preview: bool,
-    // Lines the message box shows at least, set by dragging its top edge.
-    composer_lines: usize,
+    // Heights set by dragging the panel's lines; `None` sizes to the content.
+    composer_height: Option<f32>,
+    header_height: Option<f32>,
+    resize_drag: Option<ResizeDrag>,
+    save_height_task: Option<Task<()>>,
+    // Where the message box and session box were last drawn.
+    composer_box: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+    header_box: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
     // Project files saved since the last share, sent together after a pause.
     saved_since_share: HashSet<String>,
     save_share_task: Option<Task<()>>,
@@ -1926,8 +1975,16 @@ impl BlueprintPanel {
                 editor
             });
 
+            let composer_height = read_box_height(PanelEdge::Composer, cx);
             let chat_input_editor = cx.new(|cx| {
                 let mut editor = Editor::auto_height(1, 5, window, cx);
+                if composer_height.is_some() {
+                    editor.set_mode(EditorMode::Full {
+                        scale_ui_elements_with_buffer_font_size: false,
+                        show_active_line_background: false,
+                        sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
+                    });
+                }
                 editor.set_placeholder_text("Ask the AI, or tell it what to build…", window, cx);
                 editor
             });
@@ -2080,7 +2137,12 @@ impl BlueprintPanel {
                 share_mode: None,
                 accept_mode: None,
                 show_brief_preview: false,
-                composer_lines: 1,
+                composer_height,
+                header_height: read_box_height(PanelEdge::Header, cx),
+                resize_drag: None,
+                save_height_task: None,
+                composer_box: Rc::default(),
+                header_box: Rc::default(),
                 saved_since_share: HashSet::default(),
                 save_share_task: None,
                 _save_watch: None,
@@ -8732,15 +8794,24 @@ impl BlueprintPanel {
             .id("blueprint_session_view")
             .size_full()
             .children(self.render_session_area(cx).map(|area| {
+                let header_box = self.header_box.clone();
                 v_flex()
-                    .id("blueprint_session_header")
-                    .flex_shrink_0()
-                    .max_h(gpui::px(280.))
-                    .overflow_y_scroll()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .child(area)
+                    .child(
+                        v_flex()
+                            .id("blueprint_session_header")
+                            .relative()
+                            .flex_shrink_0()
+                            .max_h(gpui::px(self.header_height.unwrap_or(HEADER_DEFAULT_MAX)))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .child(
+                                gpui::canvas(move |bounds, _, _| header_box.set(bounds), |_, _, _, _| {})
+                                    .absolute()
+                                    .size_full(),
+                            )
+                            .child(area),
+                    )
+                    .child(self.render_resize_handle(PanelEdge::Header, cx))
             }))
             .when(connected, |this| this.child(self.render_session_tabs(cx)))
             .child(
@@ -8750,58 +8821,164 @@ impl BlueprintPanel {
                     .min_h(gpui::px(0.))
                     .child(body),
             )
-            .child(self.render_composer_resize_handle(cx))
+            .child(self.render_resize_handle(PanelEdge::Composer, cx))
             .child(self.render_chat_composer(cx))
-            .on_drag_move(cx.listener(|panel, event: &gpui::DragMoveEvent<DraggedComposerEdge>, window, cx| {
-                let wanted = f32::from(event.bounds.bottom() - event.event.position.y);
-                let room = f32::from(event.bounds.size.height) * 0.75;
-                let lines = ((wanted.min(room) - COMPOSER_CHROME) / COMPOSER_LINE).floor().clamp(1., 40.) as usize;
-                panel.set_composer_lines(lines, window, cx);
+            .on_drag_move(cx.listener(|panel, event: &gpui::DragMoveEvent<DraggedPanelEdge>, _window, cx| {
+                let Some(drag) = panel.resize_drag else {
+                    return;
+                };
+                if event.drag(cx).0 != drag.edge {
+                    return;
+                }
+                let moved = f32::from(event.event.position.y) - drag.start_y;
+                let panel_height = f32::from(event.bounds.size.height);
+                match drag.edge {
+                    // Up makes the message box taller.
+                    PanelEdge::Composer => {
+                        let height = clamp_box_height(drag.start_height - moved, COMPOSER_MIN_HEIGHT, panel_height * 0.7);
+                        panel.set_composer_height(Some(height), cx);
+                    }
+                    // Down makes the session box taller.
+                    PanelEdge::Header => {
+                        let height = clamp_box_height(drag.start_height + moved, HEADER_MIN_HEIGHT, panel_height * 0.7);
+                        if panel.header_height != Some(height) {
+                            panel.header_height = Some(height);
+                            cx.notify();
+                        }
+                    }
+                }
+                panel.save_box_height(drag.edge, cx);
             }))
     }
 
-    /// The line between the chat and the message box: drag it up for a
-    /// bigger message box, down for more chat. Double-click to reset.
-    fn render_composer_resize_handle(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// A line between two parts of the panel that can be dragged to resize
+    /// them; the grip in its middle shows it moves. Double-click to reset.
+    fn render_resize_handle(&self, edge: PanelEdge, cx: &Context<Self>) -> impl IntoElement {
+        let (id, group, tip) = match edge {
+            PanelEdge::Header => (
+                "blueprint_header_resize",
+                "header-edge",
+                "Drag to resize the session box · double-click to reset",
+            ),
+            PanelEdge::Composer => (
+                "blueprint_composer_resize",
+                "composer-edge",
+                "Drag to resize the message box · double-click to reset",
+            ),
+        };
+        let colors = cx.theme().colors();
+        let active = cx.has_active_drag() && self.resize_drag.is_some_and(|drag| drag.edge == edge);
+        let line = if active { colors.border_focused } else { colors.border };
+        let grip = if active { colors.border_focused } else { colors.text_muted.opacity(0.35) };
+        let hover = colors.border_focused;
+        let panel = cx.entity().downgrade();
         div()
-            .id("blueprint_composer_resize")
+            .id(id)
+            .relative()
             .w_full()
-            .h(gpui::px(6.))
+            .h(gpui::px(9.))
             .flex_shrink_0()
             .cursor_row_resize()
+            .group(group)
             .flex()
             .items_center()
-            .group("composer-edge")
+            .justify_center()
             .child(
                 div()
-                    .w_full()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(gpui::px(4.))
                     .h(gpui::px(1.))
-                    .bg(cx.theme().colors().border)
-                    .group_hover("composer-edge", |style| style.h(gpui::px(2.)).bg(cx.theme().colors().border_focused)),
+                    .bg(line)
+                    .group_hover(group, move |style| style.bg(hover)),
             )
-            .tooltip(Tooltip::text("Drag to resize the message box"))
-            .on_drag(DraggedComposerEdge, |edge, _, _, cx| {
+            .child(
+                div()
+                    .w(gpui::px(28.))
+                    .h(gpui::px(4.))
+                    .rounded_full()
+                    .bg(grip)
+                    .group_hover(group, move |style| style.bg(hover)),
+            )
+            .tooltip(Tooltip::text(tip))
+            .on_drag(DraggedPanelEdge(edge), move |dragged, _, window, cx| {
+                let start_y = f32::from(window.mouse_position().y);
+                panel
+                    .update(cx, |panel, cx| panel.start_resize(dragged.0, start_y, cx))
+                    .ok();
                 cx.stop_propagation();
-                cx.new(|_| edge.clone())
+                cx.new(|_| dragged.clone())
             })
-            .on_click(cx.listener(|panel, event: &gpui::ClickEvent, window, cx| {
+            .on_click(cx.listener(move |panel, event: &gpui::ClickEvent, _window, cx| {
                 if event.click_count() == 2 {
-                    panel.set_composer_lines(1, window, cx);
+                    panel.reset_box_height(edge, cx);
                 }
             }))
     }
 
-    fn set_composer_lines(&mut self, lines: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composer_lines == lines {
+    fn start_resize(&mut self, edge: PanelEdge, start_y: f32, cx: &mut Context<Self>) {
+        let drawn = match edge {
+            PanelEdge::Composer => self.composer_box.get(),
+            PanelEdge::Header => self.header_box.get(),
+        };
+        self.resize_drag = Some(ResizeDrag {
+            edge,
+            start_y,
+            start_height: f32::from(drawn.size.height),
+        });
+        cx.notify();
+    }
+
+    fn reset_box_height(&mut self, edge: PanelEdge, cx: &mut Context<Self>) {
+        match edge {
+            PanelEdge::Composer => self.set_composer_height(None, cx),
+            PanelEdge::Header => {
+                self.header_height = None;
+                cx.notify();
+            }
+        }
+        self.save_box_height(edge, cx);
+    }
+
+    /// A message box of a set height scrolls inside it; without one it grows
+    /// with what's typed, up to five lines.
+    fn set_composer_height(&mut self, height: Option<f32>, cx: &mut Context<Self>) {
+        if self.composer_height == height {
             return;
         }
-        self.composer_lines = lines;
-        self.chat_input_editor.update(cx, |editor, cx| {
-            editor.set_mode(EditorMode::AutoHeight { min_lines: lines, max_lines: Some(lines.max(5)) });
-            cx.notify();
-        });
-        let _ = window;
+        let mode_changes = self.composer_height.is_some() != height.is_some();
+        self.composer_height = height;
+        if mode_changes {
+            self.chat_input_editor.update(cx, |editor, cx| {
+                editor.set_mode(match height {
+                    Some(_) => EditorMode::Full {
+                        scale_ui_elements_with_buffer_font_size: false,
+                        show_active_line_background: false,
+                        sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
+                    },
+                    None => EditorMode::AutoHeight { min_lines: 1, max_lines: Some(5) },
+                });
+                cx.notify();
+            });
+        }
         cx.notify();
+    }
+
+    /// Remembers a dragged size once the drag settles.
+    fn save_box_height(&mut self, edge: PanelEdge, cx: &mut Context<Self>) {
+        let height = match edge {
+            PanelEdge::Composer => self.composer_height,
+            PanelEdge::Header => self.header_height,
+        };
+        let value = height.map_or_else(|| "auto".to_string(), |height| height.to_string());
+        self.save_height_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+            cx.update(|cx| {
+                let kvp = db::kvp::KeyValueStore::global(cx);
+                db::write_and_log(cx, move || async move { kvp.write_kvp(edge.height_key().to_string(), value).await });
+            });
+        }));
     }
 
     fn may_lead(&self) -> bool {
@@ -10228,6 +10405,33 @@ impl BlueprintPanel {
             })
     }
 
+    /// The message box text, in the interface font on the panel's own
+    /// background, whether it grows with the text or has a dragged height.
+    fn render_chat_input(&self, cx: &Context<Self>) -> impl IntoElement {
+        let settings = theme_settings::ThemeSettings::get_global(cx);
+        let text = gpui::TextStyle {
+            color: cx.theme().colors().editor_foreground,
+            font_family: settings.ui_font.family.clone(),
+            font_features: settings.ui_font.features.clone(),
+            font_fallbacks: settings.ui_font.fallbacks.clone(),
+            font_size: gpui::rems(0.875).into(),
+            font_weight: settings.ui_font.weight,
+            line_height: gpui::relative(settings.buffer_line_height.value()),
+            ..Default::default()
+        };
+        editor::EditorElement::new(
+            &self.chat_input_editor,
+            editor::EditorStyle {
+                background: gpui::transparent_black(),
+                local_player: cx.theme().players().local(),
+                text,
+                syntax: cx.theme().syntax().clone(),
+                inlay_hints_style: editor::make_inlay_hints_style(cx),
+                ..Default::default()
+            },
+        )
+    }
+
     fn render_chat_composer(&self, cx: &Context<Self>) -> impl IntoElement {
         let in_session = self.connection == ConnectionState::Connected;
         v_flex()
@@ -10301,13 +10505,25 @@ impl BlueprintPanel {
                 )
             })
             .child(self.render_composer_utility_row(cx))
-            .child(
-                div()
+            .child({
+                let composer_box = self.composer_box.clone();
+                v_flex()
+                    .relative()
                     .px_2()
                     .pt_1()
                     .pb_2()
-                    .child(self.chat_input_editor.clone()),
-            )
+                    .child(
+                        gpui::canvas(move |bounds, _, _| composer_box.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .map(|this| match self.composer_height {
+                        Some(height) => this.h(gpui::px(height)).child(
+                            div().flex_1().min_h(gpui::px(0.)).child(self.render_chat_input(cx)),
+                        ),
+                        None => this.child(self.render_chat_input(cx)),
+                    })
+            })
             .child(
                 div()
                     .border_t_1()
@@ -11897,6 +12113,15 @@ mod tests {
         let typescript = "export function checkout(cart: Cart): Order {\n  return x;\n}\nconst y = 2;\n";
         assert_eq!(file_outline(typescript, 10), vec!["export function checkout(cart: Cart): Order"]);
         assert_eq!(file_outline(python, 2).len(), 2);
+    }
+
+    #[test]
+    fn dragged_heights_stay_in_range() {
+        assert_eq!(clamp_box_height(10., COMPOSER_MIN_HEIGHT, 500.), COMPOSER_MIN_HEIGHT);
+        assert_eq!(clamp_box_height(900., COMPOSER_MIN_HEIGHT, 500.), 500.);
+        assert_eq!(clamp_box_height(120.4, COMPOSER_MIN_HEIGHT, 500.), 120.);
+        // A panel too short for the minimum still gets the minimum.
+        assert_eq!(clamp_box_height(80., HEADER_MIN_HEIGHT, 20.), HEADER_MIN_HEIGHT);
     }
 
     #[test]

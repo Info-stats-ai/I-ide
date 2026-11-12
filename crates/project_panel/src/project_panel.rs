@@ -4923,11 +4923,10 @@ impl ProjectPanel {
             .zoomed_item()
             .and_then(|view| view.upgrade())
             .is_some_and(|view| view.entity_id() != panel_id)
-            || !workspace.all_docks().into_iter().any(|dock| {
-                dock.read(cx)
-                    .visible_panel()
-                    .is_some_and(|panel| panel.panel_id() == panel_id)
-            })
+            || !workspace
+                .all_docks()
+                .into_iter()
+                .any(|dock| dock.read(cx).is_panel_visible(panel_id))
         {
             return;
         }

@@ -125,7 +125,7 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let assistant_enabled = self.assistant_enabled;
-        let fs = self.fs.clone();
+        let workspace = self.workspace.clone();
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
                 let split_context = pane
@@ -204,29 +204,34 @@ impl TerminalPanel {
                             }),
                     )
                     .child({
-                        // Where the terminal docks is otherwise only reachable
-                        // by right-clicking its status-bar icon.
-                        let fs = fs.clone();
+                        // The side bars belong to the file tree, your agent and
+                        // I-mode, so the terminal docks only at the bottom; to
+                        // sit at a side it opens beside the editor instead.
+                        let workspace = workspace.clone();
                         PopoverMenu::new("terminal-pane-dock-position")
                             .trigger_with_tooltip(
                                 IconButton::new("terminal-dock-position", IconName::ArrowRightLeft)
                                     .icon_size(IconSize::Small),
-                                Tooltip::text("Move Terminal"),
+                                Tooltip::text("Move terminal"),
                             )
                             .anchor(Anchor::TopRight)
                             .menu(move |window, cx| {
-                                let fs = fs.clone();
+                                let workspace = workspace.clone();
                                 Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                                    for (label, dock) in [
-                                        ("Dock at Bottom", TerminalDockPosition::Bottom),
-                                        ("Dock Left", TerminalDockPosition::Left),
-                                        ("Dock Right (beside chat)", TerminalDockPosition::Right),
+                                    menu = menu.header("Terminal");
+                                    for (label, direction) in [
+                                        ("Beside the editor, right", SplitDirection::Right),
+                                        ("Beside the editor, left", SplitDirection::Left),
                                     ] {
-                                        let fs = fs.clone();
-                                        menu = menu.entry(label, None, move |_window, cx| {
-                                            settings::update_settings_file(fs.clone(), cx, move |settings, _| {
-                                                settings.terminal.get_or_insert_default().dock = Some(dock);
-                                            });
+                                        let workspace = workspace.clone();
+                                        menu = menu.entry(label, None, move |window, cx| {
+                                            workspace
+                                                .update(cx, |workspace, cx| {
+                                                    TerminalPanel::move_beside_editor(
+                                                        workspace, direction, window, cx,
+                                                    );
+                                                })
+                                                .ok();
                                         });
                                     }
                                     menu
@@ -861,6 +866,67 @@ impl TerminalPanel {
         pane.update(cx, |pane, cx| {
             pane.activate_item(item_index, true, focus, window, cx)
         })
+    }
+
+    /// Opens a new terminal in the editor area, split beside the code, so it
+    /// sits at a side without covering a side bar.
+    pub fn open_beside_editor(
+        workspace: &mut Workspace,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let beside_something = workspace.active_pane().read(cx).items_len() > 0;
+        let working_directory = default_working_directory(workspace, cx);
+        let opened = Self::add_center_terminal(workspace, window, cx, move |project, cx| {
+            project.create_terminal_shell(working_directory, cx)
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            opened.await?;
+            if beside_something {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let pane = workspace.active_pane().clone();
+                    workspace.split_and_move(pane, direction, window, cx);
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Moves the terminal shown in the bottom panel out of it and
+    /// beside the editor, keeping its shell and history. The bottom panel
+    /// closes once it has no terminals left.
+    pub fn move_beside_editor(
+        workspace: &mut Workspace,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let source_pane = workspace
+            .panel::<TerminalPanel>(cx)
+            .map(|panel| panel.read(cx).active_pane.clone());
+        let Some((source_pane, item)) = source_pane
+            .and_then(|pane| pane.read(cx).active_item().map(|item| (pane, item)))
+        else {
+            Self::open_beside_editor(workspace, direction, window, cx);
+            return;
+        };
+        let center = workspace.active_pane().clone();
+        if center == source_pane {
+            return;
+        }
+        let beside_something = center.read(cx).items_len() > 0;
+        let index = center.read(cx).items_len();
+        workspace::move_item(&source_pane, &center, item.item_id(), index, true, window, cx);
+        if beside_something {
+            workspace.split_and_move(center, direction, window, cx);
+        }
+        if source_pane.read(cx).items_len() == 0 {
+            workspace
+                .bottom_dock()
+                .update(cx, |dock, cx| dock.set_open(false, window, cx));
+        }
     }
 
     pub fn add_center_terminal(
@@ -1710,12 +1776,15 @@ impl Panel for TerminalPanel {
         self.active_pane.focus_handle(cx)
     }
 
-    fn position(&self, _window: &Window, cx: &App) -> DockPosition {
-        TerminalSettings::get_global(cx).dock.into()
+    fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+        // The side bars hold the file tree, your agent and I-mode, and a side
+        // bar shows one panel at a time, so a terminal there would hide one of
+        // them. Older "left"/"right" settings fall back to the bottom.
+        DockPosition::Bottom
     }
 
-    fn position_is_valid(&self, _: DockPosition) -> bool {
-        true
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        position == DockPosition::Bottom
     }
 
     fn starts_open(&self, _: &Window, cx: &App) -> bool {
@@ -1728,13 +1797,11 @@ impl Panel for TerminalPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if position != DockPosition::Bottom {
+            return;
+        }
         settings::update_settings_file(self.fs.clone(), cx, move |settings, _| {
-            let dock = match position {
-                DockPosition::Left => TerminalDockPosition::Left,
-                DockPosition::Bottom => TerminalDockPosition::Bottom,
-                DockPosition::Right => TerminalDockPosition::Right,
-            };
-            settings.terminal.get_or_insert_default().dock = Some(dock);
+            settings.terminal.get_or_insert_default().dock = Some(TerminalDockPosition::Bottom);
         });
     }
 

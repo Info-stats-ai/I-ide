@@ -16784,8 +16784,57 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_side_panels_stack(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let home = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            let other = cx.new(|cx| TestPanel::new(DockPosition::Right, 101, cx));
+            workspace.add_panel(home.clone(), window, cx);
+            workspace.add_panel(other.clone(), window, cx);
+            let dock = workspace.right_dock().clone();
+            // Panels sit in activation-priority order.
+            let (home_ix, other_ix) = (0, 1);
+
+            dock.update(cx, |dock, cx| {
+                dock.activate_panel(home_ix, window, cx);
+                dock.set_open(true, window, cx);
+                // Opening a second panel keeps the first in view.
+                dock.activate_panel(other_ix, window, cx);
+            });
+            let ids = [home.panel_id(), other.panel_id()];
+            assert!(ids.iter().all(|id| dock.read(cx).is_panel_visible(*id)));
+
+            // Hiding one of the two leaves the other filling the dock.
+            dock.update(cx, |dock, cx| {
+                assert!(dock.hide_stacked_panel(other_ix, window, cx));
+            });
+            let visible: Vec<_> = ids
+                .iter()
+                .filter(|id| dock.read(cx).is_panel_visible(**id))
+                .collect();
+            assert_eq!(visible.len(), 1);
+            assert!(dock.read(cx).is_open());
+        });
+    }
+
+    #[gpui::test]
     async fn test_panels(cx: &mut gpui::TestAppContext) {
         init_test(cx);
+        // One panel per dock, as in Zed; stacking is covered by
+        // `test_side_panels_stack`.
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.stack_side_panels = Some(false);
+                });
+            });
+        });
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;

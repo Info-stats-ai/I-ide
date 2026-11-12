@@ -193,25 +193,9 @@ impl CustomizeLayout {
             }
             Choice::TerminalBeside(direction) => {
                 workspace.update(cx, |workspace, cx| {
-                    let beside_something = workspace.active_pane().read(cx).items_len() > 0;
-                    let working_directory = terminal_view::default_working_directory(workspace, cx);
-                    let opened = terminal_view::terminal_panel::TerminalPanel::add_center_terminal(
-                        workspace,
-                        window,
-                        cx,
-                        move |project, cx| project.create_terminal_shell(working_directory, cx),
+                    terminal_view::terminal_panel::TerminalPanel::open_beside_editor(
+                        workspace, direction, window, cx,
                     );
-                    cx.spawn_in(window, async move |workspace, cx| {
-                        opened.await?;
-                        if beside_something {
-                            workspace.update_in(cx, |workspace, window, cx| {
-                                let pane = workspace.active_pane().clone();
-                                workspace.split_and_move(pane, direction, window, cx);
-                            })?;
-                        }
-                        anyhow::Ok(())
-                    })
-                    .detach_and_log_err(cx);
                 });
                 // The terminal takes focus; the menu has done its job.
                 cx.emit(DismissEvent);

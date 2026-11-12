@@ -2371,6 +2371,7 @@ dependencies = [
  "terminal",
  "text",
  "theme",
+ "theme_settings",
  "tiny_http",
  "tokio",
  "ui",

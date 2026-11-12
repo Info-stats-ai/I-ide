@@ -150,6 +150,11 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: false
     pub close_panel_on_toggle: Option<bool>,
+    /// Whether opening a panel in a side dock that already shows one keeps
+    /// both in view, one above the other, instead of replacing it.
+    ///
+    /// Default: true
+    pub stack_side_panels: Option<bool>,
     /// Window title template.
     ///
     /// Available variables are `${projectName}`, `${fileName}`,

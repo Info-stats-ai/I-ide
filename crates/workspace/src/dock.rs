@@ -280,12 +280,41 @@ impl From<&dyn PanelHandle> for AnyView {
 
 /// A container with a fixed [`DockPosition`] adjacent to a certain widown edge.
 /// Can contain multiple panels and show/hide itself with all contents.
+/// Dragged to move the line between two stacked panels.
+#[derive(Clone)]
+struct DraggedDockStack;
+
+impl Render for DraggedDockStack {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// Neither stacked panel gets shorter than this.
+const STACK_MIN_HEIGHT: f32 = 120.;
+/// The panel that was there first keeps most of the room.
+const STACK_DEFAULT_SPLIT: f32 = 0.6;
+
+/// The top panel's share of the height for a drag `offset` pixels down a
+/// stack `height` pixels tall, leaving both panels room.
+fn stack_split_for(offset: f32, height: f32) -> f32 {
+    let min = (STACK_MIN_HEIGHT / height).min(0.5);
+    (offset / height).clamp(min, 1. - min)
+}
+
 pub struct Dock {
     position: DockPosition,
     panel_entries: Vec<PanelEntry>,
     workspace: WeakEntity<Workspace>,
     is_open: bool,
     active_panel_index: Option<usize>,
+    /// A second panel kept in view in a side dock, so opening one panel
+    /// (e.g. Git) doesn't hide the one already there (e.g. I-mode).
+    stacked_panel_index: Option<usize>,
+    /// Whether the stacked panel sits above the active one.
+    stacked_on_top: bool,
+    /// Share of the dock's height the top panel gets when two are stacked.
+    stack_split: f32,
     focus_handle: FocusHandle,
     focus_follows_mouse: FocusFollowsMouse,
     restoration: DockRestoreState,
@@ -452,6 +481,9 @@ impl Dock {
                 workspace: workspace.downgrade(),
                 panel_entries: Default::default(),
                 active_panel_index: None,
+                stacked_panel_index: None,
+                stacked_on_top: true,
+                stack_split: STACK_DEFAULT_SPLIT,
                 is_open: false,
                 focus_handle: focus_handle.clone(),
                 focus_follows_mouse: WorkspaceSettings::get_global(cx).focus_follows_mouse,
@@ -587,6 +619,9 @@ impl Dock {
             self.is_open = open;
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(open, window, cx);
+            }
+            if let Some(stacked) = self.stacked_entry() {
+                stacked.panel.set_active(open, window, cx);
             }
 
             cx.notify();
@@ -803,6 +838,11 @@ impl Dock {
         {
             *active_index += 1;
         }
+        if let Some(stacked_index) = self.stacked_panel_index.as_mut()
+            && *stacked_index >= index
+        {
+            *stacked_index += 1;
+        }
         let size_state = panel.read(cx).initial_size_state(window, cx);
 
         self.panel_entries.insert(
@@ -903,14 +943,30 @@ impl Dock {
             .iter()
             .position(|entry| entry.panel.panel_id() == Entity::entity_id(panel))
         {
+            if let Some(stacked_index) = self.stacked_panel_index {
+                match panel_ix.cmp(&stacked_index) {
+                    std::cmp::Ordering::Less => self.stacked_panel_index = Some(stacked_index - 1),
+                    std::cmp::Ordering::Equal => self.stacked_panel_index = None,
+                    std::cmp::Ordering::Greater => {}
+                }
+            }
             if let Some(active_panel_index) = self.active_panel_index.as_mut() {
                 match panel_ix.cmp(active_panel_index) {
                     std::cmp::Ordering::Less => {
                         *active_panel_index -= 1;
                     }
                     std::cmp::Ordering::Equal => {
-                        self.active_panel_index = None;
-                        self.set_open(false, window, cx);
+                        // The stacked panel, if any, takes over the dock.
+                        match self.stacked_panel_index.take() {
+                            Some(stacked) => {
+                                self.active_panel_index =
+                                    Some(if stacked > panel_ix { stacked - 1 } else { stacked });
+                            }
+                            None => {
+                                self.active_panel_index = None;
+                                self.set_open(false, window, cx);
+                            }
+                        }
                     }
                     std::cmp::Ordering::Greater => {}
                 }
@@ -949,7 +1005,31 @@ impl Dock {
         cx: &mut Context<Self>,
     ) {
         if Some(panel_ix) != self.active_panel_index {
-            if let Some(active_panel) = self.active_panel_entry() {
+            // The stacked panel becomes the active one: both stay in view,
+            // in the same places.
+            if Some(panel_ix) == self.stacked_panel_index {
+                self.stacked_panel_index = self.active_panel_index;
+                self.active_panel_index = Some(panel_ix);
+                self.stacked_on_top = !self.stacked_on_top;
+                cx.notify();
+                return;
+            }
+
+            let stacks = self.stacks_panels(cx)
+                && self.is_open
+                && self.stacked_panel_index.is_none()
+                && self.active_panel_index.is_some();
+            if stacks {
+                // Keep the open panel where it is and put the new one below,
+                // at the same width.
+                self.stacked_panel_index = self.active_panel_index;
+                self.stacked_on_top = true;
+                if let Some(width) = self.active_panel_entry().map(|entry| entry.size_state)
+                    && let Some(entry) = self.panel_entries.get_mut(panel_ix)
+                {
+                    entry.size_state = width;
+                }
+            } else if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(false, window, cx);
             }
 
@@ -960,6 +1040,55 @@ impl Dock {
 
             cx.notify();
         }
+    }
+
+    /// Side docks show up to two panels, one above the other; the bottom dock
+    /// shows one.
+    fn stacks_panels(&self, cx: &App) -> bool {
+        self.position != DockPosition::Bottom && WorkspaceSettings::get_global(cx).stack_side_panels
+    }
+
+    fn stacked_entry(&self) -> Option<&PanelEntry> {
+        let index = self.stacked_panel_index?;
+        (Some(index) != self.active_panel_index)
+            .then(|| self.panel_entries.get(index))
+            .flatten()
+    }
+
+    /// Whether the panel is on screen in this dock, alone or stacked.
+    pub fn is_panel_visible(&self, panel_id: EntityId) -> bool {
+        self.is_open
+            && (self.active_panel_entry().is_some_and(|entry| entry.panel.panel_id() == panel_id)
+                || self.stacked_entry().is_some_and(|entry| entry.panel.panel_id() == panel_id))
+    }
+
+    /// Takes one of two stacked panels out of view; the other fills the dock.
+    /// Returns false when the panel isn't part of a stack.
+    pub fn hide_stacked_panel(
+        &mut self,
+        panel_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(stacked) = self.stacked_panel_index else {
+            return false;
+        };
+        if panel_ix == stacked {
+            self.stacked_panel_index = None;
+        } else if Some(panel_ix) == self.active_panel_index {
+            self.active_panel_index = Some(stacked);
+            self.stacked_panel_index = None;
+        } else {
+            return false;
+        }
+        if let Some(entry) = self.panel_entries.get(panel_ix) {
+            entry.panel.set_active(false, window, cx);
+        }
+        if let Some(active) = self.active_panel_entry() {
+            active.panel.activation_focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+        true
     }
 
     pub fn visible_panel(&self) -> Option<&Arc<dyn PanelHandle>> {
@@ -1209,6 +1338,106 @@ impl Dock {
         cx.notify();
     }
 
+    /// Two panels, one above the other. The lower one has a slim header with
+    /// its name and a button to hide it; drag the header to share the
+    /// height, double-click it to go back to the usual split.
+    fn render_stack(
+        &self,
+        top: &PanelEntry,
+        bottom: &PanelEntry,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let hover = colors.ghost_element_hover;
+        let bottom_id = bottom.panel.panel_id();
+        let name = bottom.panel.icon_tooltip(window, cx).unwrap_or("Panel");
+        let icon = bottom.panel.icon(window, cx);
+        v_flex()
+            .id("dock-stack")
+            .size_full()
+            .child(
+                div()
+                    .w_full()
+                    .h(gpui::relative(self.stack_split))
+                    .min_h(px(STACK_MIN_HEIGHT))
+                    .overflow_hidden()
+                    .child(
+                        top.panel
+                            .to_any()
+                            .cached(StyleRefinement::default().v_flex().size_full()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("dock-stack-split")
+                    .w_full()
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .gap_1p5()
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .bg(colors.title_bar_background)
+                    .cursor_row_resize()
+                    .hover(move |style| style.bg(hover))
+                    .when_some(icon, |this, icon| {
+                        this.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
+                    })
+                    .child(Label::new(name).size(LabelSize::XSmall).color(Color::Muted))
+                    .child(div().flex_1())
+                    .child(
+                        IconButton::new("dock-stack-hide", IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text(format!("Hide {name}")))
+                            .on_click(cx.listener(move |dock, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(ix) = dock
+                                    .panel_entries
+                                    .iter()
+                                    .position(|entry| entry.panel.panel_id() == bottom_id)
+                                {
+                                    dock.hide_stacked_panel(ix, window, cx);
+                                }
+                            })),
+                    )
+                    .tooltip(Tooltip::text("Drag to resize · double-click to reset"))
+                    .on_drag(DraggedDockStack, |dragged, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| dragged.clone())
+                    })
+                    .on_click(cx.listener(|dock, event: &gpui::ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            dock.stack_split = STACK_DEFAULT_SPLIT;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(STACK_MIN_HEIGHT))
+                    .overflow_hidden()
+                    .child(
+                        bottom
+                            .panel
+                            .to_any()
+                            .cached(StyleRefinement::default().v_flex().size_full()),
+                    ),
+            )
+            .on_drag_move(cx.listener(|dock, event: &gpui::DragMoveEvent<DraggedDockStack>, _, cx| {
+                let height = f32::from(event.bounds.size.height);
+                if height <= 0. {
+                    return;
+                }
+                let offset = f32::from(event.event.position.y - event.bounds.top());
+                dock.stack_split = stack_split_for(offset, height);
+                cx.notify();
+            }))
+    }
+
     pub fn toggle_action(&self) -> Box<dyn Action> {
         match self.position {
             DockPosition::Left => crate::ToggleLeftDock.boxed_clone(),
@@ -1268,7 +1497,7 @@ impl Dock {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context();
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
@@ -1357,12 +1586,22 @@ impl Render for Dock {
                             Axis::Horizontal => this.w_full().h_full(),
                             Axis::Vertical => this.h_full().w_full(),
                         })
-                        .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
-                        ),
+                        .map(|this| match self.stacked_entry() {
+                            Some(stacked) if !entry.panel.is_zoomed(window, cx) => {
+                                let (top, bottom) = if self.stacked_on_top {
+                                    (stacked, entry)
+                                } else {
+                                    (entry, stacked)
+                                };
+                                this.child(self.render_stack(top, bottom, window, cx))
+                            }
+                            _ => this.child(
+                                entry
+                                    .panel
+                                    .to_any()
+                                    .cached(StyleRefinement::default().v_flex().size_full()),
+                            ),
+                        }),
                 )
                 .when(self.resizable(cx), |this| {
                     this.child(create_resize_handle())
@@ -1391,6 +1630,7 @@ impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dock = self.dock.read(cx);
         let active_index = dock.active_panel_index;
+        let stacked_index = dock.stacked_entry().and(dock.stacked_panel_index);
         let is_open = dock.is_open;
         let dock_position = dock.position;
 
@@ -1419,10 +1659,18 @@ impl Render for PanelButtons {
                 let supports_flexible = panel.supports_flexible_size(cx);
                 let currently_flexible = panel.has_flexible_size(window, cx);
                 let dock_for_menu = dock_entity.clone();
+                let dock_for_button = dock_entity.clone();
                 let workspace_for_menu = workspace.clone();
 
-                let is_active_button = Some(i) == active_index && is_open;
-                let (action, tooltip) = if is_active_button {
+                let in_stack = is_open
+                    && stacked_index.is_some()
+                    && (Some(i) == active_index || Some(i) == stacked_index);
+                let is_active_button = (Some(i) == active_index && is_open) || in_stack;
+                let (action, tooltip) = if in_stack {
+                    let action = dock.toggle_action();
+                    let tooltip: SharedString = format!("Hide {}", icon_tooltip).into();
+                    (action, tooltip)
+                } else if is_active_button {
                     let action = dock.toggle_action();
 
                     let tooltip: SharedString =
@@ -1540,7 +1788,16 @@ impl Render for PanelButtons {
                                 .aria_label(icon_tooltip)
                                 .on_click({
                                     let action = action.boxed_clone();
+                                    let dock = dock_for_button.clone();
                                     move |_, window, cx| {
+                                        // One of two stacked panels: hide just that one.
+                                        if in_stack
+                                            && dock.update(cx, |dock, cx| {
+                                                dock.hide_stacked_panel(i, window, cx)
+                                            })
+                                        {
+                                            return;
+                                        }
                                         window.focus(&focus_handle, cx);
                                         window.dispatch_action(action.boxed_clone(), cx)
                                     }

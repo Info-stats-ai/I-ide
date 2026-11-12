@@ -1760,11 +1760,10 @@ impl AgentPanel {
             .map(|panel| {
                 let panel_id = Entity::entity_id(&panel);
 
-                workspace_read.all_docks().iter().any(|dock| {
-                    dock.read(cx)
-                        .visible_panel()
-                        .is_some_and(|visible_panel| visible_panel.panel_id() == panel_id)
-                })
+                workspace_read
+                    .all_docks()
+                    .iter()
+                    .any(|dock| dock.read(cx).is_panel_visible(panel_id))
             })
             .unwrap_or(false)
     }

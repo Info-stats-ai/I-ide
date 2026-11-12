@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Wrap an already built release binary into I.app and I-<arch>.dmg for testers.
+#
+#   ZED_RELEASE_CHANNEL=stable cargo build --release -p i-ide
+#   script/package-tester-mac
+#
+# The app is ad-hoc signed, not notarized: on first open testers go to
+# System Settings > Privacy & Security > Open Anyway (see the download page).
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+binary="target/release/i-ide"
+out="target/tester"
+app="$out/dmg/I.app"
+arch="$(uname -m)"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/zed/Cargo.toml | head -1)"
+
+[[ -x "$binary" ]] || { echo "Build first: ZED_RELEASE_CHANNEL=stable cargo build --release -p i-ide"; exit 1; }
+if strings "$binary" | grep -q "^I Dev$" && ! strings "$binary" | grep -q "dev.iide.I$"; then
+  echo "warning: this looks like a dev-channel build"
+fi
+
+rm -rf "$out"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+
+echo "Copying binary (without debug symbols)"
+cp "$binary" "$app/Contents/MacOS/i-ide"
+strip -S "$app/Contents/MacOS/i-ide"
+
+echo "Making the app icon"
+iconset="$out/I.iconset"
+mkdir -p "$iconset"
+src="crates/zed/resources/app-icon@2x.png"
+for size in 16 32 128 256 512; do
+  sips -z $size $size "$src" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  sips -z $((size * 2)) $((size * 2)) "$src" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/I.icns"
+cp crates/zed/resources/Document.icns "$app/Contents/Resources/Document.icns"
+rm -rf "$iconset"
+
+echo "Writing Info.plist"
+{
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleDisplayName</key><string>I</string>
+<key>CFBundleExecutable</key><string>i-ide</string>
+<key>CFBundleIconFile</key><string>I.icns</string>
+<key>CFBundleIdentifier</key><string>dev.iide.I</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleName</key><string>I</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>${version}</string>
+<key>CFBundleVersion</key><string>${version}</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+<key>LSMinimumSystemVersion</key><string>10.15.7</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>CFBundleURLTypes</key>
+<array><dict><key>CFBundleURLName</key><string>I</string><key>CFBundleURLSchemes</key><array><string>i-ide</string></array></dict></array>
+PLIST
+  for fragment in crates/zed/resources/info/*.plist; do cat "$fragment"; echo; done
+  echo "</dict>"
+  echo "</plist>"
+} >"$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist" >/dev/null
+
+echo "Signing (ad hoc)"
+codesign --force --deep --sign - "$app"
+codesign --verify --deep "$app"
+
+echo "Making the disk image"
+ln -s /Applications "$out/dmg/Applications"
+dmg="$out/I-${version}-${arch}.dmg"
+hdiutil create -volname "I" -srcfolder "$out/dmg" -ov -format UDZO "$dmg" >/dev/null
+rm "$out/dmg/Applications"
+
+echo
+echo "App:  $app"
+echo "DMG:  $dmg ($(du -h "$dmg" | cut -f1))"
