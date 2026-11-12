@@ -8796,6 +8796,7 @@ impl BlueprintPanel {
             .children(self.render_session_area(cx).map(|area| {
                 let header_box = self.header_box.clone();
                 v_flex()
+                    .flex_shrink_0()
                     .child(
                         v_flex()
                             .id("blueprint_session_header")
