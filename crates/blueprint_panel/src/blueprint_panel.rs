@@ -9345,7 +9345,13 @@ impl BlueprintPanel {
             .size_full()
             .overflow_y_scroll()
             .child(self.render_presence_and_metrics(cx))
-            .when(self.weekly.is_some(), |this| this.child(self.render_weekly(cx)))
+            // Only when there's something to show: a row of zeros is noise.
+            .when(
+                self.weekly.as_ref().is_some_and(|week| {
+                    week.conflicts_caught > 0 || week.agent_collisions > 0 || week.live_merges > 0
+                }),
+                |this| this.child(self.render_weekly(cx)),
+            )
             .children(self.render_pending_plan(cx))
             .when(!self.session_changes.is_empty(), |this| this.child(self.render_session_changes(cx)))
             .when(!self.digest.is_empty(), |this| {
@@ -9675,9 +9681,9 @@ impl BlueprintPanel {
                     // Zero after real tokens means the provider gave no price
                     // for the model, not that it was free.
                     Label::new(if self.local_usage_cost_usd > 0.0 {
-                        format!("Your key: {} tokens · ${:.4}", self.local_usage_tokens, self.local_usage_cost_usd)
+                        format!("Your AI use: {} · ${:.2}", format_tokens(self.local_usage_tokens), self.local_usage_cost_usd)
                     } else {
-                        format!("Your key: {} tokens (no price reported for this model)", self.local_usage_tokens)
+                        format!("Your AI use: {}", format_tokens(self.local_usage_tokens))
                     })
                     .color(Color::Muted),
                 )
