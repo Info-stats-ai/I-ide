@@ -735,6 +735,36 @@ fn open_panel_at_form(workspace: &mut Workspace, form: SessionForm, window: &mut
     .detach_and_log_err(cx);
 }
 
+const FIRST_RUN_SHOWN_KEY: &str = "i_mode_panel_shown_once";
+
+/// Adds the I-mode panel when a window opens, if I-mode is on, so it is part
+/// of the window from the start. The very first time, it also opens, so a new
+/// user sees I-mode instead of a plain editor; after that the window keeps
+/// whatever the user left open.
+pub async fn add_at_startup(workspace: WeakEntity<Workspace>, mut cx: AsyncWindowContext) -> anyhow::Result<()> {
+    let wanted = workspace.update(&mut cx, |workspace, cx| {
+        CollabModeSetting::is_multi_user(cx) && workspace.panel::<BlueprintPanel>(cx).is_none()
+    })?;
+    if !wanted {
+        return Ok(());
+    }
+    let panel = BlueprintPanel::load(workspace.clone(), cx.clone()).await?;
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        if workspace.panel::<BlueprintPanel>(cx).is_some() {
+            return;
+        }
+        workspace.add_panel(panel, window, cx);
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        if kvp.read_kvp(FIRST_RUN_SHOWN_KEY).log_err().flatten().is_none() {
+            workspace.open_panel::<BlueprintPanel>(window, cx);
+            db::write_and_log(cx, move || async move {
+                kvp.write_kvp(FIRST_RUN_SHOWN_KEY.to_string(), "true".to_string()).await
+            });
+        }
+    })?;
+    Ok(())
+}
+
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|workspace, _: &ToggleTeamActivity, window, cx| {
@@ -1059,6 +1089,11 @@ pub struct SessionMetrics {
     pub agent_collisions: u64,
     pub llm_calls: u64,
     pub estimated_cost_usd: f64,
+    // The shared AI key: what this session used today, and its daily cap.
+    #[serde(default)]
+    pub spent_today_usd: f64,
+    #[serde(default)]
+    pub daily_cap_usd: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1288,6 +1323,11 @@ enum ServerNotice {
         #[serde(default)]
         origin: Option<String>,
         content: String,
+    },
+    // Something the server wants only this person to know, such as a file
+    // it refused to share.
+    Notice {
+        message: String,
     },
 }
 
@@ -1637,6 +1677,11 @@ pub struct BlueprintPanel {
     digest_markdown: Option<Entity<Markdown>>,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
+    // The session Team activity was last opened for automatically; closing
+    // the panel afterwards sticks until the next session.
+    activity_opened_for: Option<SharedString>,
+    // Files held back from sharing that their owner was already told about.
+    held_back: HashSet<String>,
     // Only known client-side for whoever *created* the session (we already
     // have the name they typed, before the server round-trip) — joining a
     // session doesn't currently get the name back from the server, so this
@@ -2111,6 +2156,8 @@ impl BlueprintPanel {
                 digest_markdown: None,
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
+                activity_opened_for: None,
+                held_back: HashSet::new(),
                 current_session_name: None,
                 current_session_goal: None,
                 is_owner: false,
@@ -5544,18 +5591,45 @@ impl BlueprintPanel {
         self.share_file(path, content, false, cx);
     }
 
+    /// Why a file stays on this machine, in words for its owner; `None` when
+    /// it may be shared. `content` is checked for keys when given.
+    fn sharing_refusal(&self, path: &str, content: Option<&str>) -> Option<String> {
+        if is_sensitive_path(path) {
+            return Some(format!("Not shared: {path} is a file that usually holds keys or passwords."));
+        }
+        if path_is_private(path, &self.private_paths) {
+            return Some(format!("Not shared: {path} is in your private paths."));
+        }
+        if content.is_some_and(contains_secret) {
+            return Some(format!(
+                "Not shared: {path} looks like it contains a key or password. Remove it, or add the file to Private paths."
+            ));
+        }
+        None
+    }
+
+    /// Says once per file why it was held back, so saving again and again
+    /// doesn't repeat it.
+    fn note_held_back(&mut self, path: &str, reason: String, cx: &mut Context<Self>) {
+        if self.held_back.insert(path.to_string()) {
+            self.show_toast(NoticeTone::Problem, reason.into(), cx);
+        }
+    }
+
     fn share_file(&mut self, path: String, content: String, automatic: bool, cx: &mut Context<Self>) {
         if self.connection != ConnectionState::Connected {
             self.push_system_message("Join a session to sync files with your team.".into(), cx);
             return;
         }
-        if is_sensitive_path(&path) {
-            self.push_system_message(
-                format!("{path} may hold secrets, so it isn't synced. Share what teammates need some other way.").into(),
-                cx,
-            );
+        if let Some(reason) = self.sharing_refusal(&path, Some(&content)) {
+            if automatic {
+                self.note_held_back(&path, reason, cx);
+            } else {
+                self.show_toast(NoticeTone::Problem, reason.into(), cx);
+            }
             return;
         }
+        self.held_back.remove(&path);
         self.clear_unsynced_prompt(&path, cx);
         // Either this panel's agent or the Agent panel's wrote it.
         // Shared means done with: the file is free for the next agent.
@@ -7110,7 +7184,28 @@ impl BlueprintPanel {
         task.detach();
     }
 
-    fn send_wire_message(&mut self, message: BlueprintMessage, cx: &mut Context<Self>) {
+    fn send_wire_message(&mut self, mut message: BlueprintMessage, cx: &mut Context<Self>) {
+        // The last check before anything leaves this machine, whichever
+        // part of the panel is sending: private and secret files stay here,
+        // and keys typed or pasted into chat are masked.
+        match &mut message {
+            BlueprintMessage::FileSave { path, content, .. } => {
+                if let Some(reason) = self.sharing_refusal(path, Some(content)) {
+                    let path = path.clone();
+                    self.note_held_back(&path, reason, cx);
+                    return;
+                }
+            }
+            BlueprintMessage::BufferJoin { path } | BlueprintMessage::BufferOp { path, .. } => {
+                if self.sharing_refusal(path, None).is_some() {
+                    return;
+                }
+            }
+            BlueprintMessage::Chat { text, .. } | BlueprintMessage::AiReply { text, .. } => {
+                *text = redact_secrets(text);
+            }
+            _ => {}
+        }
         let Some(outgoing) = self.outgoing.as_ref() else {
             self.push_system_message("Not connected to a session.".into(), cx);
             return;
@@ -7470,6 +7565,9 @@ impl BlueprintPanel {
                     } else {
                         cx.notify();
                     }
+                }
+                ServerNotice::Notice { message } => {
+                    self.show_toast(NoticeTone::Problem, truncate_for_prompt(&message, 300).into(), cx);
                 }
                 ServerNotice::FileSaved {
                     path,
@@ -9848,9 +9946,24 @@ impl BlueprintPanel {
                         // below is the other half, and the two must never be
                         // added together: they're different money, from
                         // different keys, tracked in different places.
-                        Label::new(format!("Shared key cost: ${:.4}", self.metrics.estimated_cost_usd))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
+                        {
+                            let (spent, cap) = (self.metrics.spent_today_usd, self.metrics.daily_cap_usd);
+                            let (text, color) = if cap <= 0.0 {
+                                (format!("Shared AI: ${:.2}", self.metrics.estimated_cost_usd), Color::Muted)
+                            } else if spent >= cap {
+                                (format!("Shared AI: today's ${cap:.2} limit reached"), Color::Error)
+                            } else if spent >= cap * 0.8 {
+                                (format!("Shared AI today: ${spent:.2} of ${cap:.2}"), Color::Warning)
+                            } else {
+                                (format!("Shared AI today: ${spent:.2} of ${cap:.2}"), Color::Muted)
+                            };
+                            h_flex()
+                                .id("blueprint_shared_ai_cost")
+                                .child(Label::new(text).size(LabelSize::XSmall).color(color))
+                                .tooltip(Tooltip::text(
+                                    "The session's shared AI (summaries, task plans, @agent). It stops at the daily limit; your own AI is separate and keeps working.",
+                                ))
+                        },
                     )),
             ))
             .when(self.local_usage_tokens > 0, |this| {
@@ -10935,33 +11048,129 @@ fn is_sensitive_path(path: &str) -> bool {
     })
 }
 
-/// Masks things that look like API keys or tokens before text leaves this
-/// machine — an agent can read a key out of a file or command output and
-/// repeat it in a reply that the whole session sees.
-fn redact_secrets(text: &str) -> String {
-    const PREFIXES: [&str; 9] = ["sk-ant-", "sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AKIA", "AIza"];
-    const MIN_SECRET_LEN: usize = 20;
+const SECRET_TOKEN_PREFIXES: [&str; 20] = [
+    "sk-ant-", "sk-proj-", "sk_live_", "sk_test_", "rk_live_", "sk-", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_",
+    "glpat-", "xoxb-", "xoxp-", "xoxa-", "xapp-", "AKIA", "AIza", "hf_", "npm_",
+];
+const SECRET_ASSIGNED_NAMES: [&str; 8] =
+    ["password", "passwd", "secret", "api_key", "apikey", "access_token", "auth_token", "private_key"];
+
+/// The secret-looking spans of `text`, as byte ranges in order: API keys and
+/// tokens by their prefix, JSON Web Tokens, private key blocks, and values
+/// assigned to names like `password` or `api_key` when the value looks
+/// generated. Kept the same as the server's `guard.rs`, which checks again.
+fn secret_spans(text: &str) -> Vec<(usize, usize)> {
+    const MIN_TOKEN_LEN: usize = 20;
+    const MIN_ASSIGNED_LEN: usize = 12;
     let is_token_char = |character: char| character.is_ascii_alphanumeric() || character == '-' || character == '_';
-    let mut output = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        let starts_token = output.chars().last().is_none_or(|previous| !is_token_char(previous));
-        let token_len = rest.find(|character: char| !is_token_char(character)).unwrap_or(rest.len());
-        let token = &rest[..token_len];
-        if starts_token
-            && token_len >= MIN_SECRET_LEN
-            && PREFIXES.iter().any(|prefix| token.starts_with(prefix))
-        {
-            output.push_str("[redacted secret]");
-            rest = &rest[token_len..];
+    let is_jwt = |word: &str| {
+        let parts: Vec<&str> = word.split('.').collect();
+        parts.len() == 3
+            && parts[0].starts_with("eyJ")
+            && parts[1].starts_with("eyJ")
+            && parts.iter().all(|part| part.len() >= 10 && part.chars().all(is_token_char))
+    };
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+
+    let mut from = 0;
+    while let Some(found) = text[from..].find("-----BEGIN ") {
+        let start = from + found;
+        let header_end = text[start..].find('\n').map_or(text.len(), |offset| start + offset);
+        if !text[start..header_end].contains("PRIVATE KEY") {
+            from = start + 11;
             continue;
         }
-        let Some(character) = rest.chars().next() else {
+        let end = match text[start..].find("-----END ") {
+            Some(offset) => {
+                let footer = start + offset;
+                text[footer..].find('\n').map_or(text.len(), |line_end| footer + line_end)
+            }
+            None => text.len(),
+        };
+        spans.push((start, end));
+        from = end;
+    }
+
+    let mut index = 0;
+    while index < text.len() {
+        let Some(character) = text[index..].chars().next() else {
             break;
         };
-        output.push(character);
-        rest = &rest[character.len_utf8()..];
+        if !is_token_char(character) {
+            index += character.len_utf8();
+            continue;
+        }
+        let word_len = text[index..]
+            .find(|c: char| !(is_token_char(c) || c == '.'))
+            .unwrap_or(text.len() - index);
+        let word = &text[index..index + word_len];
+        let token = &word[..word.find('.').unwrap_or(word.len())];
+        let trimmed = word.trim_end_matches('.');
+        if is_jwt(trimmed) {
+            spans.push((index, index + trimmed.len()));
+        } else if token.len() >= MIN_TOKEN_LEN && SECRET_TOKEN_PREFIXES.iter().any(|prefix| token.starts_with(prefix)) {
+            spans.push((index, index + token.len()));
+        }
+        index += word_len.max(1);
     }
+
+    let lower = text.to_ascii_lowercase();
+    for name in SECRET_ASSIGNED_NAMES {
+        let mut from = 0;
+        while let Some(found) = lower[from..].find(name) {
+            let name_end = from + found + name.len();
+            from = name_end;
+            let after_name = text[name_end..].trim_start_matches(['"', '\'', ' ', '\t']);
+            let Some(after_sign) = after_name.strip_prefix('=').or_else(|| after_name.strip_prefix(':')) else {
+                continue;
+            };
+            let value_text = after_sign.trim_start_matches([' ', '\t', '"', '\'']);
+            let value_start = text.len() - value_text.len();
+            let value_len = value_text
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == ';')
+                .unwrap_or(value_text.len());
+            let value = &value_text[..value_len];
+            let looks_generated = value.len() >= MIN_ASSIGNED_LEN
+                && value.chars().all(|c| c.is_ascii_graphic() && !"(){}$".contains(c))
+                && value.chars().any(|c| c.is_ascii_digit())
+                && value.chars().any(|c| c.is_ascii_alphabetic());
+            if looks_generated {
+                spans.push((value_start, value_start + value_len));
+            }
+        }
+    }
+
+    spans.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+fn contains_secret(text: &str) -> bool {
+    !secret_spans(text).is_empty()
+}
+
+/// Masks things that look like keys, tokens or passwords before text leaves
+/// this machine — an agent can read a key out of a file or command output
+/// and repeat it in a reply that the whole session sees.
+fn redact_secrets(text: &str) -> String {
+    let spans = secret_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        output.push_str(&text[at..start]);
+        output.push_str("[redacted secret]");
+        at = end;
+    }
+    output.push_str(&text[at..]);
     output
 }
 
@@ -12164,9 +12373,56 @@ impl Focusable for BlueprintPanel {
 
 impl EventEmitter<PanelEvent> for BlueprintPanel {}
 
+impl BlueprintPanel {
+    /// Shows Team activity under the files the first time a session
+    /// connects, so tasks and teammates are in view without hunting for the
+    /// panel. Once per session: if it's then closed, it stays closed.
+    fn open_team_activity_for_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.connection, ConnectionState::Connected) {
+            return;
+        }
+        let Some(session_id) = self.current_session_id.clone() else {
+            return;
+        };
+        if self.activity_opened_for.as_ref() == Some(&session_id) {
+            return;
+        }
+        self.activity_opened_for = Some(session_id);
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    let Some(activity) = workspace.panel::<TeamActivityPanel>(cx) else {
+                        return;
+                    };
+                    for dock in workspace.all_docks() {
+                        let Some(index) = dock.read(cx).panel_index_for_type::<TeamActivityPanel>() else {
+                            continue;
+                        };
+                        if dock.read(cx).is_panel_visible(Entity::entity_id(&activity)) {
+                            return;
+                        }
+                        dock.update(cx, |dock, cx| {
+                            // Open the dock first so the panel that was
+                            // there (usually the files) stays on top.
+                            if !dock.is_open() {
+                                dock.set_open(true, window, cx);
+                            }
+                            if dock.active_panel_index() != Some(index) {
+                                dock.activate_panel(index, window, cx);
+                            }
+                        });
+                    }
+                })
+                .ok();
+        });
+    }
+}
+
 impl Render for BlueprintPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let i_mode_on = CollabModeSetting::is_multi_user(cx);
+        self.open_team_activity_for_new_session(window, cx);
         // The actual gate: with I-mode off, nothing below this header
         // renders at all — no login, no session controls, no chat — so
         // toggling it is a real, visible transformation instead of an
@@ -12738,6 +12994,22 @@ mod tests {
         }
         for path in ["src/env.rs", "environment.md", "keyboard.py"] {
             assert!(resolve_project_path(root, path).is_ok(), "{path} should be allowed");
+        }
+    }
+
+    #[test]
+    fn secrets_are_found_in_files_and_ordinary_code_is_left_alone() {
+        assert!(contains_secret("DB_PASSWORD=x9Kq2mVb71LpZ3"));
+        assert!(contains_secret("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"));
+        assert!(contains_secret("auth eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"));
+        for text in [
+            "password = \"changeme\"",
+            "secret = load_secret(\"vault/path\")",
+            "self.api_key = api_key",
+            "raise ShopError(\"Sold out\")",
+            "see docs/token_handling.md for how access_token rotation works",
+        ] {
+            assert!(!contains_secret(text), "{text}");
         }
     }
 

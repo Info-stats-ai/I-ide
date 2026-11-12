@@ -147,7 +147,7 @@
   "helix_mode": false,
   // Whether "I" runs single-user (clean solo editor, no collaboration UI)
   // or multi-user (login, peers, shared blueprint). Can be "single" or "multi".
-  "collab_mode": "single",
+  "collab_mode": "multi",
   // Whether to show the informational hover box when moving the mouse
   // over symbols in the editor.
   "hover_popover_enabled": true,
