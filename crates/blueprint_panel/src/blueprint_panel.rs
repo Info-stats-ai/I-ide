@@ -439,6 +439,23 @@ const AGENT_STEP_HISTORY: usize = 60;
 
 const TERMINAL_AGENT: &str = "Terminal";
 
+fn share_outlines_key(user_id: &str) -> String {
+    format!("blueprint_share_outlines:{user_id}")
+}
+
+/// Where teammates' versions wait while this person reviews them: readable
+/// by every AI on this machine, never part of the working copy, never shared.
+const TEAM_MIRROR_DIR: &str = ".i-ide/team";
+
+/// What a teammate's saved-but-unsent file defines.
+#[derive(Clone)]
+struct UnsentOutline {
+    user_id: String,
+    outline: Vec<String>,
+    // Orders it against agent steps, for "NEW" in the live update.
+    seq: u64,
+}
+
 fn share_terminal_key(user_id: &str) -> String {
     format!("blueprint_share_terminal:{user_id}")
 }
@@ -960,6 +977,10 @@ enum BlueprintMessage {
     // whenever the local selection moves. Purely ephemeral — see the
     // matching `ClientMessage::CursorMoved` doc comment server-side.
     CursorMoved { sender: String, path: String, row: u32 },
+    // "I received this file": in my copy now, or waiting for my review.
+    FileAck { path: String, applied: bool },
+    // What a saved-but-unsent file defines: signatures only, never its body.
+    FilePreview { path: String, outline: Vec<String> },
     // The files this user's agents hold right now; replaces the last set.
     SetClaims { claims: Vec<WireClaim> },
     // Older chat messages than `before_id`, answered with `chat_page`.
@@ -1065,6 +1086,43 @@ struct FileChangeSummary {
     removed: usize,
     #[serde(default)]
     authors: Vec<ChangeAuthor>,
+}
+
+/// Where one file stands between this machine and the team.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileSyncState {
+    /// A teammate's version is waiting; it isn't in this copy yet.
+    ToReview,
+    /// Saved here, but the team doesn't have it yet.
+    NotSent,
+    /// Private or holding a key: it stays on this machine.
+    HeldBack,
+    /// This copy and the team's are the same.
+    InSync,
+}
+
+#[derive(Debug, Clone)]
+struct FileSyncStatus {
+    state: FileSyncState,
+    /// Who last changed the team's version.
+    by: Option<String>,
+    at: std::time::Instant,
+    /// Teammates who confirmed receiving the version this person sent:
+    /// true when it's in their copy, false while they review it.
+    received: HashMap<String, bool>,
+}
+
+/// The rows shown under "Files", most urgent first.
+fn sorted_sync_rows(files: &HashMap<String, FileSyncStatus>) -> Vec<(&String, &FileSyncStatus)> {
+    let mut rows: Vec<(&String, &FileSyncStatus)> = files.iter().collect();
+    let rank = |state: FileSyncState| match state {
+        FileSyncState::ToReview => 0,
+        FileSyncState::NotSent => 1,
+        FileSyncState::HeldBack => 2,
+        FileSyncState::InSync => 3,
+    };
+    rows.sort_by(|a, b| rank(a.1.state).cmp(&rank(b.1.state)).then(b.1.at.cmp(&a.1.at)).then(a.0.cmp(b.0)));
+    rows
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1328,6 +1386,19 @@ enum ServerNotice {
     // it refused to share.
     Notice {
         message: String,
+    },
+    // A teammate received a synced file: applied, or held for their review.
+    FileAck {
+        path: String,
+        user_id: String,
+        applied: bool,
+    },
+    // What a teammate's saved-but-unsent file defines.
+    FilePreview {
+        path: String,
+        user_id: String,
+        #[serde(default)]
+        outline: Vec<String>,
     },
 }
 
@@ -1682,6 +1753,16 @@ pub struct BlueprintPanel {
     activity_opened_for: Option<SharedString>,
     // Files held back from sharing that their owner was already told about.
     held_back: HashSet<String>,
+    // Every file that moved (or was kept from moving) this session, and
+    // where it stands now.
+    file_sync: HashMap<String, FileSyncStatus>,
+    // Teammates' files that are saved but not sent yet, by path: what they
+    // define, so this person's AIs can build against them without waiting.
+    unsent_outlines: HashMap<String, UnsentOutline>,
+    // Whether the outlines of this person's own unsent files go out.
+    share_outlines: bool,
+    // The outline last sent per path, so an unchanged one isn't resent.
+    sent_outlines: HashMap<String, Vec<String>>,
     // Only known client-side for whoever *created* the session (we already
     // have the name they typed, before the server round-trip) — joining a
     // session doesn't currently get the name back from the server, so this
@@ -1816,6 +1897,7 @@ pub struct BlueprintPanel {
     saved_since_share: HashSet<String>,
     save_share_task: Option<Task<()>>,
     _save_watch: Option<gpui::Subscription>,
+    save_watch_pending: bool,
     // The last task status seen per terminal, so each run is reported once.
     // Each terminal being watched for a task finishing: its last task status.
     terminal_watch: HashMap<gpui::EntityId, (Option<terminal::TaskStatus>, Subscription)>,
@@ -2158,6 +2240,10 @@ impl BlueprintPanel {
                 current_session_id: None,
                 activity_opened_for: None,
                 held_back: HashSet::new(),
+                file_sync: HashMap::default(),
+                unsent_outlines: HashMap::default(),
+                share_outlines: true,
+                sent_outlines: HashMap::default(),
                 current_session_name: None,
                 current_session_goal: None,
                 is_owner: false,
@@ -2214,6 +2300,7 @@ impl BlueprintPanel {
                 saved_since_share: HashSet::default(),
                 save_share_task: None,
                 _save_watch: None,
+                save_watch_pending: false,
                 terminal_watch: HashMap::default(),
                 terminal_baseline_taken: false,
                 team_agent_steps: VecDeque::new(),
@@ -2477,6 +2564,7 @@ impl BlueprintPanel {
             .unwrap_or_default();
         self.remember_shared_steps = read(remember_steps_key(user_id)).as_deref() == Some("true");
         self.share_terminal_runs = read(share_terminal_key(user_id)).as_deref() == Some("true");
+        self.share_outlines = read(share_outlines_key(user_id)).as_deref() != Some("false");
         self.share_mode = read(share_mode_key(user_id)).as_deref().and_then(ShareMode::from_key);
         self.accept_mode = read(accept_mode_key(user_id)).as_deref().and_then(AcceptMode::from_key);
         self.watch_for_saves(cx);
@@ -2693,9 +2781,13 @@ impl BlueprintPanel {
                 .map(|change| {
                     let verb = if change.created { "created" } else { "changed" };
                     let place = if change.in_local_copy {
-                        "now in your copy"
+                        "now in your copy".to_string()
                     } else {
-                        "NOT in your copy yet (your user is reviewing it, or kept their own edits)"
+                        format!(
+                            "NOT in your copy yet (your user is reviewing it). Its full text is at {TEAM_MIRROR_DIR}/{}: \
+                             read that and build against it now; never edit that copy",
+                            change.path
+                        )
                     };
                     let defines = if change.outline.is_empty() {
                         String::new()
@@ -2712,6 +2804,28 @@ impl BlueprintPanel {
                     )
                 })
                 .collect();
+            let mut coming: Vec<(&String, &UnsentOutline)> = self.unsent_outlines.iter().collect();
+            coming.sort_by(|a, b| b.1.seq.cmp(&a.1.seq));
+            let coming: Vec<String> = coming
+                .into_iter()
+                .take(8)
+                .map(|(path, preview)| {
+                    format!(
+                        "- {}{} is working on {path} (saved, not sent yet)\n  it defines: {}",
+                        new_mark(preview.seq),
+                        self.display_name(&preview.user_id),
+                        preview.outline.join("; ")
+                    )
+                })
+                .collect();
+            if self.brief_on("arrived") && !coming.is_empty() {
+                sections.push(format!(
+                    "Files teammates have saved but not sent yet. You can't read them, but these are their real \
+                     signatures: call them exactly as written instead of waiting or writing stand-ins. The files \
+                     arrive when their owner sends them.\n{}",
+                    coming.join("\n")
+                ));
+            }
             if self.brief_on("arrived") && !arrived.is_empty() {
                 sections.push(format!(
                     "Files teammates sent, newest first. Use what's in your copy as the real code: read it before \
@@ -2723,7 +2837,8 @@ impl BlueprintPanel {
                 sections.push(format!(
                     "Teammates' agents, newest first. Their files reach your copy when they share them (see the files \
                      teammates sent). If you need one that isn't here yet, don't fake it with stand-in modules: build \
-                     against the pinned decisions, do other work first, and tell your user which file you're waiting on.\n{}",
+                     against its signatures if they're listed above, otherwise against the pinned decisions, and tell \
+                     your user which file you still need.\n{}",
                     teammates.join("\n")
                 ));
             }
@@ -3058,21 +3173,37 @@ impl BlueprintPanel {
     /// the team's copy, so they aren't sent back.
     fn watch_for_saves(&mut self, cx: &mut Context<Self>) {
         if self.share_mode != Some(ShareMode::EverySave) {
-            self._save_watch = None;
             self.saved_since_share.clear();
+        }
+        if self._save_watch.is_some() || self.save_watch_pending {
             return;
         }
+        // Called while the panel is being created, when the workspace is
+        // still busy building it; start a moment later instead.
+        self.save_watch_pending = true;
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            this.update(cx, |panel, cx| {
+                panel.save_watch_pending = false;
+                panel.start_save_watch(cx);
+            })
+            .ok();
+        });
+    }
+
+    fn start_save_watch(&mut self, cx: &mut Context<Self>) {
         if self._save_watch.is_some() {
             return;
         }
-        let Ok(project) = self.workspace.read_with(cx, |workspace, _| workspace.project().clone()) else {
+        let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
+        let project = workspace.read(cx).project().clone();
         self._save_watch = Some(cx.subscribe(&project, |panel, project, event: &project::Event, cx| {
             let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event else {
                 return;
             };
-            if panel.share_mode != Some(ShareMode::EverySave) || panel.connection != ConnectionState::Connected {
+            if panel.connection != ConnectionState::Connected {
                 return;
             }
             let Some(worktree) = project.read(cx).worktree_for_id(*worktree_id, cx) else {
@@ -3080,6 +3211,7 @@ impl BlueprintPanel {
             };
             let worktree = worktree.read(cx);
             let mut added = false;
+            let mut held = Vec::new();
             for (path, _, change) in changes.iter() {
                 if !matches!(
                     change,
@@ -3096,20 +3228,33 @@ impl BlueprintPanel {
                     || entry.is_external
                     || entry.size as usize > AUTO_SHARE_MAX_BYTES
                     || path.starts_with(".git/")
-                    || is_sensitive_path(&path)
-                    || path_is_private(&path, &panel.private_paths)
+                    || path.starts_with(".i-ide/")
                 {
                     continue;
                 }
+                if is_sensitive_path(&path) || path_is_private(&path, &panel.private_paths) {
+                    held.push(path);
+                    continue;
+                }
                 added |= panel.saved_since_share.insert(path);
+            }
+            for path in held {
+                panel.set_file_sync(&path, FileSyncState::HeldBack, None, cx);
             }
             if added {
                 panel.save_share_task = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
                     this.update(cx, |panel, cx| {
                         let paths: Vec<String> = panel.saved_since_share.drain().collect();
-                        if panel.connection == ConnectionState::Connected && !panel.sharing_paused && !paths.is_empty() {
+                        if panel.connection != ConnectionState::Connected || paths.is_empty() {
+                            return;
+                        }
+                        if panel.share_mode == Some(ShareMode::EverySave) && !panel.sharing_paused {
                             panel.share_files_from_disk(paths, true, cx);
+                        } else {
+                            // Nothing sends these on its own; show that
+                            // they're waiting.
+                            panel.mark_saved_files(paths, cx);
                         }
                     })
                     .ok();
@@ -3170,6 +3315,42 @@ impl BlueprintPanel {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn toggle_share_outlines(&mut self, cx: &mut Context<Self>) {
+        self.share_outlines = !self.share_outlines;
+        self.save_sharing_preference(share_outlines_key, self.share_outlines.to_string(), cx);
+        let message = if self.share_outlines {
+            "Outlines of your unsent files: shared, so teammates' AIs don't wait"
+        } else {
+            "Outlines of your unsent files: not shared"
+        };
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
+    }
+
+    /// Keeps a teammate's version readable while it waits for review, or
+    /// removes that copy once it's taken or replaced.
+    fn mirror_team_version(&self, path: &str, content: Option<Arc<str>>, cx: &mut Context<Self>) {
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Ok((abs_path, _)) = resolve_project_path(&root, &format!("{TEAM_MIRROR_DIR}/{path}")) else {
+            return;
+        };
+        cx.background_spawn(async move {
+            match content {
+                Some(content) => {
+                    let parent = abs_path.parent().context("file path has no parent")?;
+                    fs.create_dir(parent).await?;
+                    fs.write(&abs_path, content.as_bytes()).await
+                }
+                None if fs.is_file(&abs_path).await => {
+                    fs.remove_file(&abs_path, ::fs::RemoveOptions { recursive: false, ignore_if_not_exists: true }).await
+                }
+                None => Ok(()),
+            }
+        })
+        .detach_and_log_err(cx);
     }
 
     fn toggle_share_terminal_runs(&mut self, cx: &mut Context<Self>) {
@@ -3852,6 +4033,10 @@ impl BlueprintPanel {
         self.peer_count = 0;
         self.connected_peers.clear();
         self.team_versions.clear();
+        self.file_sync.clear();
+        self.held_back.clear();
+        self.unsent_outlines.clear();
+        self.sent_outlines.clear();
         self.team_changes.clear();
         self.has_more_history = false;
         self.loading_history = false;
@@ -5611,9 +5796,77 @@ impl BlueprintPanel {
     /// Says once per file why it was held back, so saving again and again
     /// doesn't repeat it.
     fn note_held_back(&mut self, path: &str, reason: String, cx: &mut Context<Self>) {
+        self.set_file_sync(path, FileSyncState::HeldBack, None, cx);
         if self.held_back.insert(path.to_string()) {
             self.show_toast(NoticeTone::Problem, reason.into(), cx);
         }
+    }
+
+    /// Records where a file now stands. A new version from this person
+    /// starts a fresh count of who has received it.
+    fn set_file_sync(&mut self, path: &str, state: FileSyncState, by: Option<String>, cx: &mut Context<Self>) {
+        let sent_by_me = state == FileSyncState::InSync && by.as_deref().is_some_and(|by| self.is_own_sender(by));
+        let status = self.file_sync.entry(path.to_string()).or_insert_with(|| FileSyncStatus {
+            state,
+            by: None,
+            at: std::time::Instant::now(),
+            received: HashMap::default(),
+        });
+        status.state = state;
+        status.at = std::time::Instant::now();
+        if by.is_some() {
+            if sent_by_me || by != status.by {
+                status.received.clear();
+            }
+            status.by = by;
+        }
+        cx.notify();
+    }
+
+    /// Tells the team this person received a file: taken, or under review.
+    fn acknowledge_file(&mut self, path: &str, applied: bool, cx: &mut Context<Self>) {
+        if self.connection == ConnectionState::Connected {
+            self.send_wire_message(BlueprintMessage::FileAck { path: path.to_string(), applied }, cx);
+        }
+    }
+
+    /// Files saved here while nothing sends them on its own: compares each
+    /// with the team's copy and marks it "not sent" when they differ.
+    fn mark_saved_files(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            for path in paths {
+                let Ok(content) = fs.load(&root.join(&path)).await else {
+                    continue;
+                };
+                this.update(cx, |panel, cx| {
+                    let matches_team = panel.team_versions.get(&path).is_some_and(|team| &**team == content.as_str());
+                    let waiting = panel.file_sync.get(&path).is_some_and(|status| status.state == FileSyncState::ToReview);
+                    if matches_team {
+                        panel.set_file_sync(&path, FileSyncState::InSync, None, cx);
+                    } else if !waiting {
+                        panel.set_file_sync(&path, FileSyncState::NotSent, None, cx);
+                    }
+                    // The file waits, but what it defines doesn't have to:
+                    // teammates' AIs build against the outline meanwhile.
+                    if !matches_team
+                        && panel.share_outlines
+                        && !panel.sharing_paused
+                        && panel.sharing_refusal(&path, Some(&content)).is_none()
+                    {
+                        let outline = file_outline(&content, 40);
+                        if !outline.is_empty() && panel.sent_outlines.get(&path) != Some(&outline) {
+                            panel.sent_outlines.insert(path.clone(), outline.clone());
+                            panel.send_wire_message(BlueprintMessage::FilePreview { path: path.clone(), outline }, cx);
+                        }
+                    }
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn share_file(&mut self, path: String, content: String, automatic: bool, cx: &mut Context<Self>) {
@@ -5643,11 +5896,15 @@ impl BlueprintPanel {
         let content: Arc<str> = content.into();
         let previous = self.team_versions.insert(path.clone(), content.clone());
         if previous.as_deref() == Some(content.as_ref()) {
+            self.set_file_sync(&path, FileSyncState::InSync, None, cx);
             if !automatic {
                 self.push_system_message(format!("{path} is already up to date for everyone.").into(), cx);
             }
             return;
         }
+        let me = self.local_sender_id();
+        self.set_file_sync(&path, FileSyncState::InSync, Some(me), cx);
+        self.sent_outlines.remove(&path);
         let (added, removed) = line_change_counts(previous.as_deref().unwrap_or_default(), &content);
         self.send_wire_message(
             BlueprintMessage::FileSave {
@@ -5841,6 +6098,11 @@ impl BlueprintPanel {
                     in_local_copy: !keeps_local,
                     seq: 0,
                 });
+                let state = if keeps_local && differs { FileSyncState::ToReview } else { FileSyncState::InSync };
+                panel.unsent_outlines.remove(&path);
+                panel.mirror_team_version(&path, (state == FileSyncState::ToReview).then(|| content.clone()), cx);
+                panel.set_file_sync(&path, state, Some(sender.clone()), cx);
+                panel.acknowledge_file(&path, state == FileSyncState::InSync, cx);
                 panel.push_conversation(
                     ConversationEntry::FileSync {
                         sender,
@@ -6158,6 +6420,13 @@ impl BlueprintPanel {
         if let Some(ConversationEntry::FileSync { applied, review, .. }) = self.conversation.get_mut(index) {
             *applied = use_theirs;
             *review = false;
+        }
+        if use_theirs {
+            self.mirror_team_version(&path, None, cx);
+            self.set_file_sync(&path, FileSyncState::InSync, None, cx);
+            self.acknowledge_file(&path, true, cx);
+        } else {
+            self.set_file_sync(&path, FileSyncState::NotSent, None, cx);
         }
         if let Some(change) = self.team_changes.iter_mut().rev().find(|change| change.path == path) {
             change.in_local_copy = use_theirs;
@@ -7566,6 +7835,23 @@ impl BlueprintPanel {
                         cx.notify();
                     }
                 }
+                ServerNotice::FileAck { path, user_id, applied } => {
+                    if !self.is_own_sender(&user_id)
+                        && let Some(status) = self.file_sync.get_mut(&path)
+                    {
+                        status.received.insert(user_id, applied);
+                        cx.notify();
+                    }
+                }
+                ServerNotice::FilePreview { path, user_id, outline } => {
+                    if !self.is_own_sender(&user_id) && !is_sensitive_path(&path) {
+                        self.step_seq += 1;
+                        let outline: Vec<String> =
+                            outline.iter().take(40).map(|line| truncate_for_prompt(line, 200)).collect();
+                        self.unsent_outlines.insert(path, UnsentOutline { user_id, outline, seq: self.step_seq });
+                        cx.notify();
+                    }
+                }
                 ServerNotice::Notice { message } => {
                     self.show_toast(NoticeTone::Problem, truncate_for_prompt(&message, 300).into(), cx);
                 }
@@ -7870,6 +8156,8 @@ impl BlueprintPanel {
             // acknowledgements (handled above, as `ServerNotice` variants, or
             // not at all), never by echoing this exact outbound shape back.
             Ok(BlueprintMessage::FileSave { .. })
+            | Ok(BlueprintMessage::FileAck { .. })
+            | Ok(BlueprintMessage::FilePreview { .. })
             | Ok(BlueprintMessage::SetAgentListens { .. })
             | Ok(BlueprintMessage::PreviewStart { .. })
             | Ok(BlueprintMessage::PreviewStop)
@@ -9641,7 +9929,7 @@ impl BlueprintPanel {
                 |this| this.child(self.render_weekly(cx)),
             )
             .children(self.render_pending_plan(cx))
-            .when(!self.session_changes.is_empty(), |this| this.child(self.render_session_changes(cx)))
+            .child(self.render_files_section(cx))
             .when(!self.digest.is_empty(), |this| {
                 this.child(
                     v_flex()
@@ -9662,7 +9950,6 @@ impl BlueprintPanel {
                         })),
                 )
             })
-            .child(self.render_tracked_files(cx))
             .when(!self.blueprint.is_empty(), |this| this.child(self.render_blueprint_section(window, cx)))
     }
 
@@ -9769,52 +10056,225 @@ impl BlueprintPanel {
             .child(content)
     }
 
-    /// Every file changed this session, by anyone, with who changed it —
-    /// including files this user doesn't have open.
-    fn render_session_changes(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// Sync tracking: every file that moved this session (or was kept from
+    /// moving) with where it stands now, what changed, who changed it, and
+    /// which teammates have it. Files that need something come first.
+    fn render_files_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        const MAX_ROWS: usize = 40;
+        let changes: HashMap<&str, &FileChangeSummary> =
+            self.session_changes.iter().map(|change| (change.path.as_str(), change)).collect();
+        let mut rows: Vec<(String, Option<&FileSyncStatus>)> = sorted_sync_rows(&self.file_sync)
+            .into_iter()
+            .map(|(path, status)| (path.clone(), Some(status)))
+            .collect();
+        // Files the team changed that this panel has no state for yet, and
+        // files open for live editing.
+        let mut others: Vec<String> = self
+            .session_changes
+            .iter()
+            .map(|change| change.path.clone())
+            .chain(self.tracked_files.keys().cloned())
+            .chain(self.unsent_outlines.keys().cloned())
+            .filter(|path| !self.file_sync.contains_key(path))
+            .collect();
+        others.sort();
+        others.dedup();
+        rows.extend(others.into_iter().map(|path| (path, None)));
+
+        let count = |state: FileSyncState| self.file_sync.values().filter(|status| status.state == state).count();
+        let (to_review, not_sent, held) =
+            (count(FileSyncState::ToReview), count(FileSyncState::NotSent), count(FileSyncState::HeldBack));
+        let hidden = rows.len().saturating_sub(MAX_ROWS);
+        let others_here: Vec<String> = self
+            .connected_peers
+            .iter()
+            .filter(|peer| !self.is_own_sender(peer) && peer.as_str() != "agent")
+            .cloned()
+            .collect();
+
         v_flex()
-            .id("blueprint_session_changes")
+            .id("blueprint_files")
             .gap_1()
             .p_2()
             .border_b_1()
             .border_color(cx.theme().colors().border)
-            .child(Label::new("Changed this session").color(Color::Muted))
-            .when(self.session_changes.is_empty(), |this| {
-                this.child(Label::new("No changes yet.").size(LabelSize::Small).color(Color::Muted))
-            })
-            .children(self.session_changes.iter().map(|change| {
-                let path = change.path.clone();
+            .child(
                 h_flex()
-                    .id(SharedString::from(format!("blueprint_change_{}", change.path)))
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(Label::new("Files").size(LabelSize::Small).color(Color::Muted))
+                    .child(div().flex_1())
+                    .when(to_review > 0, |this| {
+                        this.child(status_pill_text(format!("{to_review} to review"), PillTone::Working, cx))
+                    })
+                    .when(not_sent > 0, |this| {
+                        this.child(status_pill_text(format!("{not_sent} not sent"), PillTone::Busy, cx))
+                    })
+                    .when(held > 0, |this| this.child(status_pill_text(format!("{held} private"), PillTone::Quiet, cx)))
+                    .when(to_review + not_sent == 0 && !rows.is_empty(), |this| {
+                        this.child(status_pill("all in sync", PillTone::Done, cx))
+                    }),
+            )
+            .when(rows.is_empty(), |this| {
+                this.child(
+                    Label::new("Nothing has moved yet. Files you and your teammates save show up here, with who has which version.")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .children(rows.into_iter().take(MAX_ROWS).enumerate().map(|(index, (path, status))| {
+                let change = changes.get(path.as_str()).copied();
+                let live = self.tracked_files.contains_key(&path);
+                let state = status.map(|status| status.state);
+                let (pill, tone, help) = match state {
+                    Some(FileSyncState::ToReview) => {
+                        ("to review", PillTone::Working, "A teammate's version is waiting. Your copy is unchanged until you take it.")
+                    }
+                    Some(FileSyncState::NotSent) => {
+                        ("not sent", PillTone::Busy, "You saved changes the team doesn't have yet.")
+                    }
+                    Some(FileSyncState::HeldBack) => {
+                        ("private", PillTone::Quiet, "Stays on this machine: a private path, a secrets file, or it contains a key.")
+                    }
+                    Some(FileSyncState::InSync) => ("in sync", PillTone::Done, "Your copy and the team's are the same."),
+                    None if self.unsent_outlines.contains_key(&path) => (
+                        "coming",
+                        PillTone::Working,
+                        "A teammate saved this but hasn't sent it. Your AI already knows what it defines, so it doesn't wait.",
+                    ),
+                    None if live => ("live", PillTone::Working, "Open for live editing: every keystroke merges."),
+                    None => ("team", PillTone::Quiet, "Changed by the team this session."),
+                };
+                // Who has the version this person sent.
+                let receipt = status.filter(|status| {
+                    status.state == FileSyncState::InSync
+                        && status.by.as_deref().is_some_and(|by| self.is_own_sender(by))
+                        && !others_here.is_empty()
+                }).map(|status| {
+                    let reviewing: Vec<String> = others_here
+                        .iter()
+                        .filter(|peer| status.received.get(*peer) == Some(&false))
+                        .map(|peer| self.display_name(peer))
+                        .collect();
+                    let have = others_here.iter().filter(|peer| status.received.get(*peer) == Some(&true)).count();
+                    if !reviewing.is_empty() {
+                        (format!("{} reviewing it", reviewing.join(", ")), Color::Warning)
+                    } else if have == others_here.len() {
+                        (if have == 1 { format!("{} has it", self.display_name(&others_here[0])) } else { "everyone has it".to_string() }, Color::Success)
+                    } else if have > 0 {
+                        (format!("{have} of {} have it", others_here.len()), Color::Muted)
+                    } else {
+                        ("sent".to_string(), Color::Muted)
+                    }
+                });
+                let by = status
+                    .and_then(|status| status.by.as_deref())
+                    .or_else(|| self.unsent_outlines.get(&path).map(|preview| preview.user_id.as_str()))
+                    .filter(|by| !self.is_own_sender(by))
+                    .map(|by| (self.display_name(by), self.person_color(by, cx)));
+                let open_path = path.clone();
+                let action_path = path.clone();
+                let review_base = self.team_versions.get(&path).cloned();
+                let review_label = by.as_ref().map(|(name, _)| format!("{name}'s version")).unwrap_or_else(|| "The team's version".to_string());
+                let review_color = by.as_ref().map(|(_, color)| *color).unwrap_or_else(|| cx.theme().colors().text_accent);
+                v_flex()
+                    .id(SharedString::from(format!("blueprint_file_row_{index}")))
                     .w_full()
-                    .gap_2()
                     .px_1()
+                    .py_0p5()
                     .rounded_sm()
-                    .cursor_pointer()
                     .hover(|style| style.bg(cx.theme().colors().element_hover))
-                    .tooltip(Tooltip::text("Open file"))
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        panel.open_project_file(&path, window, cx);
-                    }))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(gpui::px(0.))
-                            .child(Label::new(change.path.clone()).size(LabelSize::Small).truncate()),
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("blueprint_file_pill_{index}")))
+                                    .child(status_pill(pill, tone, cx))
+                                    .tooltip(Tooltip::text(help)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("blueprint_file_open_{index}")))
+                                    .flex_1()
+                                    .min_w(gpui::px(0.))
+                                    .cursor_pointer()
+                                    .tooltip(Tooltip::text(path.clone()))
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        panel.open_project_file(&open_path, window, cx);
+                                    }))
+                                    .child(
+                                        Label::new(path.rsplit('/').next().unwrap_or(&path).to_string())
+                                            .size(LabelSize::Small)
+                                            .truncate(),
+                                    ),
+                            )
+                            .when_some(change, |this, change| {
+                                this.child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
+                                    .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
+                            })
+                            .when(state == Some(FileSyncState::NotSent), |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("blueprint_file_send_{index}")), "Send")
+                                        .label_size(LabelSize::XSmall)
+                                        .style(ButtonStyle::Filled)
+                                        .tooltip(Tooltip::text("Send this file to the team now"))
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            panel.share_files_from_disk(vec![action_path.clone()], false, cx);
+                                        })),
+                                )
+                            })
+                            .when_some(
+                                review_base.filter(|_| state == Some(FileSyncState::ToReview)),
+                                |this, base| {
+                                    let review_path = path.clone();
+                                    this.child(
+                                        Button::new(SharedString::from(format!("blueprint_file_review_{index}")), "Review")
+                                            .label_size(LabelSize::XSmall)
+                                            .style(ButtonStyle::Filled)
+                                            .tooltip(Tooltip::text("See what's different; take it from its card in the chat"))
+                                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                                panel.open_change_review(
+                                                    review_path.clone(),
+                                                    base.clone(),
+                                                    review_label.clone(),
+                                                    review_color,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                },
+                            ),
                     )
-                    .child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
-                    .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
-                    .children(change.authors.iter().map(|author| {
-                        // Each person in their own color, matching their
-                        // chips in the file tree and their cursor.
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .bg(self.person_color(&author.user_id, cx).opacity(0.25))
-                            .child(self.author_label(&author.user_id, Some(author.origin.as_str())))
-                    }))
+                    .when(receipt.is_some() || by.is_some() || change.is_some_and(|change| !change.authors.is_empty()), |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .flex_wrap()
+                                .children(change.into_iter().flat_map(|change| change.authors.iter()).map(|author| {
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .bg(self.person_color(&author.user_id, cx).opacity(0.25))
+                                        .child(self.author_label(&author.user_id, Some(author.origin.as_str())))
+                                }))
+                                .when(change.is_none_or(|change| change.authors.is_empty()), |this| {
+                                    this.children(by.clone().map(|(name, color)| {
+                                        div().px_1().rounded_sm().text_xs().bg(color.opacity(0.25)).child(name)
+                                    }))
+                                })
+                                .child(div().flex_1())
+                                .children(receipt.map(|(text, color)| Label::new(text).size(LabelSize::XSmall).color(color))),
+                        )
+                    })
             }))
+            .when(hidden > 0, |this| {
+                this.child(Label::new(format!("and {hidden} more in sync")).size(LabelSize::XSmall).color(Color::Muted))
+            })
     }
 
     /// Phase 4 presence ("who's working on what") and Phase 6's "conflicts
@@ -10040,51 +10500,6 @@ impl BlueprintPanel {
     /// tab-rendering code, keeps this contained to blueprint_panel with no
     /// risk to every other tab in the editor; a real in-tab indicator is a
     /// separate, larger follow-up if still wanted once this is proven out.
-    fn render_tracked_files(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut paths: Vec<String> = self.tracked_files.keys().cloned().collect();
-        paths.sort();
-
-        v_flex()
-            .id("blueprint_tracked_files")
-            .gap_1()
-            .p_2()
-            .border_b_1()
-            .border_color(cx.theme().colors().border)
-            .child(Label::new("Syncing").color(Color::Muted))
-            .when(paths.is_empty(), |this| {
-                this.child(
-                    Label::new("No files syncing yet — open one to start.").color(Color::Muted),
-                )
-            })
-            .children(paths.into_iter().map(|path| {
-                let synced = self
-                    .tracked_files
-                    .get(&path)
-                    .is_some_and(|tracked| tracked.last_synced_at.is_some());
-                let sync_path = path.clone();
-                h_flex()
-                    .id(SharedString::from(format!("blueprint_tracked_{path}")))
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        Label::new(if synced { "✓" } else { "…" })
-                            .color(if synced { Color::Success } else { Color::Muted }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(gpui::px(0.))
-                            .child(Label::new(path.clone()).truncate()),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("blueprint_sync_{path}")), "Sync")
-                            .on_click(cx.listener(move |panel, _, _window, cx| {
-                                panel.sync_tracked_file(&sync_path, cx);
-                            })),
-                    )
-            }))
-    }
-
     fn render_blueprint_section(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .id("blueprint_doc")
@@ -10341,27 +10756,42 @@ impl BlueprintPanel {
             })
     }
 
-    /// How files move in this session, changeable at any time.
+    /// Everything this person shares, in one menu that can be changed at any
+    /// time: their files, teammates' files, what their AI's work shows, a
+    /// pause, and the way to private paths.
     fn render_files_button(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         if self.connection != ConnectionState::Connected {
             return None;
         }
         let share = self.share_mode?;
         let accept = self.accept_mode.unwrap_or(AcceptMode::Review);
-        let summary = format!(
-            "Your files: {} · Teammates' files: {}",
-            share.label().to_lowercase(),
-            match accept {
-                AcceptMode::Automatic => "added automatically",
-                AcceptMode::Review => "you review first",
-            }
-        );
+        let level = self.sharing_level;
+        let paused = self.sharing_paused;
+        let share_outlines = self.share_outlines;
+        let private_count = self.private_paths.len();
+        let summary = if paused {
+            "Automatic sharing is paused: your files and AI work go out only when you send them".to_string()
+        } else {
+            format!(
+                "Your files: {} · Teammates' files: {} · Your AI: {}",
+                share.label().to_lowercase(),
+                match accept {
+                    AcceptMode::Automatic => "added automatically",
+                    AcceptMode::Review => "you review first",
+                },
+                level.label().to_lowercase(),
+            )
+        };
         let weak_panel = cx.entity().downgrade();
         Some(
             PopoverMenu::new("blueprint_files_menu")
                 .trigger_with_tooltip(
-                    Button::new("blueprint_files_trigger", "Files")
-                        .start_icon(Icon::new(IconName::ArrowCircle).size(IconSize::XSmall).color(Color::Accent))
+                    Button::new("blueprint_files_trigger", if paused { "Paused" } else { "Sharing" })
+                        .start_icon(
+                            Icon::new(if paused { IconName::LockOff } else { IconName::ArrowCircle })
+                                .size(IconSize::XSmall)
+                                .color(if paused { Color::Warning } else { Color::Accent }),
+                        )
                         .label_size(LabelSize::Small),
                     Tooltip::text(format!("{summary}. Click to change.")),
                 )
@@ -10369,7 +10799,7 @@ impl BlueprintPanel {
                 .menu(move |window, cx| {
                     let weak_panel = weak_panel.clone();
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        menu = menu.header("Send my changes");
+                        menu = menu.header("Send my files");
                         for mode in [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual] {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
@@ -10382,7 +10812,19 @@ impl BlueprintPanel {
                                 },
                             );
                         }
-                        menu = menu.separator().header("Teammates' changes");
+                        menu = menu.toggleable_entry(
+                            "Share outlines of unsent files",
+                            share_outlines,
+                            ui::IconPosition::Start,
+                            None,
+                            {
+                                let weak_panel = weak_panel.clone();
+                                move |_, cx| {
+                                    weak_panel.update(cx, |panel, cx| panel.toggle_share_outlines(cx)).ok();
+                                }
+                            },
+                        );
+                        menu = menu.separator().header("Teammates' files");
                         for (mode, label) in [
                             (AcceptMode::Automatic, "Add automatically"),
                             (AcceptMode::Review, "Review first"),
@@ -10398,7 +10840,45 @@ impl BlueprintPanel {
                                 },
                             );
                         }
-                        menu
+                        menu = menu.separator().header("What teammates see of my AI's work");
+                        for (option, label) in [
+                            (SharingLevel::Off, "Nothing"),
+                            (SharingLevel::Actions, "What it did"),
+                            (SharingLevel::Reasoning, "What it did and why"),
+                            (SharingLevel::Everything, "Everything, with results"),
+                        ] {
+                            let weak_panel = weak_panel.clone();
+                            menu = menu.toggleable_entry(
+                                label,
+                                level == option,
+                                ui::IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    weak_panel.update(cx, |panel, cx| panel.set_sharing_level(option, cx)).ok();
+                                },
+                            );
+                        }
+                        menu = menu.separator();
+                        menu = menu.toggleable_entry("Pause automatic sharing", paused, ui::IconPosition::Start, None, {
+                            let weak_panel = weak_panel.clone();
+                            move |_, cx| {
+                                weak_panel.update(cx, |panel, cx| panel.toggle_sharing_paused(cx)).ok();
+                            }
+                        });
+                        let weak_panel = weak_panel.clone();
+                        menu.entry(
+                            if private_count == 0 {
+                                "Private paths and more…".to_string()
+                            } else {
+                                format!("Private paths ({private_count}) and more…")
+                            },
+                            None,
+                            move |window, cx| {
+                                weak_panel
+                                    .update(cx, |panel, cx| panel.open_session_form(SessionForm::AiSettings, window, cx))
+                                    .ok();
+                            },
+                        )
                     }))
                 }),
         )
@@ -10989,8 +11469,11 @@ fn resolve_project_path(
     }
     anyhow::ensure!(!normalized.is_empty(), "missing path");
     let normalized = normalized.join("/");
+    // Teammates' versions waiting for review live under the mirror folder;
+    // AIs read them there. What's inside is checked like any other path.
+    let checked = normalized.strip_prefix(&format!("{TEAM_MIRROR_DIR}/")).unwrap_or(&normalized);
     anyhow::ensure!(
-        !is_sensitive_path(&normalized),
+        !is_sensitive_path(checked),
         "{trimmed} may hold secrets, so agents and teammates can't read or write it"
     );
     ensure_no_symlink_escape(root, &resolved, trimmed)?;
@@ -11236,6 +11719,24 @@ enum PillTone {
 
 /// A small colored label for a status: editing, agent running, done, idle.
 fn status_pill(label: &'static str, tone: PillTone, cx: &App) -> impl IntoElement {
+    let status = cx.theme().status();
+    let colors = cx.theme().colors();
+    let (background, text) = match tone {
+        PillTone::Busy => (status.warning_background, status.warning),
+        PillTone::Working => (status.info_background, status.info),
+        PillTone::Done => (status.success_background, status.success),
+        PillTone::Quiet => (colors.element_background, colors.text_muted),
+    };
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded_sm()
+        .bg(background)
+        .child(Label::new(label).size(LabelSize::XSmall).color(Color::Custom(text)))
+}
+
+/// A status pill whose label is built at runtime ("2 not sent").
+fn status_pill_text(label: String, tone: PillTone, cx: &App) -> impl IntoElement {
     let status = cx.theme().status();
     let colors = cx.theme().colors();
     let (background, text) = match tone {
@@ -12857,6 +13358,10 @@ mod tests {
         assert!(resolve_project_path(root, ".git/hooks/pre-commit").is_err());
         assert!(resolve_project_path(root, "sub/.GIT/config").is_err());
         assert!(resolve_project_path(root, ".gitignore").is_ok());
+        assert!(resolve_project_path(root, ".i-ide/plan.md").is_err());
+        assert!(resolve_project_path(root, ".i-ide/team/src/app.py").is_ok());
+        assert!(resolve_project_path(root, ".i-ide/team/.env").is_err());
+        assert!(is_sensitive_path(".i-ide/team/src/app.py"), "the mirror itself is never shared");
     }
 
     #[gpui::test]
@@ -12995,6 +13500,23 @@ mod tests {
         for path in ["src/env.rs", "environment.md", "keyboard.py"] {
             assert!(resolve_project_path(root, path).is_ok(), "{path} should be allowed");
         }
+    }
+
+    #[test]
+    fn files_needing_attention_come_first() {
+        let status = |state| FileSyncStatus {
+            state,
+            by: None,
+            at: std::time::Instant::now(),
+            received: HashMap::default(),
+        };
+        let mut files = HashMap::default();
+        files.insert("a_synced.py".to_string(), status(FileSyncState::InSync));
+        files.insert("b_private.env".to_string(), status(FileSyncState::HeldBack));
+        files.insert("c_unsent.py".to_string(), status(FileSyncState::NotSent));
+        files.insert("d_review.py".to_string(), status(FileSyncState::ToReview));
+        let order: Vec<&str> = sorted_sync_rows(&files).into_iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(order, ["d_review.py", "c_unsent.py", "b_private.env", "a_synced.py"]);
     }
 
     #[test]
