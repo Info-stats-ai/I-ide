@@ -7718,6 +7718,8 @@ impl BlueprintPanel {
                 }
                 // Opening a file is presence, shown in the Team tab and the
                 // file tree; a chat line per open would bury the real messages.
+                // The line they were on belonged to the previous file.
+                self.presence_row.remove(&sender);
                 self.presence.insert(sender.clone(), path);
                 self.presence_activity
                     .insert(sender, std::time::Instant::now());
@@ -9056,7 +9058,7 @@ impl BlueprintPanel {
                 ))
             })
             .when(!self.task_board.summary.is_empty(), |this| {
-                this.child(muted_text(self.task_board.summary.clone(), cx))
+                this.child(muted_text(self.task_board.summary.clone(), cx).line_clamp(3))
             })
             .children(self.task_board.tasks.iter().map(|task| {
                 let is_mine = task.assignee.as_deref().is_some_and(|assignee| self.is_own_sender(assignee));
