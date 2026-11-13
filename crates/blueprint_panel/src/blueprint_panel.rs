@@ -2620,6 +2620,7 @@ impl BlueprintPanel {
 
     fn toggle_sharing_paused(&mut self, cx: &mut Context<Self>) {
         self.sharing_paused = !self.sharing_paused;
+        self.refresh_live_editing(cx);
         let message = if self.sharing_paused {
             "Sharing paused"
         } else {
@@ -3162,6 +3163,7 @@ impl BlueprintPanel {
         self.share_mode = Some(mode);
         self.save_sharing_preference(share_mode_key, mode.key().to_string(), cx);
         self.watch_for_saves(cx);
+        self.refresh_live_editing(cx);
         let message = match mode {
             ShareMode::EverySave => "Sending your files: on every save",
             ShareMode::AgentsFinished => "Sending your files: when an agent finishes",
@@ -3190,6 +3192,7 @@ impl BlueprintPanel {
             AcceptMode::Review => "Teammates' files: wait for your review",
         };
         self.push_notice(NoticeTone::Setting, message.into(), cx);
+        self.refresh_live_editing(cx);
     }
 
     /// With "every file I save", a project file that changes on disk (saved
@@ -7184,8 +7187,31 @@ impl BlueprintPanel {
     /// `pending_editor_for_join` so `ServerNotice::BufferJoined` can finish
     /// wiring it up once the response carrying the replica id arrives. A
     /// no-op while disconnected, already tracked, or already mid-join.
+    /// Keystroke-by-keystroke editing of open files is part of automatic
+    /// sync only. In manual mode (or paused) an open file stays this
+    /// person's own until they press sync, and opening a file never swaps
+    /// in the team's text.
+    fn live_editing_on(&self) -> bool {
+        self.share_mode == Some(ShareMode::EverySave)
+            && self.accept_mode == Some(AcceptMode::Automatic)
+            && !self.sharing_paused
+    }
+
+    /// Starts or stops live editing to match the sync mode.
+    fn refresh_live_editing(&mut self, cx: &mut Context<Self>) {
+        if self.live_editing_on() {
+            self.track_all_open_files(cx);
+        } else if !self.tracked_files.is_empty() || !self.pending_editor_for_join.is_empty() {
+            self.clear_remote_cursors(None, cx);
+            self.clear_sync_indicators(cx);
+            self.tracked_files.clear();
+            self.pending_editor_for_join.clear();
+            cx.notify();
+        }
+    }
+
     fn track_file_for_sync(&mut self, path: String, editor: Entity<Editor>, cx: &mut Context<Self>) {
-        if self.connection != ConnectionState::Connected {
+        if self.connection != ConnectionState::Connected || !self.live_editing_on() {
             return;
         }
         if self.tracked_files.contains_key(&path) || self.pending_editor_for_join.contains_key(&path)
@@ -8421,6 +8447,11 @@ impl BlueprintPanel {
                 } => {
                     let replica_id = ReplicaId::new(replica_id);
                     self.collab_replica_id.get_or_insert(replica_id);
+                    if !self.live_editing_on() {
+                        // Switched to manual while the join was in flight.
+                        self.pending_editor_for_join.remove(&path);
+                        return;
+                    }
                     let Some(editor) = self.pending_editor_for_join.remove(&path) else {
                         // The tab for this path closed (or was never tracked
                         // through `track_file_for_sync`) while the join was
@@ -10730,6 +10761,30 @@ impl BlueprintPanel {
                                 this.child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
                                     .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
                             })
+                    )
+                    // Second line: who changed it, who has it, and the actions,
+                    // so the name above keeps its room.
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_0p5()
+                            .children(change.into_iter().flat_map(|change| change.authors.iter()).map(|author| {
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .bg(self.person_color(&author.user_id, cx).opacity(0.25))
+                                    .child(self.author_label(&author.user_id, Some(author.origin.as_str())))
+                            }))
+                            .when(change.is_none_or(|change| change.authors.is_empty()), |this| {
+                                this.children(by.clone().map(|(name, color)| {
+                                    div().px_1().rounded_sm().text_xs().bg(color.opacity(0.25)).child(name)
+                                }))
+                            })
+                            .child(div().flex_1())
+                            .children(receipt.map(|(text, color)| {
+                                div().pr_1().child(Label::new(text).size(LabelSize::XSmall).color(color))
+                            }))
                             .child({
                                 let history_path = path.clone();
                                 IconButton::new(SharedString::from(format!("blueprint_file_history_{index}")), IconName::HistoryRerun)
@@ -10820,29 +10875,6 @@ impl BlueprintPanel {
                                 )
                             }),
                     )
-                    .when(receipt.is_some() || by.is_some() || change.is_some_and(|change| !change.authors.is_empty()), |this| {
-                        this.child(
-                            h_flex()
-                                .w_full()
-                                .gap_1()
-                                .flex_wrap()
-                                .children(change.into_iter().flat_map(|change| change.authors.iter()).map(|author| {
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .bg(self.person_color(&author.user_id, cx).opacity(0.25))
-                                        .child(self.author_label(&author.user_id, Some(author.origin.as_str())))
-                                }))
-                                .when(change.is_none_or(|change| change.authors.is_empty()), |this| {
-                                    this.children(by.clone().map(|(name, color)| {
-                                        div().px_1().rounded_sm().text_xs().bg(color.opacity(0.25)).child(name)
-                                    }))
-                                })
-                                .child(div().flex_1())
-                                .children(receipt.map(|(text, color)| Label::new(text).size(LabelSize::XSmall).color(color))),
-                        )
-                    })
                     .when_some(conflict, |this, (_, text)| {
                         this.child(Label::new(text).size(LabelSize::XSmall).color(Color::Error))
                     })
@@ -13833,6 +13865,17 @@ impl Render for TeamActivityPanel {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().colors().panel_background)
+            .child(
+                h_flex()
+                    .h(gpui::px(32.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(Icon::new(IconName::ListTodo).size(IconSize::Small).color(Color::Muted))
+                    .child(Label::new("Team activity").size(LabelSize::Small)),
+            )
             .child(div().flex_1().min_h(gpui::px(0.)).child(content))
     }
 }
