@@ -439,6 +439,10 @@ const AGENT_STEP_HISTORY: usize = 60;
 
 const TERMINAL_AGENT: &str = "Terminal";
 
+fn live_typing_key(user_id: &str) -> String {
+    format!("blueprint_live_typing:{user_id}")
+}
+
 fn share_outlines_key(user_id: &str) -> String {
     format!("blueprint_share_outlines:{user_id}")
 }
@@ -1783,6 +1787,8 @@ pub struct BlueprintPanel {
     unsent_outlines: HashMap<String, UnsentOutline>,
     // Whether the outlines of this person's own unsent files go out.
     share_outlines: bool,
+    // Experimental: open files are edited together keystroke by keystroke.
+    live_typing: bool,
     // The outline last sent per path, so an unchanged one isn't resent.
     sent_outlines: HashMap<String, Vec<String>>,
     // Only known client-side for whoever *created* the session (we already
@@ -2269,6 +2275,7 @@ impl BlueprintPanel {
                 history_versions: None,
                 unsent_outlines: HashMap::default(),
                 share_outlines: false,
+                live_typing: false,
                 sent_outlines: HashMap::default(),
                 current_session_name: None,
                 current_session_goal: None,
@@ -2591,6 +2598,7 @@ impl BlueprintPanel {
         self.remember_shared_steps = read(remember_steps_key(user_id)).as_deref() == Some("true");
         self.share_terminal_runs = read(share_terminal_key(user_id)).as_deref() == Some("true");
         self.share_outlines = read(share_outlines_key(user_id)).as_deref() == Some("true");
+        self.live_typing = read(live_typing_key(user_id)).as_deref() == Some("true");
         self.share_mode = read(share_mode_key(user_id)).as_deref().and_then(ShareMode::from_key);
         self.accept_mode = read(accept_mode_key(user_id)).as_deref().and_then(AcceptMode::from_key);
         self.watch_for_saves(cx);
@@ -3290,6 +3298,18 @@ impl BlueprintPanel {
                 }));
             }
         }));
+    }
+
+    fn toggle_live_typing(&mut self, cx: &mut Context<Self>) {
+        self.live_typing = !self.live_typing;
+        self.save_sharing_preference(live_typing_key, self.live_typing.to_string(), cx);
+        self.refresh_live_editing(cx);
+        let message = if self.live_typing {
+            "Live typing: on (experimental). With Auto sync, open files are edited together as you type."
+        } else {
+            "Live typing: off. Files move when they're saved."
+        };
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
     }
 
     fn toggle_share_outlines(&mut self, cx: &mut Context<Self>) {
@@ -5864,6 +5884,15 @@ impl BlueprintPanel {
             }
             return;
         }
+        // A file in conflict, or with a teammate's version still waiting, is
+        // never sent on its own: that would overwrite the other person's work
+        // without anyone choosing. Pressing sync on it is the choice.
+        if automatic
+            && (self.conflicts.contains_key(&path)
+                || self.file_sync.get(&path).is_some_and(|status| status.state == FileSyncState::ToReview))
+        {
+            return;
+        }
         self.held_back.remove(&path);
         self.clear_unsynced_prompt(&path, cx);
         // Either this panel's agent or the Agent panel's wrote it.
@@ -6051,10 +6080,19 @@ impl BlueprintPanel {
         let reviews_first = self.accept_mode != Some(AcceptMode::Automatic);
 
         cx.spawn(async move |this, cx| {
+            // What this person has: the editor's text when it holds unsaved
+            // edits, otherwise the file on disk. The disk copy can be newer
+            // than a clean editor (an agent or a tool just wrote it), and
+            // that work must count as theirs rather than be written over.
             let local = match open_text {
-                Some(text) => Some(text),
-                None if fs.is_file(&abs_path).await => Some(fs.load(&abs_path).await?),
-                None => None,
+                Some(text) if has_unsaved_edits => Some(text),
+                open_text => {
+                    if fs.is_file(&abs_path).await {
+                        Some(fs.load(&abs_path).await?)
+                    } else {
+                        open_text
+                    }
+                }
             };
             let differs = local.as_deref() != Some(content.as_ref());
             let holds_for_review = reviews_first && differs;
@@ -6064,8 +6102,17 @@ impl BlueprintPanel {
             // automatically, combine the two instead of making this person
             // choose: only a real clash (the same lines, changed differently)
             // waits for them.
+            // The saved file is where an editor's unsaved edits started from,
+            // so it can stand in as the common version when the team has
+            // never had this file.
+            let saved_copy = if has_unsaved_edits && last_team_version.is_none() && fs.is_file(&abs_path).await {
+                fs.load(&abs_path).await.ok()
+            } else {
+                None
+            };
+            let merge_base = last_team_version.as_deref().or(saved_copy.as_deref());
             let merged: Option<Arc<str>> = (keeps_local && !holds_for_review)
-                .then(|| merge_versions(last_team_version.as_deref(), local.as_deref()?, &content))
+                .then(|| merge_versions(merge_base, local.as_deref()?, &content))
                 .flatten()
                 .map(Into::into);
             let keeps_local = keeps_local && merged.is_none();
@@ -7187,12 +7234,14 @@ impl BlueprintPanel {
     /// `pending_editor_for_join` so `ServerNotice::BufferJoined` can finish
     /// wiring it up once the response carrying the replica id arrives. A
     /// no-op while disconnected, already tracked, or already mid-join.
-    /// Keystroke-by-keystroke editing of open files is part of automatic
-    /// sync only. In manual mode (or paused) an open file stays this
-    /// person's own until they press sync, and opening a file never swaps
-    /// in the team's text.
+    /// Keystroke-by-keystroke editing of open files is an experimental extra
+    /// on top of automatic sync, off unless switched on: by default files
+    /// move when they are saved, and merge on arrival. In manual mode (or
+    /// paused) an open file stays this person's own until they press sync,
+    /// and opening a file never swaps in the team's text.
     fn live_editing_on(&self) -> bool {
-        self.share_mode == Some(ShareMode::EverySave)
+        self.live_typing
+            && self.share_mode == Some(ShareMode::EverySave)
             && self.accept_mode == Some(AcceptMode::Automatic)
             && !self.sharing_paused
     }
@@ -10588,7 +10637,7 @@ impl BlueprintPanel {
                                     .style(ButtonStyle::Subtle)
                                     .toggle_state(automatic == Some(true))
                                     .tooltip(Tooltip::text(
-                                        "Automatic sync: your saves go to the team and theirs arrive on their own, merged with your work. AIs see changes right away.",
+                                        "Automatic sync: each save goes to the team, and teammates' saves arrive on their own, merged with your work. AIs see changes right away.",
                                     ))
                                     .on_click(cx.listener(|panel, _, _, cx| panel.set_sync_automatic(true, cx))),
                             )
@@ -11375,6 +11424,7 @@ impl BlueprintPanel {
         let level = self.sharing_level;
         let paused = self.sharing_paused;
         let share_outlines = self.share_outlines;
+        let live_typing = self.live_typing;
         let private_count = self.private_paths.len();
         let weak_panel = cx.entity().downgrade();
         Some(
@@ -11415,6 +11465,18 @@ impl BlueprintPanel {
                                 let weak_panel = weak_panel.clone();
                                 move |_, cx| {
                                     weak_panel.update(cx, |panel, cx| panel.toggle_share_outlines(cx)).ok();
+                                }
+                            },
+                        );
+                        menu = menu.toggleable_entry(
+                            "Live typing in open files (experimental)",
+                            live_typing,
+                            ui::IconPosition::Start,
+                            None,
+                            {
+                                let weak_panel = weak_panel.clone();
+                                move |_, cx| {
+                                    weak_panel.update(cx, |panel, cx| panel.toggle_live_typing(cx)).ok();
                                 }
                             },
                         );
@@ -12682,6 +12744,33 @@ fn merge_hunks(base: &str, changed: &str) -> Vec<MergeHunk> {
         .collect()
 }
 
+/// Merging when no common starting version is known (the file was never
+/// synced before): what the two versions share is taken as common, anything
+/// only one side has is kept, and where they differ in the same place the
+/// two blocks both stay if they define different things. Otherwise it's a
+/// clash.
+fn merge_without_base(mine: &str, theirs: &str) -> Option<String> {
+    use similar::{DiffOp, TextDiff};
+    let diff = TextDiff::from_lines(mine, theirs);
+    let (old, new) = (diff.old_slices(), diff.new_slices());
+    let mut merged = String::with_capacity(mine.len().max(theirs.len()));
+    for op in diff.ops() {
+        match *op {
+            DiffOp::Equal { old_index, len, .. } => merged.push_str(&old[old_index..old_index + len].concat()),
+            DiffOp::Delete { old_index, old_len, .. } => merged.push_str(&old[old_index..old_index + old_len].concat()),
+            DiffOp::Insert { new_index, new_len, .. } => merged.push_str(&new[new_index..new_index + new_len].concat()),
+            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                let (a, b) = (old[old_index..old_index + old_len].concat(), new[new_index..new_index + new_len].concat());
+                if !blocks_can_coexist(&a, &b) {
+                    return None;
+                }
+                merged.push_str(&both_blocks(&a, &b));
+            }
+        }
+    }
+    Some(merged)
+}
+
 /// Combines a teammate's version of a file with this person's, given the
 /// version both started from (none when each created the file on their own).
 /// Changes to different parts of the file are all kept. Where both changed
@@ -12692,7 +12781,9 @@ fn merge_versions(base: Option<&str>, mine: &str, theirs: &str) -> Option<String
     if mine == theirs {
         return Some(mine.to_string());
     }
-    let base = base.unwrap_or_default();
+    let Some(base) = base else {
+        return merge_without_base(mine, theirs);
+    };
     if base == mine {
         return Some(theirs.to_string());
     }
@@ -14381,6 +14472,24 @@ mod tests {
         assert_eq!(at_alice, at_bob, "both people end up with the same file");
         assert!(at_alice.contains("def add(item)") && at_alice.contains("def remove(item)"));
         assert!(at_alice.starts_with("class Cart:\n    pass\n"));
+    }
+
+    #[test]
+    fn a_file_never_synced_before_still_merges() {
+        let start = "class Cart:\n    def total(self):\n        return 0\n";
+        let alice = format!("{start}\n    def add(self, item):\n        self.items[item] = 1\n");
+        let bob = format!("{start}\n    def remove(self, item):\n        del self.items[item]\n");
+        let at_bob = merge_versions(None, &bob, &alice).expect("merges without a common version");
+        assert!(at_bob.starts_with(start));
+        assert!(at_bob.contains("def add(self, item)") && at_bob.contains("def remove(self, item)"));
+        assert_eq!(at_bob.matches("def total").count(), 1, "shared code isn't doubled");
+        assert_eq!(merge_versions(None, &alice, &bob), Some(at_bob), "both people get the same file");
+        // One side simply has more: that's kept.
+        assert_eq!(merge_versions(None, start, &alice).as_deref(), Some(alice.as_str()));
+        // The same line changed two ways is still a clash.
+        let a = start.replace("return 0", "return sum(self.items.values())");
+        let b = start.replace("return 0", "return len(self.items)");
+        assert_eq!(merge_versions(None, &a, &b), None);
     }
 
     #[test]
