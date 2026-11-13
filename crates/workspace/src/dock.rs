@@ -290,6 +290,17 @@ impl Render for DraggedDockStack {
     }
 }
 
+/// Neither of two side-by-side panels gets narrower than this.
+pub(crate) const BESIDE_MIN_WIDTH: f32 = 160.;
+
+/// The outer panel's width for a drag `offset` pixels into a dock `width`
+/// pixels wide, leaving both panels room; `None` when the dock is too
+/// narrow to choose.
+fn beside_outer_width_for(offset: f32, width: f32) -> Option<f32> {
+    let max = width - BESIDE_MIN_WIDTH;
+    (max >= BESIDE_MIN_WIDTH).then(|| offset.clamp(BESIDE_MIN_WIDTH, max))
+}
+
 /// Neither stacked panel gets shorter than this.
 const STACK_MIN_HEIGHT: f32 = 120.;
 /// The panel that was there first keeps most of the room.
@@ -596,11 +607,6 @@ impl Dock {
     fn active_panel_entry(&self) -> Option<&PanelEntry> {
         self.active_panel_index
             .and_then(|index| self.panel_entries.get(index))
-    }
-
-    fn active_panel_entry_mut(&mut self) -> Option<&mut PanelEntry> {
-        self.active_panel_index
-            .and_then(|index| self.panel_entries.get_mut(index))
     }
 
     pub fn active_panel_index(&self) -> Option<usize> {
@@ -1024,7 +1030,12 @@ impl Dock {
                 // at the same width.
                 self.stacked_panel_index = self.active_panel_index;
                 self.stacked_on_top = true;
-                if let Some(width) = self.active_panel_entry().map(|entry| entry.size_state)
+                // Stacked panels share one width; side-by-side ones (an agent
+                // thread and another panel) each keep their own.
+                let beside = self.active_panel_entry().is_some_and(|entry| entry.panel.is_agent_panel(cx))
+                    != self.panel_entries.get(panel_ix).is_some_and(|entry| entry.panel.is_agent_panel(cx));
+                if !beside
+                    && let Some(width) = self.active_panel_entry().map(|entry| entry.size_state)
                     && let Some(entry) = self.panel_entries.get_mut(panel_ix)
                 {
                     entry.size_state = width;
@@ -1053,6 +1064,41 @@ impl Dock {
         (Some(index) != self.active_panel_index)
             .then(|| self.panel_entries.get(index))
             .flatten()
+    }
+
+    /// An agent thread needs the dock's full height, so when it shares a side
+    /// dock with another panel the two sit side by side instead of one above
+    /// the other: the other panel at the window's edge, the thread next to
+    /// the editor. Returns their indices as (outer, inner).
+    fn beside_indices(&self, cx: &App) -> Option<(usize, usize)> {
+        if !self.is_open {
+            return None;
+        }
+        let active = self.active_panel_index?;
+        let stacked = self.stacked_panel_index.filter(|stacked| *stacked != active)?;
+        let is_agent = |index: usize| self.panel_entries.get(index).is_some_and(|entry| entry.panel.is_agent_panel(cx));
+        match (is_agent(active), is_agent(stacked)) {
+            (true, false) => Some((stacked, active)),
+            (false, true) => Some((active, stacked)),
+            _ => None,
+        }
+    }
+
+    /// The width of the panel at the window's edge when two sit side by side.
+    pub fn beside_outer_width(&self, window: &Window, cx: &App) -> Option<Pixels> {
+        let (outer, _) = self.beside_indices(cx)?;
+        let entry = self.panel_entries.get(outer)?;
+        Some(entry.size_state.size.unwrap_or_else(|| entry.panel.default_size(window, cx)))
+    }
+
+    /// The panel the dock's own edge resizes: the one next to the editor.
+    fn sizing_panel_index(&self, cx: &App) -> Option<usize> {
+        self.beside_indices(cx).map(|(_, inner)| inner).or(self.active_panel_index)
+    }
+
+    pub fn sizing_panel(&self, cx: &App) -> Option<&Arc<dyn PanelHandle>> {
+        let index = self.sizing_panel_index(cx)?;
+        self.panel_entries.get(index).map(|entry| &entry.panel)
     }
 
     /// Whether the panel is on screen in this dock, alone or stacked.
@@ -1228,7 +1274,8 @@ impl Dock {
         cx: &mut Context<Self>,
     ) {
         let position = self.position;
-        if let Some(entry) = self.active_panel_entry_mut() {
+        let sizing = self.sizing_panel_index(cx);
+        if let Some(entry) = sizing.and_then(|index| self.panel_entries.get_mut(index)) {
             let (panel_key, size_state) =
                 resize_panel_entry(position, entry, size, flex, window, cx);
 
@@ -1253,7 +1300,9 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.should_resize_all_panels(cx) {
+        // Side by side, each panel keeps its own width: the edge moves only
+        // the one next to the editor.
+        if self.should_resize_all_panels(cx) && self.beside_indices(cx).is_none() {
             self.resize_all_panels(size, flex, window, cx);
         } else {
             self.resize_active_panel(size, flex, window, cx);
@@ -1341,6 +1390,92 @@ impl Dock {
     /// Two panels, one above the other. The lower one has a slim header with
     /// its name and a button to hide it; drag the header to share the
     /// height, double-click it to go back to the usual split.
+    /// Two panels as full-height columns, with a divider that resizes the
+    /// one at the window's edge.
+    fn render_beside(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let (outer_ix, inner_ix) = self.beside_indices(cx)?;
+        let (outer, inner) = (self.panel_entries.get(outer_ix)?, self.panel_entries.get(inner_ix)?);
+        let outer_width = self.beside_outer_width(window, cx)?;
+        let colors = cx.theme().colors();
+        let position = self.position;
+        let column = |entry: &PanelEntry| entry.panel.to_any().cached(StyleRefinement::default().v_flex().size_full());
+        let outer_column = div()
+            .h_full()
+            .w(outer_width)
+            .min_w(px(BESIDE_MIN_WIDTH))
+            .flex_shrink(1.)
+            .overflow_hidden()
+            .child(column(outer));
+        let inner_column = div()
+            .h_full()
+            .flex_1()
+            .min_w(px(BESIDE_MIN_WIDTH))
+            .overflow_hidden()
+            .child(column(inner));
+        let divider = div()
+            .id("dock-beside-divider")
+            .h_full()
+            .w(px(5.))
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .border_color(colors.border)
+            .map(|this| match position {
+                DockPosition::Right => this.border_r_1(),
+                _ => this.border_l_1(),
+            })
+            .hover(|style| style.bg(colors.ghost_element_hover))
+            .on_drag(DraggedDockStack, |dragged, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| dragged.clone())
+            })
+            .on_click(cx.listener(move |dock, event: &gpui::ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    dock.set_beside_outer_width(None, window, cx);
+                }
+            }));
+        let row = h_flex().id("dock-beside").size_full();
+        let row = match position {
+            DockPosition::Right => row.child(inner_column).child(divider).child(outer_column),
+            _ => row.child(outer_column).child(divider).child(inner_column),
+        };
+        Some(row.on_drag_move(cx.listener(
+            move |dock, event: &gpui::DragMoveEvent<DraggedDockStack>, window, cx| {
+                let width = f32::from(event.bounds.size.width);
+                let offset = match position {
+                    DockPosition::Right => f32::from(event.bounds.right() - event.event.position.x),
+                    _ => f32::from(event.event.position.x - event.bounds.left()),
+                };
+                if let Some(outer) = beside_outer_width_for(offset, width) {
+                    dock.set_beside_outer_width(Some(px(outer)), window, cx);
+                }
+            },
+        )))
+    }
+
+    /// Sets (or with `None`, resets) the width of the panel at the window's
+    /// edge. The dock keeps its overall width, so the other panel takes up
+    /// the difference.
+    fn set_beside_outer_width(&mut self, width: Option<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((outer_ix, _)) = self.beside_indices(cx) else {
+            return;
+        };
+        let Some(entry) = self.panel_entries.get_mut(outer_ix) else {
+            return;
+        };
+        entry.size_state.size = width.map(|width| width.round());
+        entry.panel.size_state_changed(window, cx);
+        let (panel_key, size_state) = (entry.panel.panel_key(), entry.size_state);
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.persist_panel_size_state(panel_key, size_state, cx);
+                });
+            }
+        });
+        cx.notify();
+    }
+
     fn render_stack(
         &self,
         top: &PanelEntry,
@@ -1587,6 +1722,9 @@ impl Render for Dock {
                             Axis::Vertical => this.h_full().w_full(),
                         })
                         .map(|this| match self.stacked_entry() {
+                            Some(_) if !entry.panel.is_zoomed(window, cx) && self.beside_indices(cx).is_some() => {
+                                this.children(self.render_beside(window, cx))
+                            }
                             Some(stacked) if !entry.panel.is_zoomed(window, cx) => {
                                 let (top, bottom) = if self.stacked_on_top {
                                     (stacked, entry)
@@ -1872,6 +2010,7 @@ pub mod test {
         pub default_size: Pixels,
         pub flexible: bool,
         pub activation_priority: u32,
+        pub agent: bool,
     }
     actions!(test_only, [ToggleTestPanel]);
 
@@ -1888,6 +2027,7 @@ pub mod test {
                 default_size: px(300.),
                 flexible: false,
                 activation_priority,
+                agent: false,
             }
         }
 
@@ -1926,6 +2066,10 @@ pub mod test {
     }
 
     impl Panel for TestPanel {
+        fn is_agent_panel(&self) -> bool {
+            self.agent
+        }
+
         fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
             self.activation_focus_handle
                 .clone()

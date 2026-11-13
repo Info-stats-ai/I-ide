@@ -89,6 +89,9 @@ pub struct TerminalPanel {
     active: bool,
 }
 
+/// The least width the editor and a terminal beside it each get.
+const BESIDE_EDITOR_MIN_WIDTH: f32 = 380.;
+
 impl TerminalPanel {
     pub fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let project = workspace.project();
@@ -921,6 +924,10 @@ impl TerminalPanel {
         workspace::move_item(&source_pane, &center, item.item_id(), index, true, window, cx);
         if beside_something {
             workspace.split_and_move(center, direction, window, cx);
+            // The editor and the terminal now share the middle of the
+            // window; wide side panels give some of their width back so
+            // neither is squeezed into a sliver.
+            workspace.make_room_in_center(gpui::px(2. * BESIDE_EDITOR_MIN_WIDTH), window, cx);
         }
         if source_pane.read(cx).items_len() == 0 {
             workspace

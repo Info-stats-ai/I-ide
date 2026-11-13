@@ -52,6 +52,9 @@ use client::{
 };
 use collections::{HashMap, HashSet, TypeIdHashMap, hash_map};
 use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
+
+/// Side docks holding two panels side by side leave the editor at least this.
+const MIN_CENTER_WIDTH: Pixels = px(280.);
 use fs::Fs;
 use futures::{
     Future, FutureExt, StreamExt,
@@ -2733,8 +2736,31 @@ impl Workspace {
         });
     }
 
+    /// The dock's width (or height, at the bottom). Two panels side by side
+    /// add up, but never so far that the editor is squeezed out.
     fn dock_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
-        let panel = dock.active_panel()?;
+        let size = self.sizing_panel_size(dock, window, cx)?;
+        let Some(outer) = dock.beside_outer_width(window, cx) else {
+            return Some(size);
+        };
+        let opposite = match dock.position() {
+            DockPosition::Left => Some(&self.right_dock),
+            DockPosition::Right => Some(&self.left_dock),
+            DockPosition::Bottom => None,
+        };
+        let opposite_width = opposite
+            .map(|opposite| {
+                let opposite = opposite.read(cx);
+                opposite.stored_active_panel_size(window, cx).unwrap_or_default()
+                    + opposite.beside_outer_width(window, cx).unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let room = (self.bounds.size.width - opposite_width - MIN_CENTER_WIDTH).max(px(2. * dock::BESIDE_MIN_WIDTH));
+        Some((size + outer).min(room))
+    }
+
+    fn sizing_panel_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
+        let panel = dock.sizing_panel(cx)?;
         let size_state = dock
             .stored_panel_size_state(panel.as_ref())
             .unwrap_or_default();
@@ -8988,6 +9014,41 @@ impl Workspace {
         }
     }
 
+    /// Narrows the side docks until the editor area is at least `min_width`
+    /// wide, widest dock first and never below a panel's default width. Used
+    /// when something new needs room beside the editor, such as a terminal.
+    pub fn make_room_in_center(&mut self, min_width: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        for _ in 0..2 {
+            let measure = |dock: &Entity<Dock>| {
+                let dock = dock.read(cx);
+                if !dock.is_open() {
+                    return (Pixels::ZERO, Pixels::ZERO);
+                }
+                let size = self.dock_size(dock, window, cx).unwrap_or_default();
+                let floor = dock.sizing_panel(cx).map(|panel| panel.default_size(window, cx)).unwrap_or_default()
+                    + dock.beside_outer_width(window, cx).unwrap_or_default();
+                (size, floor.min(size))
+            };
+            let (left, left_floor) = measure(&self.left_dock);
+            let (right, right_floor) = measure(&self.right_dock);
+            let center = self.bounds.size.width - left - right;
+            if center >= min_width {
+                return;
+            }
+            let needed = min_width - center;
+            let (position, size, floor) = if left - left_floor >= right - right_floor {
+                (DockPosition::Left, left, left_floor)
+            } else {
+                (DockPosition::Right, right, right_floor)
+            };
+            let new_size = (size - needed).max(floor);
+            if new_size >= size {
+                return;
+            }
+            self.resize_dock(position, new_size, window, cx);
+        }
+    }
+
     fn resize_dock(
         &mut self,
         dock_pos: DockPosition,
@@ -9015,6 +9076,11 @@ impl Workspace {
             }
         });
 
+        // With two panels side by side, the edge resizes the one next to
+        // the editor; the other keeps its width.
+        if let Some(outer) = self.left_dock.read(cx).beside_outer_width(window, cx) {
+            size = (size - outer).max(px(dock::BESIDE_MIN_WIDTH));
+        }
         let flex_grow = self.dock_flex_for_size(DockPosition::Left, size, window, cx);
         self.left_dock.update(cx, |left_dock, cx| {
             left_dock.resize_panel_sizes(Some(size), flex_grow, window, cx);
@@ -9032,6 +9098,9 @@ impl Workspace {
                 size = workspace_width - left_dock_size
             }
         });
+        if let Some(outer) = self.right_dock.read(cx).beside_outer_width(window, cx) {
+            size = (size - outer).max(px(dock::BESIDE_MIN_WIDTH));
+        }
         let flex_grow = self.dock_flex_for_size(DockPosition::Right, size, window, cx);
         self.right_dock.update(cx, |right_dock, cx| {
             right_dock.resize_panel_sizes(Some(size), flex_grow, window, cx);
@@ -13028,7 +13097,7 @@ mod tests {
             });
         });
         cx.executor().run_until_parked();
-        assert_eq!(cx.window_title().as_deref(), Some("Zed — root1, root2"));
+        assert_eq!(cx.window_title().as_deref(), Some("I — root1, root2"));
 
         let item = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new_in_worktree(
@@ -13045,7 +13114,7 @@ mod tests {
         let expected_file_path = path!("/root1/src/one.txt");
         assert_eq!(
             cx.window_title().as_deref(),
-            Some(format!("Zed — root1, root2 — one — {expected_file_path}").as_str())
+            Some(format!("I — root1, root2 — one — {expected_file_path}").as_str())
         );
     }
 
@@ -16820,6 +16889,59 @@ mod tests {
                 .collect();
             assert_eq!(visible.len(), 1);
             assert!(dock.read(cx).is_open());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_panel_sits_beside_another_panel(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let files = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            let agent = cx.new(|cx| {
+                let mut panel = TestPanel::new(DockPosition::Left, 101, cx);
+                panel.agent = true;
+                panel.default_size = px(400.);
+                panel
+            });
+            workspace.add_panel(files.clone(), window, cx);
+            workspace.add_panel(agent.clone(), window, cx);
+            let dock = workspace.left_dock().clone();
+            dock.update(cx, |dock, cx| {
+                dock.activate_panel(0, window, cx);
+                dock.set_open(true, window, cx);
+            });
+            assert_eq!(workspace.dock_size(dock.read(cx), window, cx), Some(px(300.)));
+
+            // Opening the agent keeps the files: both at full height, each at
+            // its own width, the files at the window's edge.
+            dock.update(cx, |dock, cx| dock.activate_panel(1, window, cx));
+            assert!(dock.read(cx).is_panel_visible(files.panel_id()));
+            assert!(dock.read(cx).is_panel_visible(agent.panel_id()));
+            assert_eq!(dock.read(cx).beside_outer_width(window, cx), Some(px(300.)));
+            assert_eq!(dock.read(cx).sizing_panel(cx).map(|panel| panel.panel_id()), Some(agent.panel_id()));
+            assert_eq!(workspace.dock_size(dock.read(cx), window, cx), Some(px(700.)));
+
+            // Focusing the files again keeps the same arrangement.
+            dock.update(cx, |dock, cx| dock.activate_panel(0, window, cx));
+            assert_eq!(dock.read(cx).beside_outer_width(window, cx), Some(px(300.)));
+            assert_eq!(dock.read(cx).sizing_panel(cx).map(|panel| panel.panel_id()), Some(agent.panel_id()));
+
+            // The dock's edge resizes the agent; the files keep their width.
+            workspace.resize_left_dock(px(800.), window, cx);
+            assert_eq!(dock.read(cx).beside_outer_width(window, cx), Some(px(300.)));
+            assert_eq!(workspace.dock_size(dock.read(cx), window, cx), Some(px(800.)));
+
+            // Hiding the agent leaves the files alone at their own width.
+            dock.update(cx, |dock, cx| assert!(dock.hide_stacked_panel(1, window, cx)));
+            assert!(!dock.read(cx).is_panel_visible(agent.panel_id()));
+            assert_eq!(dock.read(cx).beside_outer_width(window, cx), None);
+            assert_eq!(workspace.dock_size(dock.read(cx), window, cx), Some(px(300.)));
         });
     }
 

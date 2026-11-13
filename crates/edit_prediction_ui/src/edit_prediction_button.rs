@@ -79,6 +79,14 @@ impl Render for EditPredictionButton {
 
         let language_settings = all_language_settings(None, cx);
 
+        // Zed's hosted predictions need a Zed account, which I doesn't have,
+        // so a button for them could never do anything. Show nothing until a
+        // provider that works here (Copilot, Ollama, an API) is picked in
+        // settings.
+        if language_settings.edit_predictions.provider == EditPredictionProvider::Zed {
+            return div().hidden();
+        }
+
         match language_settings.edit_predictions.provider {
             EditPredictionProvider::Copilot => {
                 let Some(copilot) = EditPredictionStore::try_global(cx)

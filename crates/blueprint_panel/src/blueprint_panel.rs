@@ -754,14 +754,13 @@ fn open_panel_at_form(workspace: &mut Workspace, form: SessionForm, window: &mut
 
 const FIRST_RUN_SHOWN_KEY: &str = "i_mode_panel_shown_once";
 
-/// Adds the I-mode panel when a window opens, if I-mode is on, so it is part
-/// of the window from the start. The very first time, it also opens, so a new
-/// user sees I-mode instead of a plain editor; after that the window keeps
-/// whatever the user left open.
+/// Adds the I-mode panel when a window opens, so its button is always in the
+/// dock: in solo mode too, where the panel offers to turn I-mode back on.
+/// The very first time (with I-mode on) it also opens, so a new user sees
+/// I-mode instead of a plain editor; after that the window keeps whatever the
+/// user left open.
 pub async fn add_at_startup(workspace: WeakEntity<Workspace>, mut cx: AsyncWindowContext) -> anyhow::Result<()> {
-    let wanted = workspace.update(&mut cx, |workspace, cx| {
-        CollabModeSetting::is_multi_user(cx) && workspace.panel::<BlueprintPanel>(cx).is_none()
-    })?;
+    let wanted = workspace.update(&mut cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).is_none())?;
     if !wanted {
         return Ok(());
     }
@@ -772,7 +771,7 @@ pub async fn add_at_startup(workspace: WeakEntity<Workspace>, mut cx: AsyncWindo
         }
         workspace.add_panel(panel, window, cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
-        if kvp.read_kvp(FIRST_RUN_SHOWN_KEY).log_err().flatten().is_none() {
+        if CollabModeSetting::is_multi_user(cx) && kvp.read_kvp(FIRST_RUN_SHOWN_KEY).log_err().flatten().is_none() {
             workspace.open_panel::<BlueprintPanel>(window, cx);
             db::write_and_log(cx, move || async move {
                 kvp.write_kvp(FIRST_RUN_SHOWN_KEY.to_string(), "true".to_string()).await
@@ -13120,8 +13119,8 @@ impl Panel for BlueprintPanel {
         Some(IconName::UserGroup)
     }
 
-    fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-        Some("I-Mode")
+    fn icon_tooltip(&self, _window: &Window, cx: &App) -> Option<&'static str> {
+        Some(if CollabModeSetting::is_multi_user(cx) { "I-mode" } else { "I-mode (off: solo)" })
     }
 
     fn toggle_action(&self) -> Box<dyn gpui::Action> {
