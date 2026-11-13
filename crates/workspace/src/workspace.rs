@@ -8738,7 +8738,14 @@ impl Workspace {
         // included in the element tree so its focus handle remains mounted — without
         // this, toggle_panel_focus cannot focus the panel when the dock is closed.
         let dock = dock.read(cx);
-        if let Some(panel) = dock.visible_panel() {
+        if dock.is_open()
+            && dock.beside_outer_width(window, cx).is_some()
+            && let Some(size) = self.dock_size(dock, window, cx)
+        {
+            // Two panels side by side: the dock is as wide as both together.
+            container = container.w(size);
+            container.style().flex_shrink = Some(1.0);
+        } else if let Some(panel) = dock.visible_panel() {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
             let min_size = panel.min_size(window, cx);
             if position.axis() == Axis::Horizontal {

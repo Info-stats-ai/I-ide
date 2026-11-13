@@ -95,6 +95,12 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn is_agent_panel(&self) -> bool {
         false
     }
+    /// Whether this panel is its own full-height column when it shares a side
+    /// dock with another panel, instead of being stacked above or below it.
+    /// True for panels that need the height: a chat thread, a long list.
+    fn wants_own_column(&self) -> bool {
+        self.is_agent_panel()
+    }
     /// Returns metadata describing how to hide this panel's button from the
     /// status bar by writing to user settings. Implementors should return
     /// `None` if the panel button cannot be hidden through settings.
@@ -133,6 +139,7 @@ pub trait PanelHandle: Send + Sync {
     fn activation_priority(&self, cx: &App) -> u32;
     fn enabled(&self, cx: &App) -> bool;
     fn is_agent_panel(&self, cx: &App) -> bool;
+    fn wants_own_column(&self, cx: &App) -> bool;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
     fn move_to_next_position(&self, window: &mut Window, cx: &mut App) {
         let current_position = self.position(window, cx);
@@ -267,6 +274,10 @@ where
         self.read(cx).is_agent_panel()
     }
 
+    fn wants_own_column(&self, cx: &App) -> bool {
+        self.read(cx).wants_own_column()
+    }
+
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem> {
         self.read(cx).hide_button_setting(cx)
     }
@@ -305,13 +316,8 @@ fn beside_outer_width_for(offset: f32, width: f32) -> Option<f32> {
 const STACK_MIN_HEIGHT: f32 = 120.;
 /// The panel that was there first keeps most of the room.
 const STACK_DEFAULT_SPLIT: f32 = 0.6;
-
-/// The top panel's share of the height for a drag `offset` pixels down a
-/// stack `height` pixels tall, leaving both panels room.
-fn stack_split_for(offset: f32, height: f32) -> f32 {
-    let min = (STACK_MIN_HEIGHT / height).min(0.5);
-    (offset / height).clamp(min, 1. - min)
-}
+/// The top panel's share once the lower one is expanded.
+const STACK_EXPANDED_SPLIT: f32 = 0.25;
 
 pub struct Dock {
     position: DockPosition,
@@ -1032,8 +1038,8 @@ impl Dock {
                 self.stacked_on_top = true;
                 // Stacked panels share one width; side-by-side ones (an agent
                 // thread and another panel) each keep their own.
-                let beside = self.active_panel_entry().is_some_and(|entry| entry.panel.is_agent_panel(cx))
-                    != self.panel_entries.get(panel_ix).is_some_and(|entry| entry.panel.is_agent_panel(cx));
+                let beside = self.active_panel_entry().is_some_and(|entry| entry.panel.wants_own_column(cx))
+                    || self.panel_entries.get(panel_ix).is_some_and(|entry| entry.panel.wants_own_column(cx));
                 if !beside
                     && let Some(width) = self.active_panel_entry().map(|entry| entry.size_state)
                     && let Some(entry) = self.panel_entries.get_mut(panel_ix)
@@ -1066,21 +1072,23 @@ impl Dock {
             .flatten()
     }
 
-    /// An agent thread needs the dock's full height, so when it shares a side
-    /// dock with another panel the two sit side by side instead of one above
-    /// the other: the other panel at the window's edge, the thread next to
-    /// the editor. Returns their indices as (outer, inner).
+    /// Some panels need the dock's full height (an agent thread, the team's
+    /// activity). When one shares a side dock with another panel the two are
+    /// separate columns side by side instead of one above the other: the
+    /// other panel at the window's edge, the tall one next to the editor.
+    /// Returns their indices as (outer, inner).
     fn beside_indices(&self, cx: &App) -> Option<(usize, usize)> {
         if !self.is_open {
             return None;
         }
         let active = self.active_panel_index?;
         let stacked = self.stacked_panel_index.filter(|stacked| *stacked != active)?;
-        let is_agent = |index: usize| self.panel_entries.get(index).is_some_and(|entry| entry.panel.is_agent_panel(cx));
-        match (is_agent(active), is_agent(stacked)) {
-            (true, false) => Some((stacked, active)),
+        let tall = |index: usize| self.panel_entries.get(index).is_some_and(|entry| entry.panel.wants_own_column(cx));
+        match (tall(active), tall(stacked)) {
             (false, true) => Some((active, stacked)),
-            _ => None,
+            // Two tall panels: the one opened last sits next to the editor.
+            (true, _) => Some((stacked, active)),
+            (false, false) => None,
         }
     }
 
@@ -1484,7 +1492,7 @@ impl Dock {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.theme().colors();
-        let hover = colors.ghost_element_hover;
+        let expanded = self.stack_split < STACK_DEFAULT_SPLIT;
         let bottom_id = bottom.panel.panel_id();
         let name = bottom.panel.icon_tooltip(window, cx).unwrap_or("Panel");
         let icon = bottom.panel.icon(window, cx);
@@ -1504,6 +1512,25 @@ impl Dock {
                     ),
             )
             .child(
+                div()
+                    .id("dock-stack-divider")
+                    .w_full()
+                    .h(px(5.))
+                    .flex_shrink_0()
+                    .cursor_row_resize()
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .on_drag(DraggedDockStack, |dragged, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| dragged.clone())
+                    })
+                    .on_click(cx.listener(|dock, event: &gpui::ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            dock.stack_split = STACK_DEFAULT_SPLIT;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
                 h_flex()
                     .id("dock-stack-split")
                     .w_full()
@@ -1515,13 +1542,31 @@ impl Dock {
                     .border_b_1()
                     .border_color(colors.border)
                     .bg(colors.title_bar_background)
-                    .cursor_row_resize()
-                    .hover(move |style| style.bg(hover))
                     .when_some(icon, |this, icon| {
                         this.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
                     })
                     .child(Label::new(name).size(LabelSize::XSmall).color(Color::Muted))
                     .child(div().flex_1())
+                    // No dragging: one button switches the lower panel between
+                    // its usual share of the height and most of it.
+                    .child(
+                        IconButton::new(
+                            "dock-stack-expand",
+                            if expanded { IconName::Minimize } else { IconName::Maximize },
+                        )
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(if expanded {
+                            format!("Make {name} smaller")
+                        } else {
+                            format!("Make {name} bigger")
+                        }))
+                        .on_click(cx.listener(move |dock, _, _, cx| {
+                            cx.stop_propagation();
+                            dock.stack_split = if expanded { STACK_DEFAULT_SPLIT } else { STACK_EXPANDED_SPLIT };
+                            cx.notify();
+                        })),
+                    )
                     .child(
                         IconButton::new("dock-stack-hide", IconName::Close)
                             .icon_size(IconSize::XSmall)
@@ -1537,17 +1582,6 @@ impl Dock {
                                 }
                             })),
                     )
-                    .tooltip(Tooltip::text("Drag to resize · double-click to reset"))
-                    .on_drag(DraggedDockStack, |dragged, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.new(|_| dragged.clone())
-                    })
-                    .on_click(cx.listener(|dock, event: &gpui::ClickEvent, _, cx| {
-                        if event.click_count() == 2 {
-                            dock.stack_split = STACK_DEFAULT_SPLIT;
-                            cx.notify();
-                        }
-                    })),
             )
             .child(
                 div()
@@ -1568,7 +1602,8 @@ impl Dock {
                     return;
                 }
                 let offset = f32::from(event.event.position.y - event.bounds.top());
-                dock.stack_split = stack_split_for(offset, height);
+                let min = (STACK_MIN_HEIGHT / height).min(0.5);
+                dock.stack_split = (offset / height).clamp(min, 1. - min);
                 cx.notify();
             }))
     }

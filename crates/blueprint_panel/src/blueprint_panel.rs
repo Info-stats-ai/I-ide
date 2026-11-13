@@ -980,6 +980,9 @@ enum BlueprintMessage {
     FileAck { path: String, applied: bool },
     // What a saved-but-unsent file defines: signatures only, never its body.
     FilePreview { path: String, outline: Vec<String> },
+    // "This file has a real clash" (or, resolved, "it's sorted"): everyone
+    // in the session is told.
+    FileConflict { path: String, with: Option<String>, resolved: bool },
     // The files this user's agents hold right now; replaces the last set.
     SetClaims { claims: Vec<WireClaim> },
     // Older chat messages than `before_id`, answered with `chat_page`.
@@ -1399,6 +1402,16 @@ enum ServerNotice {
         #[serde(default)]
         outline: Vec<String>,
     },
+    // Two people changed the same lines of a file (or, resolved, it's been
+    // sorted out). `user_id` holds both versions; `with` wrote the other.
+    FileConflict {
+        path: String,
+        user_id: String,
+        #[serde(default)]
+        with: Option<String>,
+        #[serde(default)]
+        resolved: bool,
+    },
 }
 
 /// The one plan currently awaiting this owner's review — a single slot,
@@ -1755,6 +1768,16 @@ pub struct BlueprintPanel {
     // Every file that moved (or was kept from moving) this session, and
     // where it stands now.
     file_sync: HashMap<String, FileSyncStatus>,
+    // For files waiting for review: the version both sides started from
+    // (none when each created the file), which a merge needs.
+    merge_bases: HashMap<String, Option<Arc<str>>>,
+    // Files where two people changed the same lines, known to everyone in
+    // the session: who holds both versions, and who wrote the other one.
+    conflicts: HashMap<String, (String, Option<String>)>,
+    // The file whose kept versions are listed under its row in Files, and
+    // those versions once loaded.
+    history_open: Option<String>,
+    history_versions: Option<Vec<FileVersion>>,
     // Teammates' files that are saved but not sent yet, by path: what they
     // define, so this person's AIs can build against them without waiting.
     unsent_outlines: HashMap<String, UnsentOutline>,
@@ -2240,8 +2263,12 @@ impl BlueprintPanel {
                 activity_opened_for: None,
                 held_back: HashSet::new(),
                 file_sync: HashMap::default(),
+                merge_bases: HashMap::default(),
+                conflicts: HashMap::default(),
+                history_open: None,
+                history_versions: None,
                 unsent_outlines: HashMap::default(),
-                share_outlines: true,
+                share_outlines: false,
                 sent_outlines: HashMap::default(),
                 current_session_name: None,
                 current_session_goal: None,
@@ -2563,7 +2590,7 @@ impl BlueprintPanel {
             .unwrap_or_default();
         self.remember_shared_steps = read(remember_steps_key(user_id)).as_deref() == Some("true");
         self.share_terminal_runs = read(share_terminal_key(user_id)).as_deref() == Some("true");
-        self.share_outlines = read(share_outlines_key(user_id)).as_deref() != Some("false");
+        self.share_outlines = read(share_outlines_key(user_id)).as_deref() == Some("true");
         self.share_mode = read(share_mode_key(user_id)).as_deref().and_then(ShareMode::from_key);
         self.accept_mode = read(accept_mode_key(user_id)).as_deref().and_then(AcceptMode::from_key);
         self.watch_for_saves(cx);
@@ -3260,60 +3287,6 @@ impl BlueprintPanel {
                 }));
             }
         }));
-    }
-
-    /// Asked once: what goes to the team on its own, and whether teammates'
-    /// files apply on their own. Shown in a session until both are answered.
-    fn render_share_consent(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if self.connection != ConnectionState::Connected || (self.share_mode.is_some() && self.accept_mode.is_some()) {
-            return None;
-        }
-        let option = |id: String, label: &'static str, on: bool| {
-            Button::new(SharedString::from(id), label)
-                .label_size(LabelSize::Small)
-                .style(if on { ButtonStyle::Filled } else { ButtonStyle::Outlined })
-                .toggle_state(on)
-        };
-        Some(
-            v_flex()
-                .px_2()
-                .py_1p5()
-                .gap_1()
-                .bg(cx.theme().colors().editor_background)
-                .border_b_1()
-                .border_color(cx.theme().colors().border)
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(Icon::new(IconName::ArrowCircle).size(IconSize::Small).color(Color::Accent))
-                        .child(Label::new("How should files move in this team?").size(LabelSize::Small)),
-                )
-                .child(Label::new("Send my changes").size(LabelSize::XSmall).color(Color::Muted))
-                .child(h_flex().gap_1().flex_wrap().children(ShareMode::ALL.into_iter().map(|mode| {
-                    option(format!("blueprint_consent_share_{}", mode.key()), mode.label(), self.share_mode == Some(mode))
-                        .on_click(cx.listener(move |panel, _, _, cx| panel.set_share_mode(mode, cx)))
-                })))
-                .child(Label::new("Teammates' changes").size(LabelSize::XSmall).color(Color::Muted))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .child(
-                            option("blueprint_consent_accept_auto".into(), "Add automatically", self.accept_mode == Some(AcceptMode::Automatic))
-                                .on_click(cx.listener(|panel, _, _, cx| panel.set_accept_mode(AcceptMode::Automatic, cx))),
-                        )
-                        .child(
-                            option("blueprint_consent_accept_review".into(), "Review first", self.accept_mode == Some(AcceptMode::Review))
-                                .on_click(cx.listener(|panel, _, _, cx| panel.set_accept_mode(AcceptMode::Review, cx))),
-                        ),
-                )
-                .child(
-                    Label::new("Secrets and private paths are never sent.")
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-                .into_any_element(),
-        )
     }
 
     fn toggle_share_outlines(&mut self, cx: &mut Context<Self>) {
@@ -4033,6 +4006,10 @@ impl BlueprintPanel {
         self.connected_peers.clear();
         self.team_versions.clear();
         self.file_sync.clear();
+        self.merge_bases.clear();
+        self.conflicts.clear();
+        self.history_open = None;
+        self.history_versions = None;
         self.held_back.clear();
         self.unsent_outlines.clear();
         self.sent_outlines.clear();
@@ -5845,6 +5822,9 @@ impl BlueprintPanel {
                     let waiting = panel.file_sync.get(&path).is_some_and(|status| status.state == FileSyncState::ToReview);
                     if matches_team {
                         panel.set_file_sync(&path, FileSyncState::InSync, None, cx);
+                    } else if panel.sharing_refusal(&path, Some(&content)).is_some() {
+                        // A key was saved into it: it can't be sent as it is.
+                        panel.set_file_sync(&path, FileSyncState::HeldBack, None, cx);
                     } else if !waiting {
                         panel.set_file_sync(&path, FileSyncState::NotSent, None, cx);
                     }
@@ -5904,6 +5884,8 @@ impl BlueprintPanel {
         let me = self.local_sender_id();
         self.set_file_sync(&path, FileSyncState::InSync, Some(me), cx);
         self.sent_outlines.remove(&path);
+        // Sending a version settles a conflict this person was holding.
+        self.resolve_conflict(&path, cx);
         let (added, removed) = line_change_counts(previous.as_deref().unwrap_or_default(), &content);
         self.send_wire_message(
             BlueprintMessage::FileSave {
@@ -6075,13 +6057,56 @@ impl BlueprintPanel {
             let holds_for_review = reviews_first && differs;
             let keeps_local = holds_for_review
                 || keeps_local_copy(local.as_deref(), &content, last_team_version.as_deref(), has_unsaved_edits);
-            let needs_write = !keeps_local && local.as_deref() != Some(content.as_ref());
-            if needs_write {
+            // Both sides have work of their own. With teammates' files added
+            // automatically, combine the two instead of making this person
+            // choose: only a real clash (the same lines, changed differently)
+            // waits for them.
+            let merged: Option<Arc<str>> = (keeps_local && !holds_for_review)
+                .then(|| merge_versions(last_team_version.as_deref(), local.as_deref()?, &content))
+                .flatten()
+                .map(Into::into);
+            let keeps_local = keeps_local && merged.is_none();
+            let lands: Arc<str> = merged.clone().unwrap_or_else(|| content.clone());
+            let needs_write = !keeps_local && local.as_deref() != Some(lands.as_ref());
+            // Unsaved edits live in the editor, so a merge goes there (below)
+            // as an ordinary edit rather than onto disk underneath it.
+            if needs_write && !(merged.is_some() && has_unsaved_edits) {
                 let parent = abs_path.parent().context("file path has no parent")?;
                 fs.create_dir(parent).await?;
-                fs.write(&abs_path, content.as_bytes()).await?;
+                fs.write(&abs_path, lands.as_bytes()).await?;
             }
             this.update(cx, |panel, cx| {
+                if let Some(merged) = &merged {
+                    if has_unsaved_edits
+                        && let Some(editor) = panel.open_editor_for(&path, cx)
+                    {
+                        let edits = edits_for_diff(&editor.read(cx).text(cx), merged);
+                        editor.update(cx, |editor, cx| {
+                            if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                                buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                            }
+                        });
+                    }
+                    panel.show_toast(
+                        NoticeTone::Info,
+                        format!("Merged {}'s {path} with your changes", panel.display_name(&sender)).into(),
+                        cx,
+                    );
+                } else if keeps_local && !holds_for_review {
+                    panel.merge_bases.insert(path.clone(), last_team_version.clone());
+                    panel.announce_conflict(&path, &sender, cx);
+                    panel.show_toast(
+                        NoticeTone::Problem,
+                        format!(
+                            "Conflict in {path}: {} and you changed the same lines. Everyone has been told. Pick a version under Files.",
+                            panel.display_name(&sender)
+                        )
+                        .into(),
+                        cx,
+                    );
+                } else if keeps_local {
+                    panel.merge_bases.insert(path.clone(), last_team_version.clone());
+                }
                 let previous: Option<Arc<str>> = local.map(Into::into);
                 let (added, removed) =
                     line_change_counts(previous.as_deref().unwrap_or_default(), &content);
@@ -6097,11 +6122,19 @@ impl BlueprintPanel {
                     in_local_copy: !keeps_local,
                     seq: 0,
                 });
-                let state = if keeps_local && differs { FileSyncState::ToReview } else { FileSyncState::InSync };
+                let state = if keeps_local && differs {
+                    FileSyncState::ToReview
+                } else if merged.as_ref().is_some_and(|merged| merged != &content) {
+                    // This copy now holds both people's work; the team's
+                    // doesn't until it's sent.
+                    FileSyncState::NotSent
+                } else {
+                    FileSyncState::InSync
+                };
                 panel.unsent_outlines.remove(&path);
                 panel.mirror_team_version(&path, (state == FileSyncState::ToReview).then(|| content.clone()), cx);
                 panel.set_file_sync(&path, state, Some(sender.clone()), cx);
-                panel.acknowledge_file(&path, state == FileSyncState::InSync, cx);
+                panel.acknowledge_file(&path, state != FileSyncState::ToReview, cx);
                 panel.push_conversation(
                     ConversationEntry::FileSync {
                         sender,
@@ -6113,7 +6146,9 @@ impl BlueprintPanel {
                         applied: !keeps_local,
                         review: holds_for_review,
                         previous,
-                        content,
+                        // After a merge the card switches between this
+                        // person's own version and the merged one.
+                        content: lands,
                     },
                     cx,
                 );
@@ -6366,6 +6401,375 @@ impl BlueprintPanel {
         }
     }
 
+    /// The two-way switch in Files. Automatic: files go to the team as they
+    /// are saved and teammates' files are added (and merged) on arrival.
+    /// Manual: nothing moves until this person presses sync on a file, and
+    /// teammates' files wait to be taken. `None` while neither is chosen, or
+    /// a mix was picked from the gear menu.
+    fn sync_is_automatic(&self) -> Option<bool> {
+        match (self.share_mode, self.accept_mode) {
+            (Some(ShareMode::EverySave), Some(AcceptMode::Automatic)) => Some(true),
+            (Some(ShareMode::Manual), Some(AcceptMode::Review)) => Some(false),
+            _ => None,
+        }
+    }
+
+    fn set_sync_automatic(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        if self.sync_is_automatic() == Some(automatic) {
+            return;
+        }
+        if automatic {
+            self.set_accept_mode(AcceptMode::Automatic, cx);
+            self.set_share_mode(ShareMode::EverySave, cx);
+        } else {
+            self.set_share_mode(ShareMode::Manual, cx);
+            self.set_accept_mode(AcceptMode::Review, cx);
+        }
+        self.show_toast(
+            NoticeTone::Info,
+            if automatic {
+                "Sync: automatic. Your saves go to the team, and theirs arrive on their own."
+            } else {
+                "Sync: manual. Nothing moves until you press sync on a file."
+            }
+            .into(),
+            cx,
+        );
+    }
+
+    /// Tells everyone that `path` has a real clash between this person's
+    /// version and `with`'s.
+    fn announce_conflict(&mut self, path: &str, with: &str, cx: &mut Context<Self>) {
+        let me = self.local_sender_id();
+        self.conflicts.insert(path.to_string(), (me, Some(with.to_string())));
+        self.send_wire_message(
+            BlueprintMessage::FileConflict { path: path.to_string(), with: Some(with.to_string()), resolved: false },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Tells everyone a conflict this person held is sorted out.
+    fn resolve_conflict(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.conflicts.remove(path).is_some() && self.connection == ConnectionState::Connected {
+            self.send_wire_message(
+                BlueprintMessage::FileConflict { path: path.to_string(), with: None, resolved: true },
+                cx,
+            );
+        }
+    }
+
+    /// A person's own choice on a conflicted file: their AI reads both
+    /// versions and writes the combined one.
+    fn ask_ai_to_merge(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let other = self
+            .conflicts
+            .get(path)
+            .and_then(|(_, with)| with.clone())
+            .map(|with| self.display_name(&with))
+            .unwrap_or_else(|| "My teammate".to_string());
+        self.set_compose_mode(Some(ChatMode::Agent), window, cx);
+        self.show_toast(NoticeTone::Progress, format!("Asking your AI to merge {path}…").into(), cx);
+        self.ask_ai(
+            format!(
+                "Merge two versions of {path}. Mine is {path}; {other}'s is at {TEAM_MIRROR_DIR}/{path}. We both changed \
+                 the same lines. Write the combined result to {path}: keep what each of us added, and where the two \
+                 really disagree, keep the version that fits the rest of the code and tell me what you chose and \
+                 why. Don't edit the copy under {TEAM_MIRROR_DIR}. Run the tests afterwards if there are any."
+            ),
+            window,
+            cx,
+        );
+    }
+
+    /// The card in the chat for a teammate's version of `path` that hasn't
+    /// been taken yet, if there is one.
+    fn pending_sync_card(&self, path: &str) -> Option<usize> {
+        self.conversation.iter().rposition(|entry| {
+            matches!(entry, ConversationEntry::FileSync { path: card_path, applied: false, .. } if card_path == path)
+        })
+    }
+
+    /// Every file saved here that the team doesn't have yet.
+    fn send_all_unsent(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self
+            .file_sync
+            .iter()
+            .filter(|(_, status)| status.state == FileSyncState::NotSent)
+            .map(|(path, _)| path.clone())
+            .collect();
+        if !paths.is_empty() {
+            self.share_files_from_disk(paths, false, cx);
+        }
+    }
+
+    fn session_credentials(&self) -> Option<(String, String)> {
+        match (&self.auth, &self.current_session_id, self.connection) {
+            (AuthState::LoggedIn { token, .. }, Some(session_id), ConnectionState::Connected) => {
+                Some((token.clone(), session_id.to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Shows (or hides) the kept versions of a file under its row.
+    fn toggle_file_history(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.history_open.as_deref() == Some(path) {
+            self.history_open = None;
+            self.history_versions = None;
+            cx.notify();
+            return;
+        }
+        let Some((token, session_id)) = self.session_credentials() else {
+            return;
+        };
+        self.history_open = Some(path.to_string());
+        self.history_versions = None;
+        cx.notify();
+        let path = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let versions = fetch_file_versions(cx, token, session_id, path.clone()).await;
+            this.update(cx, |panel, cx| {
+                if panel.history_open.as_deref() != Some(path.as_str()) {
+                    return;
+                }
+                match versions {
+                    Ok(versions) => panel.history_versions = Some(versions),
+                    Err(error) => {
+                        panel.history_open = None;
+                        panel.show_toast(NoticeTone::Problem, format!("Couldn't load the versions of {path}: {error}").into(), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the file with what changed since the chosen version marked.
+    fn view_file_version(&mut self, path: String, version: FileVersion, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((token, session_id)) = self.session_credentials() else {
+            return;
+        };
+        let label = format!("{}'s version", self.display_name(&version.user_id));
+        let color = self.person_color(&version.user_id, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let content = fetch_file_version_content(cx, token, session_id, version.id).await;
+            this.update_in(cx, |panel, window, cx| match content {
+                Ok(content) => panel.open_change_review(path, content.into(), label, color, window, cx),
+                Err(error) => panel.show_toast(NoticeTone::Problem, format!("Couldn't load that version: {error}").into(), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Puts a kept version back as the file's content. It's an ordinary
+    /// change from there: it shows as not sent, or goes to the team, exactly
+    /// as an edit would, and becomes the newest version in the history.
+    fn restore_file_version(&mut self, path: String, version: FileVersion, cx: &mut Context<Self>) {
+        let Some((token, session_id)) = self.session_credentials() else {
+            return;
+        };
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Ok((abs_path, _)) = resolve_project_path(&root, &path) else {
+            return;
+        };
+        let who = self.display_name(&version.user_id);
+        cx.spawn(async move |this, cx| {
+            let content = match fetch_file_version_content(cx, token, session_id, version.id).await {
+                Ok(content) => content,
+                Err(error) => {
+                    this.update(cx, |panel, cx| {
+                        panel.show_toast(NoticeTone::Problem, format!("Couldn't load that version: {error}").into(), cx)
+                    })?;
+                    return anyhow::Ok(());
+                }
+            };
+            let open_editor = this.read_with(cx, |panel, cx| panel.open_editor_for(&path, cx))?;
+            match open_editor {
+                // Into the editor as an ordinary edit, so undo brings back
+                // what was there.
+                Some(editor) => {
+                    this.update(cx, |_, cx| {
+                        let edits = edits_for_diff(&editor.read(cx).text(cx), &content);
+                        editor.update(cx, |editor, cx| {
+                            if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                                buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                            }
+                        });
+                    })?;
+                }
+                None => {
+                    let parent = abs_path.parent().context("file path has no parent")?;
+                    fs.create_dir(parent).await?;
+                    fs.write(&abs_path, content.as_bytes()).await?;
+                }
+            }
+            this.update(cx, |panel, cx| {
+                panel.show_toast(NoticeTone::Info, format!("Restored {path} to {who}'s version. Undo or pick another version to go back.").into(), cx);
+                panel.set_file_sync(&path, FileSyncState::NotSent, None, cx);
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// The kept versions of the file whose history is open, newest first.
+    fn render_file_history(&self, path: &str, cx: &Context<Self>) -> impl IntoElement {
+        const SHOWN: usize = 8;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        let body = match &self.history_versions {
+            None => v_flex().child(Label::new("Loading versions…").size(LabelSize::XSmall).color(Color::Muted)),
+            Some(versions) if versions.is_empty() => v_flex().child(
+                Label::new("No versions kept yet. One is saved each time this file is sent to the team.")
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            ),
+            Some(versions) => v_flex()
+                .gap_0p5()
+                .children(versions.iter().take(SHOWN).enumerate().map(|(index, version)| {
+                    let live = version.origin.as_deref() == Some("live");
+                    let who = if live { "Live editing".to_string() } else { self.author_label(&version.user_id, version.origin.as_deref()) };
+                    let when = epoch_seconds(&version.created_at).map(|at| time_ago(now.saturating_sub(at))).unwrap_or_default();
+                    let (view_path, view_version) = (path.to_string(), version.clone());
+                    let (restore_path, restore_version) = (path.to_string(), version.clone());
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(
+                            Indicator::dot().color(if live {
+                                Color::Muted
+                            } else {
+                                Color::Custom(self.person_color(&version.user_id, cx))
+                            }),
+                        )
+                        .child(
+                            div().flex_1().min_w(gpui::px(0.)).child(
+                                Label::new(if index == 0 { format!("{who} · {when} · newest") } else { format!("{who} · {when}") })
+                                    .size(LabelSize::XSmall)
+                                    .truncate(),
+                            ),
+                        )
+                        .child(Label::new(format!("+{}", version.added)).size(LabelSize::XSmall).color(Color::Created))
+                        .child(Label::new(format!("−{}", version.removed)).size(LabelSize::XSmall).color(Color::Deleted))
+                        .child(
+                            Button::new(SharedString::from(format!("blueprint_version_view_{}", version.id)), "View")
+                                .label_size(LabelSize::XSmall)
+                                .tooltip(Tooltip::text("Open the file with what changed since this version marked"))
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.view_file_version(view_path.clone(), view_version.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("blueprint_version_restore_{}", version.id)), "Restore")
+                                .label_size(LabelSize::XSmall)
+                                .tooltip(Tooltip::text("Put this version back as the file's content"))
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.restore_file_version(restore_path.clone(), restore_version.clone(), cx);
+                                })),
+                        )
+                }))
+                .when(versions.len() > SHOWN, |this| {
+                    this.child(
+                        Label::new(format!("and {} older", versions.len() - SHOWN)).size(LabelSize::XSmall).color(Color::Muted),
+                    )
+                }),
+        };
+        v_flex()
+            .w_full()
+            .mt_0p5()
+            .pl_2()
+            .py_1()
+            .border_l_2()
+            .border_color(cx.theme().colors().border)
+            .child(body)
+    }
+
+    /// "Merge both" on a file waiting for review: combines the teammate's
+    /// version with this person's current one. Different parts of the file
+    /// merge on their own; when both changed the same lines, this person's
+    /// AI is asked to do it, with both versions to read.
+    fn merge_synced_version(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ConversationEntry::FileSync { path, content, sender, .. }) = self.conversation.get(index) else {
+            return;
+        };
+        let (path, theirs, sender) = (path.clone(), content.clone(), sender.clone());
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Ok((abs_path, _)) = resolve_project_path(&root, &path) else {
+            return;
+        };
+        let base = self.merge_bases.get(&path).cloned().flatten();
+        let open_editor = self.open_editor_for(&path, cx);
+        let open_text = open_editor.as_ref().map(|editor| editor.read(cx).text(cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let mine = match open_text {
+                Some(text) => text,
+                None => fs.load(&abs_path).await.unwrap_or_default(),
+            };
+            let merged = merge_versions(base.as_deref(), &mine, &theirs);
+            if let Some(merged) = &merged
+                && open_editor.is_none()
+            {
+                fs.write(&abs_path, merged.as_bytes()).await?;
+            }
+            this.update_in(cx, |panel, _window, cx| {
+                let Some(merged) = merged else {
+                    // A real clash: the team hears about it, and this
+                    // person picks a version (or asks their AI) from Files.
+                    panel.announce_conflict(&path, &sender, cx);
+                    panel.show_toast(
+                        NoticeTone::Problem,
+                        format!(
+                            "Conflict in {path}: {} and you changed the same lines. Everyone has been told. Pick a version under Files.",
+                            panel.display_name(&sender)
+                        )
+                        .into(),
+                        cx,
+                    );
+                    return;
+                };
+                if let Some(editor) = &open_editor {
+                    let edits = edits_for_diff(&editor.read(cx).text(cx), &merged);
+                    editor.update(cx, |editor, cx| {
+                        if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                            buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                        }
+                    });
+                }
+                let merged: Arc<str> = merged.into();
+                let in_sync = merged == theirs;
+                if let Some(ConversationEntry::FileSync { applied, review, content, previous, .. }) =
+                    panel.conversation.get_mut(index)
+                {
+                    *applied = true;
+                    *review = false;
+                    *previous = Some(mine.into());
+                    *content = merged;
+                }
+                panel.merge_bases.remove(&path);
+                panel.resolve_conflict(&path, cx);
+                panel.mirror_team_version(&path, None, cx);
+                panel.set_file_sync(&path, if in_sync { FileSyncState::InSync } else { FileSyncState::NotSent }, None, cx);
+                panel.acknowledge_file(&path, true, cx);
+                if let Some(change) = panel.team_changes.iter_mut().rev().find(|change| change.path == path) {
+                    change.in_local_copy = true;
+                }
+                panel.show_toast(NoticeTone::Info, format!("Merged {path}: it has both versions' changes now").into(), cx);
+                panel.conversation_entry_changed(index, cx);
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     /// Writes one side of a synced file's card to disk — "Use theirs" or
     /// "Restore mine" — and flips the card to match.
     fn switch_synced_version(&mut self, index: usize, use_theirs: bool, cx: &mut Context<Self>) {
@@ -6421,6 +6825,7 @@ impl BlueprintPanel {
             *review = false;
         }
         if use_theirs {
+            self.resolve_conflict(&path, cx);
             self.mirror_team_version(&path, None, cx);
             self.set_file_sync(&path, FileSyncState::InSync, None, cx);
             self.acknowledge_file(&path, true, cx);
@@ -7842,6 +8247,24 @@ impl BlueprintPanel {
                         cx.notify();
                     }
                 }
+                ServerNotice::FileConflict { path, user_id, with, resolved } => {
+                    if resolved {
+                        if self.conflicts.remove(&path).is_some() && !self.is_own_sender(&user_id) {
+                            self.show_toast(NoticeTone::Info, format!("The conflict in {path} is resolved").into(), cx);
+                        }
+                    } else {
+                        if !self.is_own_sender(&user_id) {
+                            let other = with.as_deref().map(|with| self.display_name(with)).unwrap_or_else(|| "a teammate".to_string());
+                            self.show_toast(
+                                NoticeTone::Problem,
+                                format!("Conflict in {path}: {} and {other} changed the same lines", self.display_name(&user_id)).into(),
+                                cx,
+                            );
+                        }
+                        self.conflicts.insert(path, (user_id, with));
+                    }
+                    cx.notify();
+                }
                 ServerNotice::FilePreview { path, user_id, outline } => {
                     if !self.is_own_sender(&user_id) && !is_sensitive_path(&path) {
                         self.step_seq += 1;
@@ -8157,6 +8580,7 @@ impl BlueprintPanel {
             Ok(BlueprintMessage::FileSave { .. })
             | Ok(BlueprintMessage::FileAck { .. })
             | Ok(BlueprintMessage::FilePreview { .. })
+            | Ok(BlueprintMessage::FileConflict { .. })
             | Ok(BlueprintMessage::SetAgentListens { .. })
             | Ok(BlueprintMessage::PreviewStart { .. })
             | Ok(BlueprintMessage::PreviewStop)
@@ -8434,9 +8858,20 @@ impl BlueprintPanel {
                             )
                             .when(!applied, |this| {
                                 this.child(
-                                    Button::new(SharedString::from(format!("blueprint_sync_take_{index}")), "Use theirs")
+                                    Button::new(SharedString::from(format!("blueprint_sync_merge_{index}")), "Merge both")
                                         .label_size(LabelSize::Small)
                                         .style(ButtonStyle::Filled)
+                                        .tooltip(Tooltip::text(
+                                            "Keep your changes and theirs. If you both changed the same lines, your AI merges them.",
+                                        ))
+                                        .on_click(cx.listener(move |panel, _, window, cx| {
+                                            panel.merge_synced_version(index, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("blueprint_sync_take_{index}")), "Use theirs")
+                                        .label_size(LabelSize::Small)
+                                        .tooltip(Tooltip::text("Replace your version with theirs"))
                                         .on_click(cx.listener(move |panel, _, _window, cx| {
                                             panel.switch_synced_version(index, true, cx);
                                         })),
@@ -10080,6 +10515,12 @@ impl BlueprintPanel {
         others.dedup();
         rows.extend(others.into_iter().map(|path| (path, None)));
 
+        // Conflicts come before everything else, for everyone.
+        rows.sort_by_key(|(path, _)| !self.conflicts.contains_key(path));
+        let conflict_count = self.conflicts.len();
+        let automatic = self.sync_is_automatic();
+        // Manual (or not chosen yet): each file carries its own sync button.
+        let per_file_sync = self.share_mode != Some(ShareMode::EverySave) || self.sharing_paused;
         let count = |state: FileSyncState| self.file_sync.values().filter(|status| status.state == state).count();
         let (to_review, not_sent, held) =
             (count(FileSyncState::ToReview), count(FileSyncState::NotSent), count(FileSyncState::HeldBack));
@@ -10099,10 +10540,61 @@ impl BlueprintPanel {
             .border_color(cx.theme().colors().border)
             .child(
                 h_flex()
-                    .gap_1p5()
-                    .flex_wrap()
+                    .gap_1()
                     .child(Label::new("Files").size(LabelSize::Small).color(Color::Muted))
                     .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if automatic.is_none() { cx.theme().colors().text_accent } else { cx.theme().colors().border })
+                            .child(
+                                Button::new("blueprint_sync_auto", "Auto")
+                                    .start_icon(Icon::new(IconName::BoltFilled).size(IconSize::XSmall).color(
+                                        if automatic == Some(true) { Color::Accent } else { Color::Muted },
+                                    ))
+                                    .label_size(LabelSize::XSmall)
+                                    .style(ButtonStyle::Subtle)
+                                    .toggle_state(automatic == Some(true))
+                                    .tooltip(Tooltip::text(
+                                        "Automatic sync: your saves go to the team and theirs arrive on their own, merged with your work. AIs see changes right away.",
+                                    ))
+                                    .on_click(cx.listener(|panel, _, _, cx| panel.set_sync_automatic(true, cx))),
+                            )
+                            .child(
+                                Button::new("blueprint_sync_manual", "Manual")
+                                    .start_icon(Icon::new(IconName::ArrowCircle).size(IconSize::XSmall).color(
+                                        if automatic == Some(false) { Color::Accent } else { Color::Muted },
+                                    ))
+                                    .label_size(LabelSize::XSmall)
+                                    .style(ButtonStyle::Subtle)
+                                    .toggle_state(automatic == Some(false))
+                                    .tooltip(Tooltip::text(
+                                        "Manual sync: nothing moves until you press sync on a file. Teammates' AIs wait for what you haven't sent.",
+                                    ))
+                                    .on_click(cx.listener(|panel, _, _, cx| panel.set_sync_automatic(false, cx))),
+                            ),
+                    )
+                    .children(self.render_files_button(cx)),
+            )
+            .when(self.share_mode.is_none() || self.accept_mode.is_none(), |this| {
+                this.child(
+                    Label::new("Choose how files move: Auto sends as you save, Manual waits for you.")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Accent),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .when(conflict_count > 0, |this| {
+                        this.child(status_pill_text(
+                            format!("{conflict_count} conflict{}", if conflict_count == 1 { "" } else { "s" }),
+                            PillTone::Alert,
+                            cx,
+                        ))
+                    })
                     .when(to_review > 0, |this| {
                         this.child(status_pill_text(format!("{to_review} to review"), PillTone::Working, cx))
                     })
@@ -10110,8 +10602,19 @@ impl BlueprintPanel {
                         this.child(status_pill_text(format!("{not_sent} not sent"), PillTone::Busy, cx))
                     })
                     .when(held > 0, |this| this.child(status_pill_text(format!("{held} private"), PillTone::Quiet, cx)))
-                    .when(to_review + not_sent == 0 && !rows.is_empty(), |this| {
+                    .when(to_review + not_sent + conflict_count == 0 && !rows.is_empty(), |this| {
                         this.child(status_pill("all in sync", PillTone::Done, cx))
+                    })
+                    .child(div().flex_1())
+                    .when(not_sent > 0, |this| {
+                        this.child(
+                            Button::new("blueprint_sync_all", "Sync all")
+                                .start_icon(Icon::new(IconName::ArrowCircle).size(IconSize::XSmall))
+                                .label_size(LabelSize::XSmall)
+                                .style(ButtonStyle::Filled)
+                                .tooltip(Tooltip::text("Send every file marked not sent to the team"))
+                                .on_click(cx.listener(|panel, _, _, cx| panel.send_all_unsent(cx))),
+                        )
                     }),
             )
             .when(rows.is_empty(), |this| {
@@ -10125,7 +10628,20 @@ impl BlueprintPanel {
                 let change = changes.get(path.as_str()).copied();
                 let live = self.tracked_files.contains_key(&path);
                 let state = status.map(|status| status.state);
+                let conflict = self.conflicts.get(&path).map(|(holder, with)| {
+                    let names: Vec<String> = std::iter::once(holder.as_str())
+                        .chain(with.as_deref())
+                        .map(|user| if self.is_own_sender(user) { "You".to_string() } else { self.display_name(user) })
+                        .collect();
+                    (self.is_own_sender(holder), format!("{} changed the same lines", names.join(" and ")))
+                });
+                let holds_conflict = conflict.as_ref().is_some_and(|(mine, _)| *mine);
                 let (pill, tone, help) = match state {
+                    _ if conflict.is_some() => (
+                        "conflict",
+                        PillTone::Alert,
+                        "Two people changed the same lines. Whoever holds both versions picks one, or merges them; everyone sees it here until then.",
+                    ),
                     Some(FileSyncState::ToReview) => {
                         ("to review", PillTone::Working, "A teammate's version is waiting. Your copy is unchanged until you take it.")
                     }
@@ -10173,6 +10689,7 @@ impl BlueprintPanel {
                     .map(|by| (self.display_name(by), self.person_color(by, cx)));
                 let open_path = path.clone();
                 let action_path = path.clone();
+                let history_shown = self.history_open.as_deref() == Some(path.as_str());
                 let review_base = self.team_versions.get(&path).cloned();
                 let review_label = by.as_ref().map(|(name, _)| format!("{name}'s version")).unwrap_or_else(|| "The team's version".to_string());
                 let review_color = by.as_ref().map(|(_, color)| *color).unwrap_or_else(|| cx.theme().colors().text_accent);
@@ -10213,26 +10730,60 @@ impl BlueprintPanel {
                                 this.child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
                                     .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
                             })
-                            .when(state == Some(FileSyncState::NotSent), |this| {
+                            .child({
+                                let history_path = path.clone();
+                                IconButton::new(SharedString::from(format!("blueprint_file_history_{index}")), IconName::HistoryRerun)
+                                    .icon_size(IconSize::XSmall)
+                                    .icon_color(if history_shown { Color::Accent } else { Color::Muted })
+                                    .tooltip(Tooltip::text("Versions: see or restore an earlier one"))
+                                    .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_file_history(&history_path, cx)))
+                            })
+                            .when(
+                                state == Some(FileSyncState::NotSent) || (per_file_sync && state == Some(FileSyncState::InSync)),
+                                |this| {
+                                    let unsent = state == Some(FileSyncState::NotSent);
+                                    this.child(
+                                        IconButton::new(SharedString::from(format!("blueprint_file_send_{index}")), IconName::ArrowCircle)
+                                            .icon_size(IconSize::XSmall)
+                                            .icon_color(if unsent { Color::Accent } else { Color::Muted })
+                                            .tooltip(Tooltip::text(if unsent {
+                                                "Sync: send your changes in this file to the team"
+                                            } else {
+                                                "Sync this file (the team already has this version)"
+                                            }))
+                                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                                panel.share_files_from_disk(vec![action_path.clone()], false, cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .when(holds_conflict, |this| {
+                                let (keep_path, ai_path) = (path.clone(), path.clone());
                                 this.child(
-                                    Button::new(SharedString::from(format!("blueprint_file_send_{index}")), "Send")
-                                        .label_size(LabelSize::XSmall)
-                                        .style(ButtonStyle::Filled)
-                                        .tooltip(Tooltip::text("Send this file to the team now"))
+                                    IconButton::new(SharedString::from(format!("blueprint_file_keep_{index}")), IconName::ArrowCircle)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Accent)
+                                        .tooltip(Tooltip::text("Keep mine: send your version to the team as the one to use"))
                                         .on_click(cx.listener(move |panel, _, _, cx| {
-                                            panel.share_files_from_disk(vec![action_path.clone()], false, cx);
+                                            panel.share_files_from_disk(vec![keep_path.clone()], false, cx);
                                         })),
                                 )
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_file_ai_{index}")), IconName::ZedAssistant)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Accent)
+                                        .tooltip(Tooltip::text("Ask my AI to merge the two versions"))
+                                        .on_click(cx.listener(move |panel, _, window, cx| panel.ask_ai_to_merge(&ai_path, window, cx))),
+                                )
                             })
-                            .when_some(
-                                review_base.filter(|_| state == Some(FileSyncState::ToReview)),
-                                |this, base| {
-                                    let review_path = path.clone();
+                            .when(state == Some(FileSyncState::ToReview), |this| {
+                                let (merge_path, take_path, review_path) = (path.clone(), path.clone(), path.clone());
+                                this.when_some(review_base.clone(), |this, base| {
                                     this.child(
-                                        Button::new(SharedString::from(format!("blueprint_file_review_{index}")), "Review")
-                                            .label_size(LabelSize::XSmall)
-                                            .style(ButtonStyle::Filled)
-                                            .tooltip(Tooltip::text("See what's different; take it from its card in the chat"))
+                                        IconButton::new(SharedString::from(format!("blueprint_file_review_{index}")), IconName::Eye)
+                                            .icon_size(IconSize::XSmall)
+                                            .icon_color(Color::Accent)
+                                            .tooltip(Tooltip::text("See what's different from your version"))
                                             .on_click(cx.listener(move |panel, _, window, cx| {
                                                 panel.open_change_review(
                                                     review_path.clone(),
@@ -10244,8 +10795,30 @@ impl BlueprintPanel {
                                                 );
                                             })),
                                     )
-                                },
-                            ),
+                                })
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_file_merge_{index}")), IconName::PullRequest)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Accent)
+                                        .tooltip(Tooltip::text("Merge both: keep your changes and theirs"))
+                                        .on_click(cx.listener(move |panel, _, window, cx| {
+                                            if let Some(card) = panel.pending_sync_card(&merge_path) {
+                                                panel.merge_synced_version(card, window, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_file_take_{index}")), IconName::Download)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Accent)
+                                        .tooltip(Tooltip::text("Use theirs: replace your version with the team's"))
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            if let Some(card) = panel.pending_sync_card(&take_path) {
+                                                panel.switch_synced_version(card, true, cx);
+                                            }
+                                        })),
+                                )
+                            }),
                     )
                     .when(receipt.is_some() || by.is_some() || change.is_some_and(|change| !change.authors.is_empty()), |this| {
                         this.child(
@@ -10270,6 +10843,10 @@ impl BlueprintPanel {
                                 .children(receipt.map(|(text, color)| Label::new(text).size(LabelSize::XSmall).color(color))),
                         )
                     })
+                    .when_some(conflict, |this, (_, text)| {
+                        this.child(Label::new(text).size(LabelSize::XSmall).color(Color::Error))
+                    })
+                    .when(history_shown, |this| this.child(self.render_file_history(&path, cx)))
             }))
             .when(hidden > 0, |this| {
                 this.child(Label::new(format!("and {hidden} more in sync")).size(LabelSize::XSmall).color(Color::Muted))
@@ -10749,50 +11326,36 @@ impl BlueprintPanel {
                 )
             })
             .child(div().flex_1())
-            .children(self.render_files_button(cx))
             .when(self.current_compose_mode().is_some(), |this| {
                 this.child(self.render_reasoning_effort_picker(cx))
             })
     }
 
-    /// Everything this person shares, in one menu that can be changed at any
-    /// time: their files, teammates' files, what their AI's work shows, a
-    /// pause, and the way to private paths.
+    /// The finer sharing choices behind the gear in Files: when files are
+    /// sent, what happens to teammates' files, what this person's AI shows of
+    /// its work, a pause, and the way to private paths.
     fn render_files_button(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         if self.connection != ConnectionState::Connected {
             return None;
         }
-        let share = self.share_mode?;
+        let share = self.share_mode;
         let accept = self.accept_mode.unwrap_or(AcceptMode::Review);
         let level = self.sharing_level;
         let paused = self.sharing_paused;
         let share_outlines = self.share_outlines;
         let private_count = self.private_paths.len();
-        let summary = if paused {
-            "Automatic sharing is paused: your files and AI work go out only when you send them".to_string()
-        } else {
-            format!(
-                "Your files: {} · Teammates' files: {} · Your AI: {}",
-                share.label().to_lowercase(),
-                match accept {
-                    AcceptMode::Automatic => "added automatically",
-                    AcceptMode::Review => "you review first",
-                },
-                level.label().to_lowercase(),
-            )
-        };
         let weak_panel = cx.entity().downgrade();
         Some(
             PopoverMenu::new("blueprint_files_menu")
                 .trigger_with_tooltip(
-                    Button::new("blueprint_files_trigger", if paused { "Paused" } else { "Sharing" })
-                        .start_icon(
-                            Icon::new(if paused { IconName::LockOff } else { IconName::ArrowCircle })
-                                .size(IconSize::XSmall)
-                                .color(if paused { Color::Warning } else { Color::Accent }),
-                        )
-                        .label_size(LabelSize::Small),
-                    Tooltip::text(format!("{summary}. Click to change.")),
+                    IconButton::new("blueprint_files_trigger", if paused { IconName::LockOff } else { IconName::Settings })
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(if paused { Color::Warning } else { Color::Muted }),
+                    Tooltip::text(if paused {
+                        "Automatic sharing is paused. More sharing choices"
+                    } else {
+                        "More sharing choices: your AI's work, private paths, pause"
+                    }),
                 )
                 .anchor(gpui::Anchor::BottomRight)
                 .menu(move |window, cx| {
@@ -10803,7 +11366,7 @@ impl BlueprintPanel {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
                                 mode.label(),
-                                share == mode,
+                                share == Some(mode),
                                 ui::IconPosition::Start,
                                 None,
                                 move |_, cx| {
@@ -11228,7 +11791,6 @@ impl BlueprintPanel {
                     .child(Icon::new(icon).size(IconSize::XSmall).color(icon_color))
                     .child(Label::new(text).size(LabelSize::XSmall).color(text_color).truncate())
             }))
-            .children(self.render_share_consent(cx))
             .when(in_session && !self.unsynced_agent_paths.is_empty(), |this| {
                 let count = self.unsynced_agent_paths.len();
                 let paths = self.unsynced_agent_paths.clone();
@@ -11710,6 +12272,7 @@ impl gpui::Global for AutoChosenDefaultModel {}
 /// What a status pill means, and so its color.
 #[derive(Clone, Copy)]
 enum PillTone {
+    Alert,
     Busy,
     Working,
     Done,
@@ -11721,6 +12284,7 @@ fn status_pill(label: &'static str, tone: PillTone, cx: &App) -> impl IntoElemen
     let status = cx.theme().status();
     let colors = cx.theme().colors();
     let (background, text) = match tone {
+        PillTone::Alert => (status.error_background, status.error),
         PillTone::Busy => (status.warning_background, status.warning),
         PillTone::Working => (status.info_background, status.info),
         PillTone::Done => (status.success_background, status.success),
@@ -11739,6 +12303,7 @@ fn status_pill_text(label: String, tone: PillTone, cx: &App) -> impl IntoElement
     let status = cx.theme().status();
     let colors = cx.theme().colors();
     let (background, text) = match tone {
+        PillTone::Alert => (status.error_background, status.error),
         PillTone::Busy => (status.warning_background, status.warning),
         PillTone::Working => (status.info_background, status.info),
         PillTone::Done => (status.success_background, status.success),
@@ -12011,6 +12576,154 @@ fn keeps_local_copy(
     };
     local != incoming
         && (has_unsaved_edits || last_team_version.is_some_and(|team_version| team_version != local))
+}
+
+/// The names a piece of code defines (functions, classes, types), at any
+/// indent. Two blocks that define different names can sit one after the
+/// other; two that define the same name are a real clash.
+fn defined_names(text: &str) -> HashSet<String> {
+    const KEYWORDS: &[&str] = &[
+        "async def ", "def ", "class ", "pub async fn ", "pub fn ", "async fn ", "fn ", "pub struct ", "struct ",
+        "pub enum ", "enum ", "pub trait ", "trait ", "export default function ", "export async function ",
+        "export function ", "async function ", "function ", "export class ", "export const ", "export interface ",
+        "export type ", "interface ", "type ", "func ", "const ", "let ", "var ",
+    ];
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let rest = KEYWORDS.iter().find_map(|keyword| line.strip_prefix(keyword))?;
+            let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
+}
+
+/// Whether two blocks added at the same place can both stay: each defines
+/// something, and nothing is defined by both.
+fn blocks_can_coexist(mine: &str, theirs: &str) -> bool {
+    let (mine, theirs) = (defined_names(mine), defined_names(theirs));
+    !mine.is_empty() && !theirs.is_empty() && mine.is_disjoint(&theirs)
+}
+
+/// Two blocks kept together, in an order both sides of a merge agree on, so
+/// two people merging each other's work end up with the same file.
+fn both_blocks(a: &str, b: &str) -> String {
+    let (first, second) = if a <= b { (a, b) } else { (b, a) };
+    let mut joined = first.to_string();
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    // Definitions read better with a blank line between them.
+    if !joined.ends_with("\n\n") && !second.starts_with('\n') {
+        joined.push('\n');
+    }
+    joined.push_str(second);
+    joined
+}
+
+/// One side's change to the common version: lines `start..end` of it are
+/// replaced by `text`.
+#[derive(Debug, Clone, PartialEq)]
+struct MergeHunk {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+fn merge_hunks(base: &str, changed: &str) -> Vec<MergeHunk> {
+    use similar::{DiffOp, TextDiff};
+    let diff = TextDiff::from_lines(base, changed);
+    let new_lines: Vec<&str> = diff.new_slices().to_vec();
+    diff.ops()
+        .iter()
+        .filter_map(|op| {
+            let (start, end, new_range) = match *op {
+                DiffOp::Equal { .. } => return None,
+                DiffOp::Delete { old_index, old_len, .. } => (old_index, old_index + old_len, 0..0),
+                DiffOp::Insert { old_index, new_index, new_len } => (old_index, old_index, new_index..new_index + new_len),
+                DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                    (old_index, old_index + old_len, new_index..new_index + new_len)
+                }
+            };
+            Some(MergeHunk { start, end, text: new_lines[new_range].concat() })
+        })
+        .collect()
+}
+
+/// Combines a teammate's version of a file with this person's, given the
+/// version both started from (none when each created the file on their own).
+/// Changes to different parts of the file are all kept. Where both changed
+/// the same place, identical changes count once, and two added blocks that
+/// define different things both stay. Anything else is a real clash and the
+/// result is `None`: a person (or their AI) has to choose.
+fn merge_versions(base: Option<&str>, mine: &str, theirs: &str) -> Option<String> {
+    if mine == theirs {
+        return Some(mine.to_string());
+    }
+    let base = base.unwrap_or_default();
+    if base == mine {
+        return Some(theirs.to_string());
+    }
+    if base == theirs {
+        return Some(mine.to_string());
+    }
+    let base_lines: Vec<&str> = base.split_inclusive('\n').collect();
+    let (my_hunks, their_hunks) = (merge_hunks(base, mine), merge_hunks(base, theirs));
+    let mut merged = String::with_capacity(mine.len().max(theirs.len()));
+    let (mut at, mut i, mut j) = (0usize, 0usize, 0usize);
+    let copy_base = |merged: &mut String, from: usize, to: usize| {
+        for line in &base_lines[from.min(base_lines.len())..to.min(base_lines.len())] {
+            merged.push_str(line);
+        }
+    };
+    while i < my_hunks.len() || j < their_hunks.len() {
+        let (a, b) = (my_hunks.get(i), their_hunks.get(j));
+        // Touching counts as overlapping: two edits to neighbouring lines are
+        // rarely independent.
+        let overlap = match (a, b) {
+            (Some(a), Some(b)) => a.start <= b.end && b.start <= a.end,
+            _ => false,
+        };
+        if overlap {
+            let (a, b) = (a?, b?);
+            let text = if a == b {
+                a.text.clone()
+            } else if a.start == a.end && b.start == b.end && a.start == b.start && blocks_can_coexist(&a.text, &b.text) {
+                both_blocks(&a.text, &b.text)
+            } else {
+                return None;
+            };
+            let (start, end) = (a.start.min(b.start), a.end.max(b.end));
+            // A later hunk from either side reaching into this one is a clash.
+            if my_hunks.get(i + 1).is_some_and(|next| next.start <= end)
+                || their_hunks.get(j + 1).is_some_and(|next| next.start <= end)
+            {
+                return None;
+            }
+            copy_base(&mut merged, at, start);
+            merged.push_str(&text);
+            at = end;
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let take_mine = match (a, b) {
+            (Some(a), Some(b)) => a.start <= b.start,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let hunk = if take_mine { a? } else { b? };
+        copy_base(&mut merged, at, hunk.start);
+        merged.push_str(&hunk.text);
+        at = hunk.end;
+        if take_mine {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    copy_base(&mut merged, at, base_lines.len());
+    Some(merged)
 }
 
 /// Lines added and removed going from `old` to `new`.
@@ -12505,6 +13218,87 @@ async fn search_team_memory(cx: &gpui::AsyncApp, token: String, session_id: Stri
     })
     .await
     .unwrap_or_default()
+}
+
+/// One kept version of a file, from the session's built-in history.
+#[derive(Debug, Clone, Deserialize)]
+struct FileVersion {
+    id: i64,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    added: i64,
+    #[serde(default)]
+    removed: i64,
+    #[serde(default)]
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+struct FileVersionContent {
+    content: String,
+}
+
+async fn fetch_file_versions(cx: &gpui::AsyncApp, token: String, session_id: String, path: String) -> anyhow::Result<Vec<FileVersion>> {
+    Tokio::spawn_result(cx, async move {
+        let url = format!("{}/sessions/{session_id}/history", blueprint_http_base_url());
+        let response = reqwest::Client::new()
+            .get(url)
+            .bearer_auth(token)
+            .query(&[("path", path.as_str()), ("limit", "30")])
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json::<Vec<FileVersion>>().await?)
+    })
+    .await
+}
+
+async fn fetch_file_version_content(cx: &gpui::AsyncApp, token: String, session_id: String, version: i64) -> anyhow::Result<String> {
+    Tokio::spawn_result(cx, async move {
+        let url = format!("{}/sessions/{session_id}/history/{version}", blueprint_http_base_url());
+        let response = reqwest::Client::new()
+            .get(url)
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json::<FileVersionContent>().await?.content)
+    })
+    .await
+}
+
+/// Seconds since the Unix epoch for a timestamp like
+/// `2026-11-13T07:41:05.123Z` (UTC, as the server writes them).
+fn epoch_seconds(timestamp: &str) -> Option<u64> {
+    let number = |range: std::ops::Range<usize>| timestamp.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).ok()
+}
+
+/// "just now", "5 min ago", "2 h ago", "3 days ago".
+fn time_ago(seconds: u64) -> String {
+    match seconds {
+        0..=59 => "just now".to_string(),
+        60..=3_599 => format!("{} min ago", seconds / 60),
+        3_600..=86_399 => format!("{} h ago", seconds / 3_600),
+        _ => {
+            let days = seconds / 86_400;
+            format!("{days} day{} ago", if days == 1 { "" } else { "s" })
+        }
+    }
 }
 
 struct AuthResult {
@@ -13078,6 +13872,12 @@ impl Panel for TeamActivityPanel {
         Box::new(ToggleTeamActivity)
     }
 
+    /// Its own full-height panel beside the file folder, never stacked
+    /// under it.
+    fn wants_own_column(&self) -> bool {
+        true
+    }
+
     fn activation_priority(&self) -> u32 {
         2
     }
@@ -13499,6 +14299,71 @@ mod tests {
         for path in ["src/env.rs", "environment.md", "keyboard.py"] {
             assert!(resolve_project_path(root, path).is_ok(), "{path} should be allowed");
         }
+    }
+
+    #[test]
+    fn changes_to_different_parts_of_a_file_merge() {
+        let base = "import os\n\ndef a():\n    return 1\n\ndef b():\n    return 2\n";
+        let mine = "import os\n\ndef a():\n    return 10\n\ndef b():\n    return 2\n";
+        let theirs = "import os\n\ndef a():\n    return 1\n\ndef b():\n    return 20\n";
+        assert_eq!(
+            merge_versions(Some(base), mine, theirs).as_deref(),
+            Some("import os\n\ndef a():\n    return 10\n\ndef b():\n    return 20\n")
+        );
+        // A copy that's simply behind takes the other side whole.
+        assert_eq!(merge_versions(Some(base), base, theirs).as_deref(), Some(theirs));
+        assert_eq!(merge_versions(Some(base), mine, base).as_deref(), Some(mine));
+        // The same change made by both counts once.
+        assert_eq!(merge_versions(Some(base), mine, mine).as_deref(), Some(mine));
+    }
+
+    #[test]
+    fn the_same_lines_changed_differently_is_a_clash() {
+        let base = "def price():\n    return 1\n";
+        assert_eq!(merge_versions(Some(base), "def price():\n    return 2\n", "def price():\n    return 3\n"), None);
+        // Two different bodies for the same new function can't both stay.
+        let base = "class Cart:\n    pass\n";
+        let mine = "class Cart:\n    pass\n\ndef total():\n    return 1\n";
+        let theirs = "class Cart:\n    pass\n\ndef total():\n    return 2\n";
+        assert_eq!(merge_versions(Some(base), mine, theirs), None);
+    }
+
+    #[test]
+    fn two_people_adding_different_functions_keep_both_and_agree() {
+        let base = "class Cart:\n    pass\n";
+        let alice = "class Cart:\n    pass\n\ndef add(item):\n    return item\n";
+        let bob = "class Cart:\n    pass\n\ndef remove(item):\n    return None\n";
+        let at_alice = merge_versions(Some(base), alice, bob).expect("merges");
+        let at_bob = merge_versions(Some(base), bob, alice).expect("merges");
+        assert_eq!(at_alice, at_bob, "both people end up with the same file");
+        assert!(at_alice.contains("def add(item)") && at_alice.contains("def remove(item)"));
+        assert!(at_alice.starts_with("class Cart:\n    pass\n"));
+    }
+
+    #[test]
+    fn two_people_creating_the_same_file_merge_when_they_define_different_things() {
+        let alice = "def add(item):\n    return item\n";
+        let bob = "def remove(item):\n    return None\n";
+        let merged = merge_versions(None, alice, bob).expect("merges");
+        assert_eq!(Some(merged.clone()), merge_versions(None, bob, alice));
+        assert!(merged.contains("def add(item)") && merged.contains("def remove(item)"));
+        // The same name in both is for a person to sort out.
+        assert_eq!(merge_versions(None, alice, "def add(item, count):\n    return count\n"), None);
+        // Prose with nothing defined isn't glued together blindly.
+        assert_eq!(merge_versions(None, "hello\n", "world\n"), None);
+    }
+
+    #[test]
+    fn timestamps_from_the_server_become_time_ago() {
+        assert_eq!(epoch_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(epoch_seconds("2026-11-13T07:41:05.123+00:00"), Some(1_794_555_665));
+        assert_eq!(epoch_seconds("2024-02-29T12:00:00Z"), Some(1_709_208_000));
+        assert_eq!(epoch_seconds("nonsense"), None);
+        assert_eq!(time_ago(5), "just now");
+        assert_eq!(time_ago(125), "2 min ago");
+        assert_eq!(time_ago(7_300), "2 h ago");
+        assert_eq!(time_ago(86_400), "1 day ago");
+        assert_eq!(time_ago(3 * 86_400 + 5), "3 days ago");
     }
 
     #[test]

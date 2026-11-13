@@ -4699,8 +4699,16 @@ impl ProjectPanel {
                                 }
                             }
                             auto_folded_ancestors.clear();
+                            // `.i-ide/` is the app's own working folder
+                            // (teammates' versions awaiting review, the plan
+                            // being edited): never part of the project's tree.
+                            let app_private = {
+                                let path = entry.path.as_unix_str();
+                                path == ".i-ide" || path.starts_with(".i-ide/")
+                            };
                             if (!hide_gitignore || !entry.is_ignored)
                                 && (!hide_hidden || !entry.is_hidden)
+                                && !app_private
                             {
                                 visible_worktree_entries.push(entry.to_owned());
                             }
