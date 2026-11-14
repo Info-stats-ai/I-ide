@@ -10996,6 +10996,9 @@ impl BlueprintPanel {
             .size_full()
             .overflow_y_scroll()
             .child(self.render_presence_and_metrics(cx))
+            // A teammate's change that breaks this person's code comes first:
+            // it's the one thing here that needs doing now.
+            .children(self.render_breaking_changes(cx))
             .child(self.render_tasks_tab(cx))
             .child(self.render_team_tab(window, cx))
             .into_any_element()
@@ -11012,7 +11015,6 @@ impl BlueprintPanel {
                 |this| this.child(self.render_weekly(cx)),
             )
             .children(self.render_pending_plan(cx))
-            .children(self.render_breaking_changes(cx))
             .child(self.render_files_section(cx))
             .when(!self.digest.is_empty(), |this| {
                 this.child(
