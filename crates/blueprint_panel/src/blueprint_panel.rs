@@ -1,4 +1,5 @@
 mod crdt_wire;
+mod file_patch;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -909,6 +910,13 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// A save sent to the server and not yet confirmed.
+#[derive(Debug, Clone)]
+struct UnconfirmedSave {
+    base: Option<Arc<str>>,
+    sent: Arc<str>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BlueprintMessage {
@@ -962,6 +970,28 @@ enum BlueprintMessage {
     FileSave {
         path: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+        // The version this change starts from; the server refuses the save
+        // if the team's copy has moved on, so it's merged first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
+    },
+    // A saved file as the lines that changed since `base_hash`, the version
+    // the team last had. Only sent to a server that takes patches.
+    FilePatch {
+        path: String,
+        base_hash: String,
+        hash: String,
+        patch: Vec<file_patch::PatchOp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+    },
+    // Asks for a file whole, after a teammate's patch didn't fit this copy.
+    FileFetch {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<String>,
     },
@@ -1178,6 +1208,9 @@ enum ServerNotice {
         content: String,
     },
     Snapshot {
+        // What the server handles, e.g. "file_patch".
+        #[serde(default)]
+        features: Vec<String>,
         #[serde(default)]
         blueprint: String,
         #[serde(default)]
@@ -1387,6 +1420,28 @@ enum ServerNotice {
         #[serde(default)]
         origin: Option<String>,
         content: String,
+    },
+    // A teammate's change to a file, as the lines that changed.
+    FilePatched {
+        path: String,
+        sender: String,
+        #[serde(default)]
+        origin: Option<String>,
+        base_hash: String,
+        hash: String,
+        patch: Vec<file_patch::PatchOp>,
+    },
+    // The server didn't take this person's save: the team's copy had moved
+    // on (`known`), or it has no copy of the file at all.
+    FileResend {
+        path: String,
+        #[serde(default)]
+        known: bool,
+    },
+    // The server took this person's save; `hash` names the version.
+    FileAccepted {
+        path: String,
+        hash: String,
     },
     // Something the server wants only this person to know, such as a file
     // it refused to share.
@@ -1891,6 +1946,15 @@ pub struct BlueprintPanel {
     // way), so an incoming sync can tell "you haven't touched this since"
     // (safe to update) from "you have your own edits" (keep them).
     team_versions: HashMap<String, Arc<str>>,
+    // The server applies file patches, so saves can send only what changed.
+    server_takes_patches: bool,
+    // Why each file was last sent, for sending it again if the server asks.
+    patch_origins: HashMap<String, Option<String>>,
+    // Saves the server hasn't confirmed yet: what each started from (the
+    // last version the team was known to have) and what was sent. Until
+    // confirmed, a teammate's version is merged against `base`, not against
+    // this person's own unconfirmed save.
+    unconfirmed_saves: HashMap<String, UnconfirmedSave>,
     // Files this user's agent wrote since they were last synced, so a sync
     // is attributed to the agent and the user is reminded to share them.
     agent_written_paths: HashSet<String>,
@@ -2311,6 +2375,9 @@ impl BlueprintPanel {
                 pending_attachments: Vec::new(),
                 attachment_task: None,
                 team_versions: HashMap::default(),
+                server_takes_patches: false,
+                patch_origins: HashMap::default(),
+                unconfirmed_saves: HashMap::default(),
                 agent_written_paths: HashSet::default(),
                 agent_edits_to_save: HashSet::default(),
                 team_changes: Vec::new(),
@@ -4412,6 +4479,7 @@ impl BlueprintPanel {
                                     path: path.clone(),
                                     content,
                                     origin: Some(ORIGIN_SHARE.to_string()),
+                                    base_hash: None,
                                 },
                                 cx,
                             );
@@ -5958,14 +6026,41 @@ impl BlueprintPanel {
         // Sending a version settles a conflict this person was holding.
         self.resolve_conflict(&path, cx);
         let (added, removed) = line_change_counts(previous.as_deref().unwrap_or_default(), &content);
-        self.send_wire_message(
-            BlueprintMessage::FileSave {
+        // Only what changed, when the server takes patches and knows the
+        // version this change starts from; the whole file otherwise.
+        let patch = previous
+            .as_deref()
+            .filter(|_| self.server_takes_patches)
+            .and_then(|previous| file_patch::worthwhile_patch(previous, &content).map(|ops| (previous, ops)));
+        self.patch_origins.insert(path.clone(), origin.clone());
+        if self.server_takes_patches {
+            // Until the server confirms it, a teammate's version is merged
+            // against what the team had before, not against this save.
+            let base = match self.unconfirmed_saves.get(&path) {
+                Some(waiting) => waiting.base.clone(),
+                None => previous.clone(),
+            };
+            self.unconfirmed_saves.insert(path.clone(), UnconfirmedSave { base, sent: content.clone() });
+        }
+        let message = match patch {
+            Some((previous, patch)) => BlueprintMessage::FilePatch {
+                path: path.clone(),
+                base_hash: file_patch::content_hash(previous),
+                hash: file_patch::content_hash(&content),
+                patch,
+                origin: origin.clone(),
+            },
+            None => BlueprintMessage::FileSave {
                 path: path.clone(),
                 content: content.to_string(),
                 origin: origin.clone(),
+                base_hash: previous
+                    .as_deref()
+                    .filter(|_| self.server_takes_patches)
+                    .map(file_patch::content_hash),
             },
-            cx,
-        );
+        };
+        self.send_wire_message(message, cx);
         collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Synced);
         self.push_conversation(
             ConversationEntry::FileSync {
@@ -6109,7 +6204,14 @@ impl BlueprintPanel {
             }
         };
         let content: Arc<str> = content.into();
-        let last_team_version = self.team_versions.insert(path.clone(), content.clone());
+        let replaced_team_version = self.team_versions.insert(path.clone(), content.clone());
+        // With a save of this person's own not yet confirmed, the team's
+        // version is what that save started from, not the save itself:
+        // merging against the save would drop this person's change.
+        let last_team_version = match self.unconfirmed_saves.remove(&path) {
+            Some(waiting) => waiting.base,
+            None => replaced_team_version,
+        };
         let open_editor = self.open_editor_for(&path, cx);
         let has_unsaved_edits = open_editor
             .as_ref()
@@ -8016,6 +8118,14 @@ impl BlueprintPanel {
                     return;
                 }
             }
+            BlueprintMessage::FilePatch { path, patch, .. } => {
+                let added = file_patch::inserted_text(patch);
+                if let Some(reason) = self.sharing_refusal(path, Some(&added)) {
+                    let path = path.clone();
+                    self.note_held_back(&path, reason, cx);
+                    return;
+                }
+            }
             BlueprintMessage::BufferJoin { path } | BlueprintMessage::BufferOp { path, .. } => {
                 if self.sharing_refusal(path, None).is_some() {
                     return;
@@ -8173,6 +8283,7 @@ impl BlueprintPanel {
                     // message, so nothing else needs to go in the feed here.
                 }
                 ServerNotice::Snapshot {
+                    features,
                     blueprint,
                     peers,
                     chat_history,
@@ -8200,6 +8311,7 @@ impl BlueprintPanel {
                     invite_token,
                     join_requests,
                 } => {
+                    self.server_takes_patches = features.iter().any(|feature| feature == "file_patch");
                     self.peer_names.extend(peer_names);
                     self.invite_token = invite_token;
                     self.join_requests = join_requests;
@@ -8432,6 +8544,77 @@ impl BlueprintPanel {
                 } => {
                     if !self.is_own_sender(&sender) {
                         self.receive_team_file(sender, origin, path, content, cx);
+                    }
+                }
+                ServerNotice::FilePatched {
+                    path,
+                    sender,
+                    origin,
+                    base_hash,
+                    hash,
+                    patch,
+                } => {
+                    if !self.is_own_sender(&sender) {
+                        // Applied only to the exact version it was made from;
+                        // otherwise the whole file is fetched instead.
+                        let before_own_save = self.unconfirmed_saves.get(&path).and_then(|waiting| waiting.base.clone());
+                        let content = [self.team_versions.get(&path).cloned(), before_own_save]
+                            .into_iter()
+                            .flatten()
+                            .find(|base| file_patch::content_hash(base) == base_hash)
+                            .and_then(|base| file_patch::apply(&base, &patch))
+                            .filter(|content| file_patch::content_hash(content) == hash);
+                        match content {
+                            Some(content) => self.receive_team_file(sender, origin, path, content, cx),
+                            None => self.send_wire_message(
+                                BlueprintMessage::FileFetch {
+                                    path,
+                                    sender: Some(sender),
+                                    origin,
+                                },
+                                cx,
+                            ),
+                        }
+                    }
+                }
+                ServerNotice::FileResend { path, known } => {
+                    match self.unconfirmed_saves.get(&path).cloned() {
+                        // A teammate's save got there first: fetch it. It's
+                        // merged with this save like any teammate's version,
+                        // and the merged file is sent from there.
+                        Some(_) if known => self.send_wire_message(
+                            BlueprintMessage::FileFetch {
+                                path,
+                                sender: None,
+                                origin: None,
+                            },
+                            cx,
+                        ),
+                        // The server has no copy at all: send it whole.
+                        Some(waiting) => {
+                            let origin = self.patch_origins.get(&path).cloned().flatten();
+                            self.send_wire_message(
+                                BlueprintMessage::FileSave {
+                                    path,
+                                    content: waiting.sent.to_string(),
+                                    origin,
+                                    base_hash: None,
+                                },
+                                cx,
+                            );
+                        }
+                        // Already merged with a teammate's version, which
+                        // is sent on its own.
+                        None => {}
+                    }
+                }
+                ServerNotice::FileAccepted { path, hash } => {
+                    if self
+                        .unconfirmed_saves
+                        .get(&path)
+                        .is_some_and(|waiting| file_patch::content_hash(&waiting.sent) == hash)
+                    {
+                        self.unconfirmed_saves.remove(&path);
                     }
                 }
                 ServerNotice::ChatPage { messages, has_more } => {
@@ -8730,6 +8913,8 @@ impl BlueprintPanel {
             // acknowledgements (handled above, as `ServerNotice` variants, or
             // not at all), never by echoing this exact outbound shape back.
             Ok(BlueprintMessage::FileSave { .. })
+            | Ok(BlueprintMessage::FilePatch { .. })
+            | Ok(BlueprintMessage::FileFetch { .. })
             | Ok(BlueprintMessage::FileAck { .. })
             | Ok(BlueprintMessage::FilePreview { .. })
             | Ok(BlueprintMessage::FileConflict { .. })
@@ -13778,7 +13963,9 @@ async fn run_blueprint_connection(
         Url::parse(&blueprint_ws_base_url()).context("parsing blueprint websocket url")?;
     parsed_url
         .query_pairs_mut()
-        .append_pair("session_id", &session_id);
+        .append_pair("session_id", &session_id)
+        // Teammates' changes may arrive as the lines that changed.
+        .append_pair("features", "file_patch");
 
     // In a header because URLs end up in proxy and server logs.
     let mut request = parsed_url.as_str().into_client_request()?;
