@@ -1,3 +1,4 @@
+mod breaking_changes;
 mod crdt_wire;
 mod file_patch;
 
@@ -377,6 +378,7 @@ const BRIEF_SECTIONS: &[(&str, &str)] = &[
     ("freed", "Code that just freed up"),
     ("sent_back", "Work sent back to you"),
     ("memory", "Relevant team memory"),
+    ("breaking", "Breaking changes from teammates"),
 ];
 
 fn brief_sections_key(user_id: &str) -> String {
@@ -909,6 +911,24 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 }
+
+/// A teammate changed or removed a function this person's code calls.
+#[derive(Debug, Clone)]
+struct BreakingChange {
+    id: u64,
+    sender: String,
+    origin: Option<String>,
+    // The teammate's file the function is defined in.
+    path: String,
+    change: breaking_changes::SignatureChange,
+    // Where this person's code calls it.
+    calls: Vec<breaking_changes::CallSite>,
+}
+
+/// Files searched for calls after a teammate's change, at most.
+const RADAR_MAX_FILES: usize = 4000;
+/// Files larger than this aren't searched.
+const RADAR_MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// A save sent to the server and not yet confirmed.
 #[derive(Debug, Clone)]
@@ -1955,6 +1975,10 @@ pub struct BlueprintPanel {
     // confirmed, a teammate's version is merged against `base`, not against
     // this person's own unconfirmed save.
     unconfirmed_saves: HashMap<String, UnconfirmedSave>,
+    // The breaking-change radar: teammates' changes to functions this
+    // person's code calls, until handled or dismissed.
+    breaking_changes: Vec<BreakingChange>,
+    next_breaking_change_id: u64,
     // Files this user's agent wrote since they were last synced, so a sync
     // is attributed to the agent and the user is reminded to share them.
     agent_written_paths: HashSet<String>,
@@ -2378,6 +2402,8 @@ impl BlueprintPanel {
                 server_takes_patches: false,
                 patch_origins: HashMap::default(),
                 unconfirmed_saves: HashMap::default(),
+                breaking_changes: Vec::new(),
+                next_breaking_change_id: 0,
                 agent_written_paths: HashSet::default(),
                 agent_edits_to_save: HashSet::default(),
                 team_changes: Vec::new(),
@@ -2829,6 +2855,12 @@ impl BlueprintPanel {
             let decisions = self.decisions_context();
             if !decisions.is_empty() {
                 sections.push(decisions);
+            }
+        }
+        if self.brief_on("breaking") {
+            let breaking = self.breaking_changes_context();
+            if !breaking.is_empty() {
+                sections.push(breaking);
             }
         }
         // The other AI on this machine.
@@ -6299,6 +6331,12 @@ impl BlueprintPanel {
                     panel.merge_bases.insert(path.clone(), last_team_version.clone());
                 }
                 let previous: Option<Arc<str>> = local.map(Into::into);
+                // What the file was before this change, as the team had it
+                // (or this person's copy, if the team never had it).
+                let before = last_team_version.clone().or_else(|| previous.clone());
+                if let Some(before) = before {
+                    panel.check_breaking_changes(sender.clone(), origin.clone(), path.clone(), &before, &content, cx);
+                }
                 let (added, removed) =
                     line_change_counts(previous.as_deref().unwrap_or_default(), &content);
                 panel.record_team_change(TeamChange {
@@ -6682,6 +6720,189 @@ impl BlueprintPanel {
             window,
             cx,
         );
+    }
+
+    /// The breaking-change radar. A teammate's version of `path` arrived:
+    /// if it changes or removes functions, look through this person's own
+    /// code (unsynced work included) for calls to them, and if there are
+    /// any, say so in Team activity and in their AIs' live update.
+    fn check_breaking_changes(
+        &mut self,
+        sender: String,
+        origin: Option<String>,
+        path: String,
+        before: &str,
+        after: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let changes = breaking_changes::changed_signatures(before, after);
+        if changes.is_empty() {
+            return;
+        }
+        let module = breaking_changes::module_name(&path);
+        let types = breaking_changes::type_names(before);
+        let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
+        let found = self.workspace.read_with(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            let worktree = project.visible_worktrees(cx).next()?;
+            let root = worktree.read(cx).abs_path().to_path_buf();
+            let paths: Vec<String> = worktree
+                .read(cx)
+                .snapshot()
+                .files(false, 0)
+                .filter(|entry| entry.size <= RADAR_MAX_FILE_BYTES)
+                .map(|entry| entry.path.as_unix_str().to_string())
+                .filter(|candidate| {
+                    *candidate != path
+                        && !candidate.starts_with(".i-ide/")
+                        && candidate
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|extension| breaking_changes::SOURCE_EXTENSIONS.contains(&extension))
+                })
+                .take(RADAR_MAX_FILES)
+                .collect();
+            Some((workspace.app_state().fs.clone(), root, paths))
+        });
+        let Ok(Some((fs, root, paths))) = found else {
+            return;
+        };
+        // Open editors may hold edits that aren't saved yet: read those.
+        let open_texts: HashMap<String, String> = paths
+            .iter()
+            .filter_map(|candidate| Some((candidate.clone(), self.open_editor_for(candidate, cx)?.read(cx).text(cx))))
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let mut calls: Vec<breaking_changes::CallSite> = Vec::new();
+            for candidate in paths {
+                let content = match open_texts.get(&candidate) {
+                    Some(text) => text.clone(),
+                    None => match fs.load(&root.join(&candidate)).await {
+                        Ok(content) => content,
+                        Err(_) => continue,
+                    },
+                };
+                if breaking_changes::refers_to(&content, module.as_deref(), &types) {
+                    calls.extend(breaking_changes::find_calls(&candidate, &content, &names));
+                }
+            }
+            this.update(cx, |panel, cx| panel.note_breaking_changes(sender, origin, path, changes, calls, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn note_breaking_changes(
+        &mut self,
+        sender: String,
+        origin: Option<String>,
+        path: String,
+        changes: Vec<breaking_changes::SignatureChange>,
+        calls: Vec<breaking_changes::CallSite>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut noted = 0;
+        let mut places = 0;
+        for change in changes {
+            let calls: Vec<breaking_changes::CallSite> = calls
+                .iter()
+                .filter(|call| breaking_changes::find_calls(&call.path, &call.text, std::slice::from_ref(&change.name)).len() == 1)
+                .cloned()
+                .collect();
+            if calls.is_empty() {
+                continue;
+            }
+            // A newer change to the same function replaces the older note.
+            self.breaking_changes.retain(|known| !(known.path == path && known.change.name == change.name));
+            places += calls.len();
+            noted += 1;
+            self.next_breaking_change_id += 1;
+            self.breaking_changes.push(BreakingChange {
+                id: self.next_breaking_change_id,
+                sender: sender.clone(),
+                origin: origin.clone(),
+                path: path.clone(),
+                change,
+                calls,
+            });
+        }
+        if noted == 0 {
+            return;
+        }
+        let who = self.author_label(&sender, origin.as_deref());
+        self.show_toast(
+            NoticeTone::Problem,
+            format!(
+                "{who} changed {noted} function{} in {path} that your code calls ({places} place{}). See Team activity.",
+                if noted == 1 { "" } else { "s" },
+                if places == 1 { "" } else { "s" }
+            )
+            .into(),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn dismiss_breaking_change(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.breaking_changes.retain(|known| known.id != id);
+        cx.notify();
+    }
+
+    /// Hands a breaking change to this person's AI to update the calls.
+    fn ask_ai_to_fix_breaking_change(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(known) = self.breaking_changes.iter().find(|known| known.id == id).cloned() else {
+            return;
+        };
+        let who = self.author_label(&known.sender, known.origin.as_deref());
+        let places = known
+            .calls
+            .iter()
+            .map(|call| format!("- {}:{}: {}", call.path, call.line, call.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let what = match &known.change.new {
+            Some(new) => format!("changed `{}` in {}: it was `{}` and is now `{new}`", known.change.name, known.path, known.change.old),
+            None => format!(
+                "removed `{}` from {} (it was `{}`); read {} to see what replaces it",
+                known.change.name, known.path, known.change.old, known.path
+            ),
+        };
+        self.set_compose_mode(Some(ChatMode::Agent), window, cx);
+        self.show_toast(NoticeTone::Progress, format!("Asking your AI to update the calls to {}…", known.change.name).into(), cx);
+        self.ask_ai(
+            format!(
+                "{who} {what}. My code calls it here:\n{places}\nUpdate each of these calls to work with the new version. \
+                 Don't change {} itself: it's {who}'s. Run the tests afterwards if there are any.",
+                known.path
+            ),
+            window,
+            cx,
+        );
+        self.dismiss_breaking_change(id, cx);
+    }
+
+    /// The radar's findings, for this person's AIs.
+    fn breaking_changes_context(&self) -> String {
+        if self.breaking_changes.is_empty() {
+            return String::new();
+        }
+        let lines = self
+            .breaking_changes
+            .iter()
+            .map(|known| {
+                let who = self.author_label(&known.sender, known.origin.as_deref());
+                let what = match &known.change.new {
+                    Some(new) => format!("changed `{}` to `{new}`", known.change.old),
+                    None => format!("removed `{}`", known.change.old),
+                };
+                let places = breaking_changes::describe_calls(&known.calls, 8);
+                format!("- {who} {what} in {}; your user's code calls it at {places}", known.path)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Breaking changes from teammates: they changed functions your user's code calls. Code you write must use \
+             the new signatures, and when you touch these calls, update them. Don't change the teammate's file.\n{lines}"
+        )
     }
 
     /// The card in the chat for a teammate's version of `path` that hasn't
@@ -7163,6 +7384,12 @@ impl BlueprintPanel {
     /// with each request, after everything that can be cached.
     fn team_activity(&self) -> String {
         let mut sections = Vec::new();
+        if self.brief_on("breaking") {
+            let breaking = self.breaking_changes_context();
+            if !breaking.is_empty() {
+                sections.push(breaking);
+            }
+        }
         let steps = self.agent_steps_context(I_MODE_AGENT);
         if !steps.is_empty() {
             sections.push(steps);
@@ -10594,6 +10821,91 @@ impl BlueprintPanel {
         )
     }
 
+    /// The breaking-change radar: teammates' changes to functions this
+    /// person's code calls, each with where, and a way to have the AI
+    /// update the calls.
+    fn render_breaking_changes(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.breaking_changes.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        Some(
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .p_2()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Warning))
+                        .child(Label::new("Breaking changes").size(LabelSize::Small).color(Color::Warning)),
+                )
+                .children(self.breaking_changes.iter().map(|known| {
+                    let id = known.id;
+                    let who = self.author_label(&known.sender, known.origin.as_deref());
+                    let what = match &known.change.new {
+                        Some(_) => format!("{who} changed {}() in {}", known.change.name, known.path),
+                        None => format!("{who} removed {}() from {}", known.change.name, known.path),
+                    };
+                    let before_after = match &known.change.new {
+                        Some(new) => format!("{}  →  {new}", known.change.old),
+                        None => format!("{}  →  (removed)", known.change.old),
+                    };
+                    let places = breaking_changes::describe_calls(&known.calls, 3);
+                    v_flex()
+                        .w_full()
+                        .gap_0p5()
+                        .p_1p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.surface_background)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Label::new(what).size(LabelSize::Small).truncate())
+                                .child(div().flex_1())
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_breaking_dismiss_{id}")), IconName::Close)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Muted)
+                                        .tooltip(Tooltip::text("Dismiss"))
+                                        .on_click(cx.listener(move |panel, _, _, cx| panel.dismiss_breaking_change(id, cx))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .font_buffer(cx)
+                                .text_xs()
+                                .text_color(colors.text_muted)
+                                .child(before_after),
+                        )
+                        .child(
+                            Label::new(format!("Your code calls it: {places}"))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Warning),
+                        )
+                        .child(
+                            h_flex().pt_0p5().child(
+                                Button::new(SharedString::from(format!("blueprint_breaking_fix_{id}")), "Ask AI to fix")
+                                    .label_size(LabelSize::XSmall)
+                                    .style(ButtonStyle::Filled)
+                                    .start_icon(Icon::new(IconName::Sparkle).size(IconSize::XSmall))
+                                    .tooltip(Tooltip::text("Your AI updates every call to the new version"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        panel.ask_ai_to_fix_breaking_change(id, window, cx)
+                                    })),
+                            ),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The team's pinned decisions, which every agent follows.
     fn render_decisions(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.decisions.is_empty() {
@@ -10700,6 +11012,7 @@ impl BlueprintPanel {
                 |this| this.child(self.render_weekly(cx)),
             )
             .children(self.render_pending_plan(cx))
+            .children(self.render_breaking_changes(cx))
             .child(self.render_files_section(cx))
             .when(!self.digest.is_empty(), |this| {
                 this.child(
