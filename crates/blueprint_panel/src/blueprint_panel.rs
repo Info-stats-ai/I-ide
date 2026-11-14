@@ -1894,6 +1894,9 @@ pub struct BlueprintPanel {
     // Files this user's agent wrote since they were last synced, so a sync
     // is attributed to the agent and the user is reminded to share them.
     agent_written_paths: HashSet<String>,
+    // Files this panel's agent edited in an open editor and hasn't saved yet.
+    // They're saved before its next read or command, and when its run ends.
+    agent_edits_to_save: HashSet<String>,
     team_changes: Vec<TeamChange>,
     // Editors currently showing a teammate's change as an inline diff.
     reviews: HashMap<String, ChangeReview>,
@@ -2309,6 +2312,7 @@ impl BlueprintPanel {
                 attachment_task: None,
                 team_versions: HashMap::default(),
                 agent_written_paths: HashSet::default(),
+                agent_edits_to_save: HashSet::default(),
                 team_changes: Vec::new(),
                 reviews: HashMap::default(),
                 has_more_history: false,
@@ -4976,6 +4980,7 @@ impl BlueprintPanel {
         }
         self.ask_ai_tasks.clear();
         self.ai_replies_pending = 0;
+        self.save_pending_agent_edits(cx);
         self.stop_agent_runs(cx);
         self.report_agent_activity(None, None, cx);
         for id in self.pending_command_approvals.keys().copied().collect::<Vec<_>>() {
@@ -5406,7 +5411,13 @@ impl BlueprintPanel {
                             // editors are unsaved until now.
                             if !written_this_run.is_empty() {
                                 let paths = written_this_run.clone();
-                                this.update(cx, |panel, cx| panel.save_agent_edits(&paths, cx))?.await;
+                                this.update(cx, |panel, cx| {
+                                    for path in &paths {
+                                        panel.agent_edits_to_save.remove(path);
+                                    }
+                                    panel.save_agent_edits(&paths, cx)
+                                })?
+                                .await;
                             }
                             let executor = cx.background_executor().clone();
                             cx.background_spawn({
@@ -5446,6 +5457,7 @@ impl BlueprintPanel {
                             );
                             if let Some((path, _)) = &result.written_file {
                                 panel.note_agent_wrote(path.clone(), cx);
+                                panel.agent_edits_to_save.insert(path.clone());
                                 written_this_run.push(path.clone());
                                 // Offer it for syncing now, not only when the run ends.
                                 panel.remind_to_sync(vec![path.clone()], cx);
@@ -5482,6 +5494,10 @@ impl BlueprintPanel {
             .await;
 
             this.update(cx, |panel, cx| {
+                // However the run ended, what it wrote in open editors goes
+                // to disk: the team may already have it, and tests and
+                // commands read the disk.
+                panel.save_pending_agent_edits(cx);
                 panel.ai_replies_pending = panel.ai_replies_pending.saturating_sub(1);
                 if reports_activity && panel.ai_replies_pending == 0 {
                     panel.report_agent_activity(None, None, cx);
@@ -6379,6 +6395,17 @@ impl BlueprintPanel {
                 save.await.log_err();
             }
         })
+    }
+
+    /// Saves what this panel's agent wrote in open editors and hasn't saved
+    /// yet. Called when a run ends or is stopped, so an edit that was the
+    /// run's last step doesn't stay unsaved while the team already has it.
+    fn save_pending_agent_edits(&mut self, cx: &mut Context<Self>) {
+        if self.agent_edits_to_save.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self.agent_edits_to_save.drain().collect();
+        self.save_agent_edits(&paths, cx).detach();
     }
 
     /// Mirrors this user's agents' file claims to the session, and the
