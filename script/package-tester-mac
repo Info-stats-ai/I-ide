@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Wrap an already built release binary into I.app and I-<arch>.dmg for testers.
 #
+#   script/generate-licenses
 #   ZED_RELEASE_CHANNEL=stable cargo build --release -p i-ide
 #   script/package-tester-mac
+#
+# generate-licenses writes assets/licenses.md, the third-party notices the
+# app shows under "Licenses"; the open-source licenses of the code we ship
+# require them, and they're built into the binary, so run it before building.
 #
 # The app is ad-hoc signed, not notarized: on first open testers go to
 # System Settings > Privacy & Security > Open Anyway (see the download page).
@@ -16,6 +21,11 @@ arch="$(uname -m)"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/zed/Cargo.toml | head -1)"
 
 [[ -x "$binary" ]] || { echo "Build first: ZED_RELEASE_CHANNEL=stable cargo build --release -p i-ide"; exit 1; }
+# The notices are embedded compressed, so check the build came after them.
+if [[ ! -s assets/licenses.md || assets/licenses.md -nt "$binary" ]]; then
+  echo "The build has no third-party license notices. Run script/generate-licenses, rebuild, then package."
+  exit 1
+fi
 if strings "$binary" | grep -q "^I Dev$" && ! strings "$binary" | grep -q "dev.iide.I$"; then
   echo "warning: this looks like a dev-channel build"
 fi
