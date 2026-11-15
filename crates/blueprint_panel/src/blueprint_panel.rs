@@ -383,7 +383,12 @@ const BRIEF_SECTIONS: &[(&str, &str)] = &[
     ("breaking", "Breaking changes from teammates"),
     ("intents", "Changes teammates' agents announced"),
     ("tests", "Tests after teammates' changes"),
+    ("branches", "Teammates on other branches"),
 ];
+
+fn share_across_branches_key(user_id: &str) -> String {
+    format!("blueprint_share_across_branches:{user_id}")
+}
 
 fn auto_tests_key(user_id: &str) -> String {
     format!("blueprint_auto_tests:{user_id}")
@@ -995,12 +1000,49 @@ struct IntentHold {
     names: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct MemberBranch {
+    user_id: String,
+    #[serde(default)]
+    branch: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct WireIntentChange {
     name: String,
     old: String,
     #[serde(default)]
     new: Option<String>,
+}
+
+/// A teammate's change on another branch that matters to this person.
+#[derive(Debug, Clone)]
+struct BranchNote {
+    id: u64,
+    sender: String,
+    branch: String,
+    path: String,
+    kind: BranchNoteKind,
+}
+
+#[derive(Debug, Clone)]
+enum BranchNoteKind {
+    // Merging that branch will break these calls in this person's code.
+    Breaks { change: breaking_changes::SignatureChange, calls: Vec<breaking_changes::CallSite> },
+    // Merging that branch will conflict in this file.
+    Conflict,
+}
+
+/// What a teammate changed on another branch, for this person's AIs.
+#[derive(Debug, Clone)]
+struct BranchActivity {
+    sender: String,
+    branch: String,
+    path: String,
+    added: usize,
+    removed: usize,
+    signatures: Vec<String>,
+    seq: u64,
 }
 
 /// Arrivals this close together are tested together.
@@ -1124,6 +1166,13 @@ enum BlueprintMessage {
     AgentIntent { path: String, agent: String, changes: Vec<WireIntentChange> },
     // "Hold on": asks `to`'s agent to stop changing `names` in `path`.
     IntentHold { to: String, path: String, names: Vec<String> },
+    // The git branch this person's project is on now, and whether they share
+    // changes with teammates on other branches (as context).
+    SetBranch {
+        branch: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        share_across: Option<bool>,
+    },
     // "This file has a real clash" (or, resolved, "it's sorted"): everyone
     // in the session is told.
     FileConflict { path: String, with: Option<String>, resolved: bool },
@@ -1321,6 +1370,11 @@ enum ServerNotice {
         // What the server handles, e.g. "file_patch".
         #[serde(default)]
         features: Vec<String>,
+        // The session's main branch and everyone's branch.
+        #[serde(default)]
+        main_branch: Option<String>,
+        #[serde(default)]
+        branches: Vec<MemberBranch>,
         #[serde(default)]
         blueprint: String,
         #[serde(default)]
@@ -1579,6 +1633,29 @@ enum ServerNotice {
         agent: String,
         #[serde(default)]
         changes: Vec<WireIntentChange>,
+    },
+    // This connection's branch, as the server has it now.
+    BranchSet {
+        #[serde(default)]
+        main_branch: Option<String>,
+    },
+    // A teammate's branch (on joining, or when they switch).
+    BranchInfo {
+        user_id: String,
+        #[serde(default)]
+        branch: String,
+        #[serde(default)]
+        main_branch: Option<String>,
+    },
+    // A teammate on another branch saved a file: context, never to write.
+    BranchFile {
+        path: String,
+        sender: String,
+        #[serde(default)]
+        branch: String,
+        #[serde(default)]
+        previous: Option<String>,
+        content: String,
     },
     // A teammate asked `to`'s agent to hold its change.
     IntentHold {
@@ -2108,6 +2185,16 @@ pub struct BlueprintPanel {
     next_intent_id: u64,
     intent_holds: Vec<IntentHold>,
     announced_intents: HashSet<(String, String, String)>,
+    // Branches: this person's, the session's main one, everyone's, whether
+    // changes cross branches (their choice), and what crossed.
+    my_branch: String,
+    main_branch: Option<String>,
+    member_branches: HashMap<String, String>,
+    share_across_branches: bool,
+    branch_watch: Option<Task<()>>,
+    branch_notes: Vec<BranchNote>,
+    next_branch_note_id: u64,
+    branch_activity: VecDeque<BranchActivity>,
     // Files this user's agent wrote since they were last synced, so a sync
     // is attributed to the agent and the user is reminded to share them.
     agent_written_paths: HashSet<String>,
@@ -2547,6 +2634,14 @@ impl BlueprintPanel {
                 next_intent_id: 0,
                 intent_holds: Vec::new(),
                 announced_intents: HashSet::default(),
+                my_branch: String::new(),
+                main_branch: None,
+                member_branches: HashMap::default(),
+                share_across_branches: true,
+                branch_watch: None,
+                branch_notes: Vec::new(),
+                next_branch_note_id: 0,
+                branch_activity: VecDeque::new(),
                 agent_written_paths: HashSet::default(),
                 agent_edits_to_save: HashSet::default(),
                 team_changes: Vec::new(),
@@ -2840,6 +2935,7 @@ impl BlueprintPanel {
         self.share_outlines = read(share_outlines_key(user_id)).as_deref() == Some("true");
         self.live_typing = read(live_typing_key(user_id)).as_deref() == Some("true");
         self.auto_tests = read(auto_tests_key(user_id)).as_deref() != Some("false");
+        self.share_across_branches = read(share_across_branches_key(user_id)).as_deref() != Some("false");
         self.share_mode = read(share_mode_key(user_id)).as_deref().and_then(ShareMode::from_key);
         self.accept_mode = read(accept_mode_key(user_id)).as_deref().and_then(AcceptMode::from_key);
         self.watch_for_saves(cx);
@@ -3026,6 +3122,12 @@ impl BlueprintPanel {
             let tests = self.test_runs_context();
             if !tests.is_empty() {
                 sections.push(tests);
+            }
+        }
+        if self.brief_on("branches") {
+            let branches = self.branches_context(&new_mark);
+            if !branches.is_empty() {
+                sections.push(branches);
             }
         }
         // The other AI on this machine.
@@ -4851,6 +4953,9 @@ impl BlueprintPanel {
         // X." message below lands within moments; a third line in between
         // was just noise.
         self.start_presence_refresh(cx);
+        self.my_branch = self.current_branch(cx);
+        self.start_branch_watch(cx);
+        let branch = self.my_branch.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
             // The outgoing channel is created here, inside the task, rather than
@@ -4862,6 +4967,7 @@ impl BlueprintPanel {
             let result = run_blueprint_connection(
                 session_id.clone(),
                 token,
+                branch,
                 outgoing_tx,
                 outgoing_rx,
                 &this,
@@ -7087,6 +7193,480 @@ impl BlueprintPanel {
         }))
     }
 
+    // ---- Branches ---------------------------------------------------------
+
+    /// The git branch the project is on, or "" (no git, or detached).
+    fn current_branch(&self, cx: &App) -> String {
+        self.workspace
+            .read_with(cx, |workspace, cx| {
+                let repository = workspace.project().read(cx).active_repository(cx)?;
+                let repository = repository.read(cx);
+                repository.branch.as_ref().map(|branch| branch.name().to_string())
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// The branch whose copy of the files this person syncs with: "" when
+    /// that's the session's main lane.
+    fn lane_branch(&self) -> String {
+        if self.my_branch.is_empty() || self.main_branch.as_deref().is_none_or(|main| main == self.my_branch) {
+            String::new()
+        } else {
+            self.my_branch.clone()
+        }
+    }
+
+    /// Notices a branch switch (git checkout, in a terminal or the git
+    /// panel) within a couple of seconds.
+    fn start_branch_watch(&mut self, cx: &mut Context<Self>) {
+        if self.branch_watch.is_some() {
+            return;
+        }
+        self.branch_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                let Ok(()) = this.update(cx, |panel, cx| panel.check_branch(cx)) else {
+                    break;
+                };
+            }
+        }));
+    }
+
+    fn check_branch(&mut self, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        let branch = self.current_branch(cx);
+        if branch == self.my_branch {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.my_branch, branch.clone());
+        // Safeguard: what this panel knew about the team's files belonged to
+        // the old branch. Forget it, so nothing from it is merged into or
+        // sent over the new branch's files.
+        self.team_versions.clear();
+        self.unconfirmed_saves.clear();
+        self.merge_bases.clear();
+        self.patch_origins.clear();
+        self.breaking_changes.clear();
+        self.outgoing_impacts.clear();
+        self.team_intents.clear();
+        self.branch_notes.clear();
+        self.announced_intents.clear();
+        self.send_wire_message(
+            BlueprintMessage::SetBranch { branch: branch.clone(), share_across: Some(self.share_across_branches) },
+            cx,
+        );
+        let now = if branch.is_empty() { "no branch".to_string() } else { branch };
+        let before = if previous.is_empty() { "no branch".to_string() } else { previous };
+        self.show_toast(
+            NoticeTone::Info,
+            format!("You switched from {before} to {now}. Files now sync with teammates on {now}; others' changes come as context.").into(),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn toggle_share_across_branches(&mut self, cx: &mut Context<Self>) {
+        self.share_across_branches = !self.share_across_branches;
+        self.save_sharing_preference(share_across_branches_key, self.share_across_branches.to_string(), cx);
+        if self.connection == ConnectionState::Connected {
+            self.send_wire_message(
+                BlueprintMessage::SetBranch { branch: self.my_branch.clone(), share_across: Some(self.share_across_branches) },
+                cx,
+            );
+        }
+        if !self.share_across_branches {
+            self.branch_notes.clear();
+            self.branch_activity.clear();
+        }
+        let message = if self.share_across_branches {
+            "Across branches: share context. Teammates on other branches see your changes as context, never in their files, and you see theirs."
+        } else {
+            "Across branches: share nothing. Only people on your branch see your changes."
+        };
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
+    }
+
+    /// Teammates on another branch than this person's, with that branch.
+    fn teammates_elsewhere(&self) -> Vec<(String, String)> {
+        let mut elsewhere: Vec<(String, String)> = self
+            .member_branches
+            .iter()
+            .filter(|(user_id, branch)| !self.is_own_sender(user_id) && !branch.is_empty() && **branch != self.my_branch)
+            .filter(|(user_id, _)| self.connected_peers.contains(*user_id))
+            .map(|(user_id, branch)| (user_id.clone(), branch.clone()))
+            .collect();
+        elsewhere.sort();
+        elsewhere
+    }
+
+    /// A teammate on another branch saved a file. It's context: compare it
+    /// with this person's code (cross-branch radar) and copy (merge
+    /// forecast), and tell their AIs; never write it into their files.
+    fn receive_branch_file(
+        &mut self,
+        sender: String,
+        branch: String,
+        path: String,
+        previous: Option<String>,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.share_across_branches || is_sensitive_path(&path) || path_is_private(&path, &self.private_paths) {
+            return;
+        }
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let open_text = self.open_editor_for(&path, cx).map(|editor| editor.read(cx).text(cx));
+        let other_branch = if branch.is_empty() { self.main_branch.clone().unwrap_or_else(|| "main".into()) } else { branch };
+        let mine_branch = self.my_branch.clone();
+        cx.spawn(async move |this, cx| {
+            let abs_path = root.join(&path);
+            let mine = match open_text {
+                Some(text) => Some(text),
+                None if fs.is_file(&abs_path).await => fs.load(&abs_path).await.ok(),
+                None => None,
+            };
+            // What their change is measured from: their own previous version,
+            // or, the first time, this person's copy.
+            let before = previous.clone().or_else(|| mine.clone()).unwrap_or_default();
+            // The merge base for the forecast, from git: where the two
+            // branches split, else this branch's last commit.
+            let base = merge_base_content(&root, &other_branch, &path, cx).await;
+            this.update(cx, |panel, cx| {
+                panel.note_branch_change(sender, other_branch, mine_branch, path, before, content, mine, base, cx)
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn note_branch_change(
+        &mut self,
+        sender: String,
+        branch: String,
+        mine_branch: String,
+        path: String,
+        before: String,
+        content: String,
+        mine: Option<String>,
+        base: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // The branch switched while git was asked: this is about another one.
+        if mine_branch != self.my_branch {
+            return;
+        }
+        let (added, removed) = line_change_counts(&before, &content);
+        let changes = breaking_changes::changed_signatures(&before, &content);
+        self.step_seq += 1;
+        self.branch_activity.retain(|activity| !(activity.path == path && activity.branch == branch && activity.sender == sender));
+        self.branch_activity.push_back(BranchActivity {
+            sender: sender.clone(),
+            branch: branch.clone(),
+            path: path.clone(),
+            added,
+            removed,
+            signatures: changes
+                .iter()
+                .map(|change| match &change.new {
+                    Some(new) => format!("`{}` → `{new}`", change.old),
+                    None => format!("removed `{}`", change.old),
+                })
+                .collect(),
+            seq: self.step_seq,
+        });
+        while self.branch_activity.len() > 12 {
+            self.branch_activity.pop_front();
+        }
+
+        // Merge forecast: would this file merge cleanly?
+        self.branch_notes.retain(|note| {
+            !(note.path == path && note.branch == branch && matches!(note.kind, BranchNoteKind::Conflict))
+        });
+        if let Some(mine) = &mine
+            && *mine != content
+        {
+            let base = base.as_deref().unwrap_or(before.as_str());
+            if merge_would_conflict(base, mine, &content) {
+                self.next_branch_note_id += 1;
+                self.branch_notes.push(BranchNote {
+                    id: self.next_branch_note_id,
+                    sender: sender.clone(),
+                    branch: branch.clone(),
+                    path: path.clone(),
+                    kind: BranchNoteKind::Conflict,
+                });
+                self.show_toast(
+                    NoticeTone::NeedsYou,
+                    format!(
+                        "Merge forecast: {path} will conflict when {branch} merges. You and {} changed the same lines.",
+                        self.display_name(&sender)
+                    )
+                    .into(),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+
+        // Cross-branch radar: does their change break this person's code?
+        if changes.is_empty() {
+            return;
+        }
+        let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
+        let excluded = path.clone();
+        let Some(sources) =
+            self.load_project_sources(move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let files = sources.await;
+            let calls = calls_to_changes(&files, &path, &before, &names);
+            this.update(cx, |panel, cx| panel.note_branch_breaks(sender, branch, path, changes, calls, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn note_branch_breaks(
+        &mut self,
+        sender: String,
+        branch: String,
+        path: String,
+        changes: Vec<breaking_changes::SignatureChange>,
+        calls: Vec<breaking_changes::CallSite>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fresh = 0;
+        for change in changes {
+            let calls = calls_for(&change.name, &calls);
+            let known = self.branch_notes.iter().any(|note| {
+                note.path == path
+                    && note.branch == branch
+                    && matches!(&note.kind, BranchNoteKind::Breaks { change: known, .. } if known.name == change.name && known.new == change.new)
+            });
+            self.branch_notes.retain(|note| {
+                !(note.path == path
+                    && note.branch == branch
+                    && matches!(&note.kind, BranchNoteKind::Breaks { change: known, .. } if known.name == change.name))
+            });
+            if calls.is_empty() {
+                continue;
+            }
+            if !known {
+                fresh += 1;
+            }
+            self.next_branch_note_id += 1;
+            self.branch_notes.push(BranchNote {
+                id: self.next_branch_note_id,
+                sender: sender.clone(),
+                branch: branch.clone(),
+                path: path.clone(),
+                kind: BranchNoteKind::Breaks { change, calls },
+            });
+        }
+        if fresh > 0 {
+            self.show_toast(
+                NoticeTone::NeedsYou,
+                format!(
+                    "On {branch}, {} changed code yours calls in {path}. Merging will break it; see Team activity.",
+                    self.display_name(&sender)
+                )
+                .into(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn dismiss_branch_note(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.branch_notes.retain(|note| note.id != id);
+        cx.notify();
+    }
+
+    /// Agent-level merge help that stays in the person's hands: their AI
+    /// plans the merge (Plan mode reads, never writes) from both sides.
+    fn plan_branch_merge(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.branch_notes.iter().find(|note| note.id == id).cloned() else {
+            return;
+        };
+        let who = self.display_name(&note.sender);
+        let theirs = self
+            .branch_activity
+            .iter()
+            .rev()
+            .find(|activity| activity.path == note.path && activity.branch == note.branch)
+            .map(|activity| activity.signatures.join("; "))
+            .unwrap_or_default();
+        let ask = match &note.kind {
+            BranchNoteKind::Conflict => format!(
+                "On branch {}, {who} changed {} in ways that conflict with my version on {}. Their signature changes: {}. \
+                 Read my {}, then plan how to merge the two when {} is merged: what each side changed, what to keep, \
+                 and the order to do it in. Don't change any files.",
+                note.branch,
+                note.path,
+                if self.my_branch.is_empty() { "my copy" } else { self.my_branch.as_str() },
+                if theirs.is_empty() { "none" } else { theirs.as_str() },
+                note.path,
+                note.branch
+            ),
+            BranchNoteKind::Breaks { change, calls } => format!(
+                "On branch {}, {who} changed `{}` in {}: it was `{}` and is now {}. My code calls it here:\n{}\n\
+                 That change isn't on my branch yet, so don't change anything now. Plan what to update when {} is merged, \
+                 or whether to raise it with {who} first.",
+                note.branch,
+                change.name,
+                note.path,
+                change.old,
+                change.new.as_deref().map(|new| format!("`{new}`")).unwrap_or_else(|| "removed".into()),
+                calls.iter().map(|call| format!("- {}:{}: {}", call.path, call.line, call.text)).collect::<Vec<_>>().join("\n"),
+                note.branch
+            ),
+        };
+        self.set_compose_mode(Some(ChatMode::Plan), window, cx);
+        self.show_toast(NoticeTone::Progress, "Asking your AI to plan the merge (it won't change files)…".into(), cx);
+        self.ask_ai(ask, window, cx);
+    }
+
+    /// For this person's AIs: teammates' work on other branches, which is
+    /// not in their files.
+    fn branches_context(&self, new_mark: &dyn Fn(u64) -> &'static str) -> String {
+        if self.branch_activity.is_empty() && self.branch_notes.is_empty() {
+            return String::new();
+        }
+        let mut lines: Vec<String> = self
+            .branch_activity
+            .iter()
+            .rev()
+            .take(8)
+            .map(|activity| {
+                let signatures = if activity.signatures.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", activity.signatures.join("; "))
+                };
+                format!(
+                    "- {}{} on {} changed {} (+{} −{}){signatures}",
+                    new_mark(activity.seq),
+                    self.display_name(&activity.sender),
+                    activity.branch,
+                    activity.path,
+                    activity.added,
+                    activity.removed
+                )
+            })
+            .collect();
+        for note in &self.branch_notes {
+            lines.push(match &note.kind {
+                BranchNoteKind::Conflict => format!("- Merge forecast: {} will conflict when {} merges", note.path, note.branch),
+                BranchNoteKind::Breaks { change, calls } => format!(
+                    "- Merging {} will break your user's calls to `{}` at {}",
+                    note.branch,
+                    change.name,
+                    breaking_changes::describe_calls(calls, 6)
+                ),
+            });
+        }
+        format!(
+            "Teammates' work on other branches. It is NOT in your files: don't call or import it as if it were, and \
+             don't copy it in unless your user asks; plan around it:\n{}",
+            lines.join("\n")
+        )
+    }
+
+    /// The note in Team activity when anyone is on another branch, and the
+    /// branch cards.
+    fn render_branches(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let elsewhere = self.teammates_elsewhere();
+        if elsewhere.is_empty() && self.branch_notes.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        let mine = if self.my_branch.is_empty() { "your copy".to_string() } else { self.my_branch.clone() };
+        let who: Vec<String> = elsewhere.iter().map(|(user_id, branch)| format!("{} is on {branch}", self.display_name(user_id))).collect();
+        let note = if self.share_across_branches {
+            format!(
+                "{}. You see their changes as context; your files only sync with people on {mine}.",
+                who.join(", ")
+            )
+        } else {
+            format!("{}. Across branches you share nothing (your choice).", who.join(", "))
+        };
+        Some(
+            self.activity_section(IconName::GitBranch, Color::Accent, "Other branches", cx)
+                .when(!elsewhere.is_empty(), |section| {
+                    section.child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(note).size(LabelSize::XSmall).color(Color::Muted)))
+                            .child(
+                                Button::new(
+                                    "blueprint_branches_share_toggle",
+                                    if self.share_across_branches { "Share nothing" } else { "Share context" },
+                                )
+                                .label_size(LabelSize::XSmall)
+                                .style(ButtonStyle::Subtle)
+                                .tooltip(Tooltip::text("Your choice: whether changes cross branches as context"))
+                                .on_click(cx.listener(|panel, _, _, cx| panel.toggle_share_across_branches(cx))),
+                            ),
+                    )
+                })
+                .children(self.branch_notes.iter().map(|note| {
+                    let id = note.id;
+                    let who = self.display_name(&note.sender);
+                    let (title, detail, calls) = match &note.kind {
+                        BranchNoteKind::Conflict => (
+                            format!("Merge forecast: {} will conflict", note.path),
+                            format!("You and {who} (on {}) changed the same lines.", note.branch),
+                            None,
+                        ),
+                        BranchNoteKind::Breaks { change, calls } => (
+                            format!("On {}, {who} changed {}()", note.branch, change.name),
+                            match &change.new {
+                                Some(new) => format!("{}  →  {new}", change.old),
+                                None => format!("{}  →  (removed)", change.old),
+                            },
+                            Some(format!("Merging will break your calls at {}", breaking_changes::describe_calls(calls, 3))),
+                        ),
+                    };
+                    self.activity_card(cx)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Label::new(title).size(LabelSize::Small).truncate())
+                                .child(div().flex_1())
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_branch_note_dismiss_{id}")), IconName::Close)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Muted)
+                                        .tooltip(Tooltip::text("Dismiss"))
+                                        .on_click(cx.listener(move |panel, _, _, cx| panel.dismiss_branch_note(id, cx))),
+                                ),
+                        )
+                        .child(div().w_full().font_buffer(cx).text_xs().text_color(colors.text_muted).child(detail))
+                        .children(calls.map(|calls| Label::new(calls).size(LabelSize::XSmall).color(Color::Warning)))
+                        .child(
+                            h_flex().pt_0p5().child(
+                                Button::new(SharedString::from(format!("blueprint_branch_plan_{id}")), "Plan the merge")
+                                    .label_size(LabelSize::XSmall)
+                                    .style(ButtonStyle::Subtle)
+                                    .start_icon(Icon::new(IconName::Sparkle).size(IconSize::XSmall))
+                                    .tooltip(Tooltip::text("Your AI plans it in Plan mode; it doesn't change files"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.plan_branch_merge(id, window, cx))),
+                            ),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
     // ---- Editor use -------------------------------------------------------
 
     /// Editor use and team code search for every agent: the Agent panel's own
@@ -8239,8 +8819,11 @@ impl BlueprintPanel {
         self.history_versions = None;
         cx.notify();
         let path = path.to_string();
+        // This branch's versions only: restoring one never brings in
+        // another branch's code.
+        let branch = self.lane_branch();
         cx.spawn(async move |this, cx| {
-            let versions = fetch_file_versions(cx, token, session_id, path.clone()).await;
+            let versions = fetch_file_versions(cx, token, session_id, path.clone(), branch).await;
             this.update(cx, |panel, cx| {
                 if panel.history_open.as_deref() != Some(path.as_str()) {
                     return;
@@ -8697,6 +9280,12 @@ impl BlueprintPanel {
             let tests = self.test_runs_context();
             if !tests.is_empty() {
                 sections.push(tests);
+            }
+        }
+        if self.brief_on("branches") {
+            let branches = self.branches_context(&|_| "");
+            if !branches.is_empty() {
+                sections.push(branches);
             }
         }
         let steps = self.agent_steps_context(I_MODE_AGENT);
@@ -9820,6 +10409,8 @@ impl BlueprintPanel {
                 }
                 ServerNotice::Snapshot {
                     features,
+                    main_branch,
+                    branches,
                     blueprint,
                     peers,
                     chat_history,
@@ -9848,6 +10439,8 @@ impl BlueprintPanel {
                     join_requests,
                 } => {
                     self.server_takes_patches = features.iter().any(|feature| feature == "file_patch");
+                    self.main_branch = main_branch;
+                    self.member_branches = branches.into_iter().map(|member| (member.user_id, member.branch)).collect();
                     self.peer_names.extend(peer_names);
                     self.invite_token = invite_token;
                     self.join_requests = join_requests;
@@ -10067,6 +10660,25 @@ impl BlueprintPanel {
                             outline.iter().take(40).map(|line| truncate_for_prompt(line, 200)).collect();
                         self.unsent_outlines.insert(path, UnsentOutline { user_id, outline, seq: self.step_seq });
                         cx.notify();
+                    }
+                }
+                ServerNotice::BranchSet { main_branch } => {
+                    self.main_branch = main_branch;
+                    cx.notify();
+                }
+                ServerNotice::BranchInfo { user_id, branch, main_branch } => {
+                    self.main_branch = main_branch;
+                    // Their earlier branch's notes no longer describe them.
+                    if self.member_branches.get(&user_id) != Some(&branch) {
+                        self.branch_notes.retain(|note| note.sender != user_id);
+                        self.branch_activity.retain(|activity| activity.sender != user_id);
+                    }
+                    self.member_branches.insert(user_id, branch);
+                    cx.notify();
+                }
+                ServerNotice::BranchFile { path, sender, branch, previous, content } => {
+                    if !self.is_own_sender(&sender) {
+                        self.receive_branch_file(sender, branch, path, previous, content, cx);
                     }
                 }
                 ServerNotice::AgentIntent { path, user_id, agent, changes } => {
@@ -10465,6 +11077,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::FilePreview { .. })
             | Ok(BlueprintMessage::AgentIntent { .. })
             | Ok(BlueprintMessage::IntentHold { .. })
+            | Ok(BlueprintMessage::SetBranch { .. })
             | Ok(BlueprintMessage::FileConflict { .. })
             | Ok(BlueprintMessage::SetAgentListens { .. })
             | Ok(BlueprintMessage::PreviewStart { .. })
@@ -11400,6 +12013,15 @@ impl BlueprintPanel {
                             .toggle_state(self.auto_tests)
                             .tooltip(Tooltip::text("Only the test files that use what the change touched. Python, Go, and JS/TS with Vitest or Jest."))
                             .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_tests(cx))),
+                    )
+                    .child(heading("Teammates on other branches"))
+                    .child(
+                        Button::new("blueprint_toggle_share_across_branches", "Share changes with them as context (never in their files)")
+                            .label_size(LabelSize::XSmall)
+                            .style(ButtonStyle::Subtle)
+                            .toggle_state(self.share_across_branches)
+                            .tooltip(Tooltip::text("Off: only people on your branch see your changes, and you see only theirs"))
+                            .on_click(cx.listener(|panel, _, _, cx| panel.toggle_share_across_branches(cx))),
                     )
                     .child(heading("Other agents"))
                     .child(
@@ -12573,6 +13195,7 @@ impl BlueprintPanel {
             .children(self.render_outgoing_impacts(cx))
             .children(self.render_intents(cx))
             .children(self.render_test_runs(cx))
+            .children(self.render_branches(cx))
             .child(self.render_tasks_tab(cx))
             .child(self.render_team_tab(window, cx))
             .into_any_element()
@@ -15349,6 +15972,39 @@ async fn execute_agent_tool(
     }
 }
 
+/// Whether merging `theirs` into `mine`, both grown from `base`, needs a
+/// person: both sides changed the same lines differently.
+fn merge_would_conflict(base: &str, mine: &str, theirs: &str) -> bool {
+    mine != theirs && base != mine && base != theirs && merge_versions(Some(base), mine, theirs).is_none()
+}
+
+/// The file at `path` where this branch and `other_branch` split, from git:
+/// their merge base if git knows `other_branch`, else this branch's last
+/// commit. `None` without git or when the file isn't there.
+async fn merge_base_content(root: &std::path::Path, other_branch: &str, path: &str, cx: &mut gpui::AsyncApp) -> Option<String> {
+    let root = root.to_path_buf();
+    let other_branch = other_branch.to_string();
+    let path = path.to_string();
+    cx.background_spawn(async move {
+        let git = |args: &[&str]| -> Option<String> {
+            let output = util::command::new_std_command("git").arg("-C").arg(&root).args(args).output().ok()?;
+            output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
+        };
+        // Only plain branch names: nothing that git could read as an option.
+        let safe = !other_branch.is_empty()
+            && !other_branch.starts_with('-')
+            && other_branch.chars().all(|c| c.is_alphanumeric() || "/._-".contains(c));
+        let base = safe
+            .then(|| git(&["merge-base", "HEAD", &other_branch]).or_else(|| git(&["merge-base", "HEAD", &format!("origin/{other_branch}")])))
+            .flatten()
+            .map(|sha| sha.trim().to_string())
+            .filter(|sha| !sha.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+        git(&["show", &format!("{base}:{path}")])
+    })
+    .await
+}
+
 /// Where `symbol` is in `content`: on `line` (1-based) if given and it's
 /// there, otherwise its definition, otherwise its first use.
 fn symbol_position(content: &str, symbol: &str, line: Option<u32>) -> Option<text::Point> {
@@ -15676,13 +16332,19 @@ struct FileVersionContent {
     content: String,
 }
 
-async fn fetch_file_versions(cx: &gpui::AsyncApp, token: String, session_id: String, path: String) -> anyhow::Result<Vec<FileVersion>> {
+async fn fetch_file_versions(
+    cx: &gpui::AsyncApp,
+    token: String,
+    session_id: String,
+    path: String,
+    branch: String,
+) -> anyhow::Result<Vec<FileVersion>> {
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/history", blueprint_http_base_url());
         let response = reqwest::Client::new()
             .get(url)
             .bearer_auth(token)
-            .query(&[("path", path.as_str()), ("limit", "30")])
+            .query(&[("path", path.as_str()), ("limit", "30"), ("branch", branch.as_str())])
             .timeout(std::time::Duration::from_secs(8))
             .send()
             .await?
@@ -16003,6 +16665,7 @@ async fn reject_plan_request(
 async fn run_blueprint_connection(
     session_id: String,
     token: String,
+    branch: String,
     outgoing_tx: mpsc::UnboundedSender<String>,
     mut outgoing_rx: mpsc::UnboundedReceiver<String>,
     this: &WeakEntity<BlueprintPanel>,
@@ -16015,6 +16678,10 @@ async fn run_blueprint_connection(
         .append_pair("session_id", &session_id)
         // Teammates' changes may arrive as the lines that changed.
         .append_pair("features", "file_patch");
+    // Files sync with teammates on the same git branch.
+    if !branch.is_empty() {
+        parsed_url.query_pairs_mut().append_pair("branch", &branch);
+    }
 
     // In a header because URLs end up in proxy and server logs.
     let mut request = parsed_url.as_str().into_client_request()?;
@@ -17017,4 +17684,51 @@ mod tests {
         assert!(truncated.contains("truncated"));
         assert!(truncated.len() < AGENT_TOOL_OUTPUT_LIMIT + 100);
     }
+
+    #[test]
+    fn merge_forecast_flags_only_real_clashes() {
+        let base = "def total(self, rate_bp):\n    return self.subtotal()\n\ndef count(self):\n    return 0\n";
+        let mine = base.replace("return self.subtotal()", "return self.subtotal() + self.fee()");
+        let theirs_same_line = base.replace("return self.subtotal()", "return self.subtotal() - self.discount()");
+        let theirs_elsewhere = base.replace("return 0", "return len(self.lines)");
+        assert!(merge_would_conflict(base, &mine, &theirs_same_line), "both changed the same line");
+        assert!(!merge_would_conflict(base, &mine, &theirs_elsewhere), "different lines merge on their own");
+        assert!(!merge_would_conflict(base, base, &theirs_same_line), "only they changed it");
+        assert!(!merge_would_conflict(base, &mine, &mine), "the same change on both sides");
+    }
+
+    #[gpui::test]
+    async fn merge_base_comes_from_git_where_the_branches_split(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&status.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("cart.py"), "v1\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "one"]);
+        git(&["checkout", "-qb", "feature/tax"]);
+        std::fs::write(root.join("cart.py"), "v2 on feature\n").unwrap();
+        git(&["commit", "-qam", "feature"]);
+        git(&["checkout", "-q", "main"]);
+        std::fs::write(root.join("cart.py"), "v2 on main\n").unwrap();
+        git(&["commit", "-qam", "main"]);
+
+        let mut async_cx = cx.to_async();
+        let base = merge_base_content(root, "feature/tax", "cart.py", &mut async_cx).await;
+        assert_eq!(base.as_deref(), Some("v1\n"), "the version both branches grew from");
+        let unknown = merge_base_content(root, "no-such-branch", "cart.py", &mut async_cx).await;
+        assert_eq!(unknown.as_deref(), Some("v2 on main\n"), "without the branch, this branch's last commit");
+        let refused = merge_base_content(root, "--output=/tmp/x", "cart.py", &mut async_cx).await;
+        assert_eq!(refused.as_deref(), Some("v2 on main\n"), "a name git would read as an option isn't passed to it");
+    }
+
 }

@@ -6932,7 +6932,7 @@ async fn test_max_subagent_depth_prevents_tool_registration(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
+async fn test_lsp_tools_exposed_without_feature_flag(cx: &mut TestAppContext) {
     let fake = init_test(cx);
 
     let fs = FakeFs::new(cx.executor());
@@ -6983,10 +6983,8 @@ async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
         );
     });
 
-    // Without the `lsp-tool` flag, sending a message should produce a
-    // completion request whose tool list excludes the LSP tools.
-    // The rename tool is on its own `rename-tool` flag with
-    // `enabled_for_staff`, so it is already visible in debug builds.
+    // I offers editor use to every agent: the LSP tools and the rename tool
+    // are in the completion request with no feature flag set.
     thread
         .update(cx, |thread, cx| {
             thread.send(ClientUserMessageId::new(), ["hello"], cx)
@@ -6998,14 +6996,14 @@ async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
     let tool_names = tool_names_for_completion(&completion);
     for name in &lsp_tool_names {
         assert!(
-            !tool_names.iter().any(|t| t == name),
-            "expected LSP tool {name} to be hidden without the lsp-tool flag, \
+            tool_names.iter().any(|t| t == name),
+            "expected LSP tool {name} to be exposed without any flag, \
              but completion tools were: {tool_names:?}"
         );
     }
     assert!(
         tool_names.iter().any(|t| t == RenameTool::NAME),
-        "expected rename tool to be visible (enabled_for_staff in debug builds), \
+        "expected rename tool to be exposed without any flag, \
          but completion tools were: {tool_names:?}"
     );
     // Sanity check: a non-LSP default tool should still be exposed.
@@ -7016,8 +7014,7 @@ async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
     fake.end_last(&model);
     cx.run_until_parked();
 
-    // Enable the `lsp-tool` flag and send another message; the LSP tools
-    // should now appear in the completion request.
+    // Turning the old `lsp-tool` flag on changes nothing: they stay exposed.
     cx.update(|cx| {
         cx.update_flags(false, vec!["lsp-tool".to_string()]);
     });
