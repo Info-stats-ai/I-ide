@@ -2195,3 +2195,17 @@ pub mod test {
         }
     }
 }
+
+/// An ✕ for a panel's own header that closes the dock holding panel `T`.
+pub fn close_panel_button<T: Panel>(workspace: gpui::WeakEntity<crate::Workspace>) -> ui::IconButton {
+    use ui::{ButtonCommon, Clickable, IconButtonShape};
+    ui::IconButton::new(gpui::SharedString::from(format!("close-panel-{}", T::persistent_name())), ui::IconName::Close)
+        .icon_size(ui::IconSize::Small)
+        .shape(IconButtonShape::Square)
+        .tooltip(ui::Tooltip::text("Close Panel"))
+        .on_click(move |_, window, cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.close_panel::<T>(window, cx))
+                .ok();
+        })
+}

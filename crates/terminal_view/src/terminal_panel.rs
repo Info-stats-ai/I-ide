@@ -143,7 +143,14 @@ impl TerminalPanel {
                     && !pane.context_menu_focused(window, cx)
                     && !has_focused_rename_editor
                 {
-                    return (None, None);
+                    // The other buttons wait for focus; closing never should.
+                    return (
+                        None,
+                        Some(
+                            workspace::dock::close_panel_button::<TerminalPanel>(workspace.clone())
+                                .into_any_element(),
+                        ),
+                    );
                 }
                 let focus_handle = pane.focus_handle(cx);
                 let right_children = h_flex()
@@ -258,6 +265,7 @@ impl TerminalPanel {
                                 )
                             })
                     })
+                    .child(workspace::dock::close_panel_button::<TerminalPanel>(workspace.clone()))
                     .into_any_element()
                     .into();
                 (None, right_children)

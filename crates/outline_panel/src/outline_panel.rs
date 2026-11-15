@@ -5536,7 +5536,8 @@ impl OutlinePanel {
                                     cx,
                                 );
                             })),
-                    ),
+                    )
+                    .child(workspace::dock::close_panel_button::<OutlinePanel>(self.workspace.clone())),
             )
     }
 

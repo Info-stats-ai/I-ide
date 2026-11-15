@@ -6270,7 +6270,8 @@ impl AgentPanel {
                         .children(sandbox_status)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
                         .child(full_screen_button)
-                        .child(self.render_panel_options_menu(window, cx)),
+                        .child(self.render_panel_options_menu(window, cx))
+                        .child(workspace::dock::close_panel_button::<AgentPanel>(self.workspace.clone())),
                 )
                 .into_any_element()
         };
