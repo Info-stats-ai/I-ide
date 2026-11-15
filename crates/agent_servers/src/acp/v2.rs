@@ -440,6 +440,25 @@ impl AcpV2Connection {
         .boxed_local()
     }
 
+    /// Adds I's own tools (editor use, team code search), served locally,
+    /// for agents that take HTTP MCP servers.
+    fn with_editor_tools(&self, mut context: SessionContext, cx: &App) -> SessionContext {
+        let takes_http = self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .and_then(|session| session.mcp.as_ref())
+            .is_some_and(|mcp| mcp.http.is_some());
+        if takes_http && let Some((url, token)) = action_log::team_context::mcp_endpoint(cx) {
+            context.mcp_servers.push(acp::McpServer::Http(
+                acp::McpServerHttp::new(action_log::team_context::MCP_SERVER_NAME, url)
+                    .headers(vec![acp::HttpHeader::new("Authorization", format!("Bearer {token}"))]),
+            ));
+        }
+        context
+    }
+
     fn session_context(
         &self,
         configurations: Vec<(String, Arc<ContextServerConfiguration>)>,
@@ -684,7 +703,7 @@ impl AcpV2Connection {
             &work_dirs,
             |path| path_style.is_absolute(path),
         ) {
-            Ok(context) => context,
+            Ok(context) => self.with_editor_tools(context, cx),
             Err(error) => return Task::ready(Err(error)),
         };
         let existing = self.session_owners.borrow().get(&session_id).map(|owner| {
@@ -992,7 +1011,7 @@ impl AgentConnection for AcpV2Connection {
             &work_dirs,
             |path| path_style.is_absolute(path),
         ) {
-            Ok(context) => context,
+            Ok(context) => self.with_editor_tools(context, cx),
             Err(error) => return Task::ready(Err(error)),
         };
         let request = acp::NewSessionRequest::new(context.cwd.clone())

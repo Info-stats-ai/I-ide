@@ -1247,7 +1247,16 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let mut mcp_servers = mcp_servers_for_project(&project, cx);
+        // I's own tools (editor use, team code search), served locally.
+        if self.agent_capabilities.mcp_capabilities.http
+            && let Some((url, token)) = action_log::team_context::mcp_endpoint(cx)
+        {
+            mcp_servers.push(acp::McpServer::Http(
+                acp::McpServerHttp::new(action_log::team_context::MCP_SERVER_NAME, url)
+                    .headers(vec![acp::HttpHeader::new("Authorization", format!("Bearer {token}"))]),
+            ));
+        }
 
         cx.spawn(async move |cx| {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
@@ -1430,7 +1439,16 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let mut mcp_servers = mcp_servers_for_project(&project, cx);
+        // I's own tools (editor use, team code search), served locally.
+        if self.agent_capabilities.mcp_capabilities.http
+            && let Some((url, token)) = action_log::team_context::mcp_endpoint(cx)
+        {
+            mcp_servers.push(acp::McpServer::Http(
+                acp::McpServerHttp::new(action_log::team_context::MCP_SERVER_NAME, url)
+                    .headers(vec![acp::HttpHeader::new("Authorization", format!("Bearer {token}"))]),
+            ));
+        }
         self.open_or_create_session(
             session_id,
             project,
@@ -1474,7 +1492,16 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let mut mcp_servers = mcp_servers_for_project(&project, cx);
+        // I's own tools (editor use, team code search), served locally.
+        if self.agent_capabilities.mcp_capabilities.http
+            && let Some((url, token)) = action_log::team_context::mcp_endpoint(cx)
+        {
+            mcp_servers.push(acp::McpServer::Http(
+                acp::McpServerHttp::new(action_log::team_context::MCP_SERVER_NAME, url)
+                    .headers(vec![acp::HttpHeader::new("Authorization", format!("Bearer {token}"))]),
+            ));
+        }
         self.open_or_create_session(
             session_id,
             project,

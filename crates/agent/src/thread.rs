@@ -4,7 +4,7 @@ use crate::{
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
     GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
     ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
-    SystemPromptTemplate, TeamContextTool, Template, Templates, TerminalTool, ToolPermissionDecision,
+    SystemPromptTemplate, TeamCodeTool, TeamContextTool, Template, Templates, TerminalTool, ToolPermissionDecision,
     WebSearchTool, WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
@@ -2261,6 +2261,7 @@ impl Thread {
 
         self.add_tool(DiagnosticsTool::new(self.project.clone()));
         self.add_tool(TeamContextTool);
+        self.add_tool(TeamCodeTool);
 
         let code_action_store: CodeActionStore = cx.new(|_cx| None);
         self.add_tool(FindReferencesTool::new(self.project.clone()));

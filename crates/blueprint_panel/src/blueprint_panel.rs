@@ -1,6 +1,7 @@
 mod breaking_changes;
 mod crdt_wire;
 mod file_patch;
+mod mcp_server;
 mod team_code;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -2673,7 +2674,7 @@ impl BlueprintPanel {
                     })
                     .ok();
             });
-            panel.start_partner_link(cx);
+            panel.start_partner_link(window.window_handle(), cx);
             panel
         })
     }
@@ -2879,7 +2880,8 @@ impl BlueprintPanel {
 
     /// Lets the Agent panel ask what this person's other AI and team are
     /// doing, and takes in what the Agent panel's AI does, from now on.
-    fn start_partner_link(&mut self, cx: &mut Context<Self>) {
+    fn start_partner_link(&mut self, window_handle: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+        self.start_editor_tools_for_all_agents(window_handle, cx);
         let weak_panel = cx.entity().downgrade();
         action_log::team_context::set_provider(cx, move |cx| {
             let panel = weak_panel.upgrade()?;
@@ -7086,6 +7088,89 @@ impl BlueprintPanel {
     }
 
     // ---- Editor use -------------------------------------------------------
+
+    /// Editor use and team code search for every agent: the Agent panel's own
+    /// agent asks through `action_log::team_context::run_tool`, and external
+    /// agents (Claude Code, Codex and others) through a local MCP server that
+    /// each of their sessions is given.
+    fn start_editor_tools_for_all_agents(&mut self, window_handle: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+        let weak_panel = cx.entity().downgrade();
+        action_log::team_context::set_tool_runner(cx, move |name, input, cx| {
+            let panel = weak_panel.upgrade()?;
+            let name = name.to_string();
+            let task = window_handle
+                .update(cx, |_, window, cx| panel.update(cx, |panel, cx| panel.agent_tool(&name, &input, window, cx)))
+                .ok()?;
+            Some(cx.spawn(async move |_| {
+                let result = task.await;
+                if result.is_error { Err(result.output) } else { Ok(result.output) }
+            }))
+        });
+        if action_log::team_context::mcp_endpoint(cx).is_some() {
+            return;
+        }
+        let token_path = paths::data_dir().join("editor_tools_token");
+        match mcp_server::start(action_log::team_context::editor_tool_specs(), Some(&token_path)) {
+            Ok(server) => {
+                log::info!("I's editor tools for external agents at {}", server.url);
+                action_log::team_context::set_mcp_endpoint(cx, server.url, server.token);
+                let mut calls = server.calls;
+                cx.spawn(async move |_, cx| {
+                    while let Some(call) = calls.next().await {
+                        cx.spawn(async move |cx| {
+                            let task = cx.update(|cx| action_log::team_context::run_tool(cx, &call.name, call.input));
+                            let answer = match task {
+                                Some(task) => match task.await {
+                                    Ok(output) => (output, false),
+                                    Err(output) => (output, true),
+                                },
+                                None => ("Open a project in I to use its editor tools.".to_string(), true),
+                            };
+                            call.reply.send(answer).ok();
+                        })
+                        .detach();
+                    }
+                })
+                .detach();
+            }
+            Err(error) => log::warn!("couldn't start the editor tools server for external agents: {error}"),
+        }
+    }
+
+    /// The command that gives Claude Code (in any terminal) I's editor tools.
+    fn copy_mcp_command(&mut self, cx: &mut Context<Self>) {
+        let Some((url, token)) = action_log::team_context::mcp_endpoint(cx) else {
+            self.show_toast(NoticeTone::Problem, "I's editor tools aren't running. Restart I and try again.".into(), cx);
+            return;
+        };
+        let command = format!(
+            "claude mcp add --transport http {} {url} --header \"Authorization: Bearer {token}\"",
+            action_log::team_context::MCP_SERVER_NAME
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(command));
+        self.show_toast(
+            NoticeTone::Info,
+            "Copied. Paste it in a terminal: Claude Code then has I's editor tools while I is open.".into(),
+            cx,
+        );
+    }
+
+    /// One tool call from an agent outside this panel.
+    fn agent_tool(
+        &mut self,
+        name: &str,
+        input: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<AgentToolResult> {
+        if name == "find_code" {
+            return Task::ready(self.find_code_tool(input, cx));
+        }
+        if EDITOR_TOOLS.contains(&name) {
+            return self.editor_tool(name, input, window, cx);
+        }
+        Task::ready(AgentToolResult::failure(format!("Unknown tool {name}"), format!("unknown tool {name}")))
+    }
 
     /// The editor-use tools: the AI drives the editor's language
     /// intelligence (references, definitions, renames, diagnostics) and shows
@@ -11315,6 +11400,23 @@ impl BlueprintPanel {
                             .toggle_state(self.auto_tests)
                             .tooltip(Tooltip::text("Only the test files that use what the change touched. Python, Go, and JS/TS with Vitest or Jest."))
                             .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_tests(cx))),
+                    )
+                    .child(heading("Other agents"))
+                    .child(
+                        Label::new(
+                            "Claude Code, Codex and other agents in the Agent panel get I's editor tools on their own. \
+                             For Claude Code in a terminal, copy this command and run it once.",
+                        )
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .child(
+                        Button::new("blueprint_copy_mcp_command", "Copy the Claude Code command")
+                            .label_size(LabelSize::XSmall)
+                            .style(ButtonStyle::Subtle)
+                            .start_icon(Icon::new(IconName::Copy).size(IconSize::XSmall))
+                            .tooltip(Tooltip::text("Includes a private key for this computer; don't share it"))
+                            .on_click(cx.listener(|panel, _, _, cx| panel.copy_mcp_command(cx))),
                     )
                     .child(
                         Button::new(

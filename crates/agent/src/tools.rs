@@ -24,6 +24,7 @@ mod rename_tool;
 mod skill_tool;
 mod spawn_agent_tool;
 mod symbol_locator;
+mod team_code_tool;
 mod team_context_tool;
 mod terminal_tool;
 mod tool_permissions;
@@ -32,7 +33,7 @@ mod write_file_tool;
 
 use crate::AgentTool;
 use feature_flags::{
-    CreateThreadToolFeatureFlag, FeatureFlagAppExt as _, LspToolFeatureFlag, RenameToolFeatureFlag,
+    CreateThreadToolFeatureFlag, FeatureFlagAppExt as _,
 };
 use gpui::App;
 use language_model::LanguageModelRequestTool;
@@ -79,6 +80,7 @@ pub use create_directory_tool::*;
 pub use create_thread_tool::*;
 pub use delete_path_tool::*;
 pub use diagnostics_tool::*;
+pub use team_code_tool::*;
 pub use team_context_tool::*;
 pub use edit_file_tool::*;
 pub use fetch_tool::*;
@@ -220,6 +222,7 @@ tools! {
     RenameTool,
     SkillTool,
     SpawnAgentTool,
+    TeamCodeTool,
     TeamContextTool,
     TerminalTool,
     WebSearchTool,
@@ -235,11 +238,13 @@ tools! {
 /// a tool the agent would silently drop (see #56778).
 pub fn tool_feature_flag_enabled(tool_name: &str, cx: &App) -> bool {
     match tool_name {
-        RenameTool::NAME => cx.has_flag::<RenameToolFeatureFlag>(),
-        FindReferencesTool::NAME
+        // Editor use is on for everyone in I: references, definitions,
+        // renames and code actions come from the language servers.
+        RenameTool::NAME
+        | FindReferencesTool::NAME
         | GetCodeActionsTool::NAME
         | ApplyCodeActionTool::NAME
-        | GoToDefinitionTool::NAME => cx.has_flag::<LspToolFeatureFlag>(),
+        | GoToDefinitionTool::NAME => true,
         CreateThreadTool::NAME => cx.has_flag::<CreateThreadToolFeatureFlag>(),
         _ => true,
     }

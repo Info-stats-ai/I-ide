@@ -1573,16 +1573,7 @@ pub(crate) async fn restore_or_create_workspace(
                     Default::default(),
                     app_state.clone(),
                     cx,
-                    |workspace, window, cx| {
-                        let restore_on_startup =
-                            WorkspaceSettings::get_global(cx).restore_on_startup;
-                        match restore_on_startup {
-                            workspace::RestoreOnStartupBehavior::Launchpad => {}
-                            _ => {
-                                Editor::new_file(workspace, &Default::default(), window, cx);
-                            }
-                        }
-                    },
+                    |workspace, window, cx| open_start_screen(workspace, window, cx),
                 )
             })
             .await?;
@@ -1595,21 +1586,29 @@ pub(crate) async fn restore_or_create_workspace(
                 Default::default(),
                 app_state,
                 cx,
-                |workspace, window, cx| {
-                    let restore_on_startup = WorkspaceSettings::get_global(cx).restore_on_startup;
-                    match restore_on_startup {
-                        workspace::RestoreOnStartupBehavior::Launchpad => {}
-                        _ => {
-                            Editor::new_file(workspace, &Default::default(), window, cx);
-                        }
-                    }
-                },
+                |workspace, window, cx| open_start_screen(workspace, window, cx),
             )
         })
         .await?;
     }
 
     Ok(())
+}
+
+/// What a new window shows when there's no project to restore: the home
+/// screen (recent projects, open a folder), not a blank untitled file, unless
+/// the person asked for an empty tab.
+fn open_start_screen(
+    workspace: &mut workspace::Workspace,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<workspace::Workspace>,
+) {
+    if matches!(
+        WorkspaceSettings::get_global(cx).restore_on_startup,
+        workspace::RestoreOnStartupBehavior::EmptyTab
+    ) {
+        Editor::new_file(workspace, &Default::default(), window, cx);
+    }
 }
 
 async fn restorable_workspaces(

@@ -28,6 +28,7 @@ gpui.workspace = true
 gpui_tokio.workspace = true
 http_client_tls.workspace = true
 language.workspace = true
+paths.workspace = true
 language_model.workspace = true
 log.workspace = true
 markdown.workspace = true

@@ -2362,6 +2362,7 @@ dependencies = [
  "log",
  "markdown",
  "menu",
+ "paths",
  "project",
  "rpc",
  "serde",
