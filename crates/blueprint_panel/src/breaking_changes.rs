@@ -279,6 +279,172 @@ pub fn describe_calls(calls: &[CallSite], files: usize) -> String {
     text
 }
 
+/// One parameter of a signature, as far as a call to it is concerned.
+#[derive(Debug, Clone, PartialEq)]
+struct Param {
+    name: String,
+    optional: bool,
+    // `*args` / `...rest`: takes any number of extra positional arguments.
+    variadic: bool,
+    // `**kwargs`: takes any keyword.
+    keywords: bool,
+    // After a bare `*` or `*args`: can only be passed by keyword.
+    keyword_only: bool,
+}
+
+/// Splits `text` at commas outside brackets and quotes.
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut current = String::new();
+    for character in text.chars() {
+        match quote {
+            Some(q) if character == q => quote = None,
+            Some(_) => {}
+            None => match character {
+                '"' | '\'' | '`' => quote = Some(character),
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' | ']' | '}' | '>' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(std::mem::take(&mut current));
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        current.push(character);
+    }
+    parts.push(current);
+    parts.into_iter().map(|part| part.trim().to_string()).filter(|part| !part.is_empty()).collect()
+}
+
+/// What's between a signature's first parentheses.
+fn inside_parentheses(text: &str) -> Option<&str> {
+    let open = text.find('(')?;
+    let mut depth = 0i32;
+    for (offset, character) in text[open..].char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[open + 1..open + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The parameters of a signature like `total(self, rate_bp: int, discount_bp: int = 0)`,
+/// without a method's receiver (`self`, `cls`, `&self`, `this`).
+fn parameters(signature: &str) -> Option<Vec<Param>> {
+    let mut params = Vec::new();
+    let mut keyword_only = false;
+    for raw in split_top_level(inside_parentheses(signature)?) {
+        let mut text = raw.as_str();
+        if text == "/" {
+            continue;
+        }
+        if text == "*" {
+            keyword_only = true;
+            continue;
+        }
+        let keywords = text.starts_with("**");
+        let variadic = !keywords && (text.starts_with('*') || text.starts_with("..."));
+        text = text.trim_start_matches('*').trim_start_matches("...").trim_start_matches('&');
+        text = text.strip_prefix("mut ").unwrap_or(text).trim_start_matches('&');
+        let name: String = text.chars().take_while(|c| is_identifier_char(*c)).collect();
+        if name.is_empty() {
+            continue;
+        }
+        let rest = &text[name.len()..];
+        let optional = rest.trim_start().starts_with('?') || rest.contains('=');
+        params.push(Param { name, optional, variadic, keywords, keyword_only: keyword_only && !variadic && !keywords });
+        if variadic {
+            keyword_only = true;
+        }
+    }
+    if params.first().is_some_and(|first| matches!(first.name.as_str(), "self" | "cls" | "this")) {
+        params.remove(0);
+    }
+    Some(params)
+}
+
+/// The arguments a call to `name` on `line` passes: how many by position,
+/// which by keyword, and whether any are spread (`*xs`, `**kw`, `...xs`).
+/// `None` if the call doesn't close on this line.
+fn call_arguments(line: &str, name: &str) -> Option<(usize, Vec<String>, bool)> {
+    let at = line.match_indices(name).find_map(|(at, _)| {
+        let before_ok = line[..at].chars().next_back().is_none_or(|c| !is_identifier_char(c));
+        let after = &line[at + name.len()..];
+        (before_ok && after.trim_start().starts_with('(')).then_some(at + name.len())
+    })?;
+    let arguments = inside_parentheses(&line[at..])?;
+    let mut positional = 0;
+    let mut keywords = Vec::new();
+    let mut spread = false;
+    for argument in split_top_level(arguments) {
+        if argument.starts_with('*') || argument.starts_with("...") {
+            spread = true;
+            continue;
+        }
+        let key: String = argument.chars().take_while(|c| is_identifier_char(*c)).collect();
+        let after_key = argument[key.len()..].trim_start();
+        if !key.is_empty() && after_key.starts_with('=') && !after_key.starts_with("==") {
+            keywords.push(key);
+        } else {
+            positional += 1;
+        }
+    }
+    Some((positional, keywords, spread))
+}
+
+/// Whether a call passing these arguments works with `signature`.
+fn accepts(signature: &str, positional: usize, keywords: &[String]) -> bool {
+    let Some(params) = parameters(signature) else {
+        return false;
+    };
+    let slots: Vec<&Param> = params.iter().filter(|p| !p.keyword_only && !p.variadic && !p.keywords).collect();
+    let takes_extra = params.iter().any(|p| p.variadic);
+    let takes_any_keyword = params.iter().any(|p| p.keywords);
+    if positional > slots.len() && !takes_extra {
+        return false;
+    }
+    let filled: Vec<&str> = slots.iter().take(positional).map(|p| p.name.as_str()).collect();
+    for keyword in keywords {
+        let known = params.iter().any(|p| p.name == *keyword && !p.variadic && !p.keywords);
+        if (!known && !takes_any_keyword) || filled.contains(&keyword.as_str()) {
+            return false;
+        }
+    }
+    params
+        .iter()
+        .filter(|p| !p.optional && !p.variadic && !p.keywords && !filled.contains(&p.name.as_str()))
+        .all(|p| keywords.contains(&p.name))
+}
+
+/// Whether the call on `line` breaks with `change`: always for a removed
+/// function; for a changed one, only if no new signature accepts the
+/// arguments it passes. Renaming a parameter doesn't break a call that passes
+/// it by position, and a new parameter with a default doesn't break any.
+/// A call that can't be read (it runs over several lines, or spreads its
+/// arguments) counts as breaking: better a warning too many than one missed.
+pub fn call_breaks(change: &SignatureChange, line: &str) -> bool {
+    let Some(new) = &change.new else {
+        return true;
+    };
+    let Some((positional, keywords, spread)) = call_arguments(line, &change.name) else {
+        return true;
+    };
+    if spread {
+        return true;
+    }
+    !new.split(" / ").any(|signature| accepts(signature, positional, &keywords))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +518,57 @@ mod tests {
         assert!(!refers_to("def add(a, b): return a + b  # cartridge", module.as_deref(), &types));
         assert_eq!(module_name("shoplite/__init__.py").as_deref(), Some("shoplite"));
         assert_eq!(module_name("src/cart/mod.rs").as_deref(), Some("cart"));
+    }
+
+
+    fn change(old: &str, new: &str) -> SignatureChange {
+        SignatureChange { name: old.split('(').next().unwrap().to_string(), old: old.into(), new: Some(new.into()) }
+    }
+
+    #[test]
+    fn a_renamed_parameter_only_breaks_calls_that_name_it() {
+        let renamed = change("times(self, quantity: int) -> Money", "times(self, count: int) -> Money");
+        assert!(!call_breaks(&renamed, "total = total + unit_price.times(quantity)"));
+        assert!(call_breaks(&renamed, "price.times(quantity=3)"));
+        assert!(!call_breaks(&renamed, "price.times(count=3)"));
+    }
+
+    #[test]
+    fn new_parameters_break_only_without_a_default() {
+        let required = change("total(self, rate_bp: int) -> Money", "total(self, rate_bp: int, discount_bp: int) -> Money");
+        assert!(call_breaks(&required, "return self.invoice.total(self.rate_bp) - paid"));
+        assert!(!call_breaks(&required, "return self.invoice.total(self.rate_bp, 0) - paid"));
+        assert!(!call_breaks(&required, "invoice.total(825, discount_bp=0)"));
+        let defaulted = change("total(self, rate_bp: int) -> Money", "total(self, rate_bp: int, discount_bp: int = 0) -> Money");
+        assert!(!call_breaks(&defaulted, "invoice.total(825)"));
+    }
+
+    #[test]
+    fn removed_parameters_and_functions_break() {
+        let fewer = change("pay(self, amount: Money, note: str)", "pay(self, amount: Money)");
+        assert!(call_breaks(&fewer, "account.pay(Money(5), \"cash\")"));
+        assert!(!call_breaks(&fewer, "account.pay(Money(5))"));
+        let removed = SignatureChange { name: "clear".into(), old: "clear(self)".into(), new: None };
+        assert!(call_breaks(&removed, "cart.clear()"));
+    }
+
+    #[test]
+    fn calls_that_cant_be_read_count_as_breaking() {
+        let required = change("total(self, rate_bp: int)", "total(self, rate_bp: int, discount_bp: int)");
+        assert!(call_breaks(&required, "invoice.total("), "runs over several lines");
+        assert!(call_breaks(&required, "invoice.total(*rates)"), "spread arguments");
+    }
+
+    #[test]
+    fn other_languages_and_variadics() {
+        let ts = change("format(amount: number)", "format(amount: number, currency?: string)");
+        assert!(!call_breaks(&ts, "const label = format(total);"));
+        let rust = change("fn total(&self) -> u64", "fn total(&self, rate: u32) -> u64");
+        assert!(call_breaks(&SignatureChange { name: "total".into(), ..rust.clone() }, "let t = cart.total();"));
+        let variadic = change("log(message)", "log(message, *details)");
+        assert!(!call_breaks(&variadic, "log(\"saved\", path, size)"));
+        let keyword_only = change("send(to)", "send(to, *, retries)");
+        assert!(call_breaks(&keyword_only, "send(\"bob\")"));
+        assert!(!call_breaks(&keyword_only, "send(\"bob\", retries=3)"));
     }
 }

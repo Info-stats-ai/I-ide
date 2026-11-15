@@ -382,7 +382,7 @@ const BRIEF_SECTIONS: &[(&str, &str)] = &[
     ("memory", "Relevant team memory"),
     ("breaking", "Breaking changes from teammates"),
     ("intents", "Changes teammates' agents announced"),
-    ("tests", "Tests after teammates' changes"),
+    ("tests", "Tests after changes"),
     ("branches", "Teammates on other branches"),
 ];
 
@@ -2185,6 +2185,10 @@ pub struct BlueprintPanel {
     next_intent_id: u64,
     intent_holds: Vec<IntentHold>,
     announced_intents: HashSet<(String, String, String)>,
+    // Files this person's AI changed a signature in during the task it's on:
+    // held until the task ends, so teammates see the change on the way, can
+    // hold it, and then get it together with the AI's fixes to callers.
+    agent_held_paths: HashSet<String>,
     // Branches: this person's, the session's main one, everyone's, whether
     // changes cross branches (their choice), and what crossed.
     my_branch: String,
@@ -2634,6 +2638,7 @@ impl BlueprintPanel {
                 next_intent_id: 0,
                 intent_holds: Vec::new(),
                 announced_intents: HashSet::default(),
+                agent_held_paths: HashSet::default(),
                 my_branch: String::new(),
                 main_branch: None,
                 member_branches: HashMap::default(),
@@ -5353,6 +5358,7 @@ impl BlueprintPanel {
         self.ask_ai_tasks.clear();
         self.ai_replies_pending = 0;
         self.save_pending_agent_edits(cx);
+        self.release_agent_held_paths(cx);
         self.stop_agent_runs(cx);
         self.report_agent_activity(None, None, cx);
         for id in self.pending_command_approvals.keys().copied().collect::<Vec<_>>() {
@@ -5908,6 +5914,7 @@ impl BlueprintPanel {
                 // commands read the disk.
                 panel.save_pending_agent_edits(cx);
                 panel.ai_replies_pending = panel.ai_replies_pending.saturating_sub(1);
+                panel.release_agent_held_paths(cx);
                 if reports_activity && panel.ai_replies_pending == 0 {
                     panel.report_agent_activity(None, None, cx);
                 }
@@ -6328,6 +6335,13 @@ impl BlueprintPanel {
         if !automatic {
             self.intent_holds.retain(|hold| hold.path != path);
         }
+        // This person's AI changed what code elsewhere calls, mid-task: it goes
+        // out when the task ends, with the AI's fixes to the callers.
+        if automatic && self.ai_replies_pending > 0 && self.agent_held_paths.contains(&path) {
+            self.set_file_sync(&path, FileSyncState::NotSent, None, cx);
+            return;
+        }
+        self.agent_held_paths.remove(&path);
         self.held_back.remove(&path);
         self.clear_unsynced_prompt(&path, cx);
         // Either this panel's agent or the Agent panel's wrote it.
@@ -6871,6 +6885,17 @@ impl BlueprintPanel {
     /// Saves what this panel's agent wrote in open editors and hasn't saved
     /// yet. Called when a run ends or is stopped, so an edit that was the
     /// run's last step doesn't stay unsaved while the team already has it.
+    /// Once no task is running, sends the files held while it ran.
+    fn release_agent_held_paths(&mut self, cx: &mut Context<Self>) {
+        if self.ai_replies_pending > 0 || self.agent_held_paths.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self.agent_held_paths.drain().collect();
+        if self.connection == ConnectionState::Connected && self.share_mode == Some(ShareMode::EverySave) && !self.sharing_paused {
+            self.share_files_from_disk(paths, true, cx);
+        }
+    }
+
     fn save_pending_agent_edits(&mut self, cx: &mut Context<Self>) {
         if self.agent_edits_to_save.is_empty() {
             return;
@@ -7075,7 +7100,7 @@ impl BlueprintPanel {
         let mut noted = 0;
         let mut places = 0;
         for change in changes {
-            let calls = calls_for(&change.name, &calls);
+            let calls = calls_for(&change, &calls);
             if calls.is_empty() {
                 continue;
             }
@@ -7444,7 +7469,7 @@ impl BlueprintPanel {
     ) {
         let mut fresh = 0;
         for change in changes {
-            let calls = calls_for(&change.name, &calls);
+            let calls = calls_for(&change, &calls);
             let known = self.branch_notes.iter().any(|note| {
                 note.path == path
                     && note.branch == branch
@@ -8163,8 +8188,10 @@ impl BlueprintPanel {
         }
         self.code_index.update(path, content);
         self.recheck_calls_in(path, content, cx);
+        let me = self.local_sender_id();
         match team_version {
             Some(before) if before.as_ref() != content.as_ref() => {
+                self.queue_affected_tests(me, origin.clone(), path.to_string(), before.clone(), content.clone(), cx);
                 self.preview_impact(path.to_string(), before, content.clone(), origin, cx);
             }
             Some(_) => {}
@@ -8182,7 +8209,11 @@ impl BlueprintPanel {
                     if before.as_str() == content.as_ref() {
                         return Ok(());
                     }
-                    this.update(cx, |panel, cx| panel.preview_impact(path, before.into(), content, origin, cx))
+                    let before: Arc<str> = before.into();
+                    this.update(cx, |panel, cx| {
+                        panel.queue_affected_tests(me, origin.clone(), path.clone(), before.clone(), content.clone(), cx);
+                        panel.preview_impact(path, before, content, origin, cx)
+                    })
                 })
                 .detach_and_log_err(cx);
             }
@@ -8195,7 +8226,11 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected {
             return;
         }
-        let fresh: Vec<WireIntentChange> = breaking_changes::changed_signatures(before, content)
+        let changes = breaking_changes::changed_signatures(before, content);
+        if !changes.is_empty() && self.ai_replies_pending > 0 {
+            self.agent_held_paths.insert(path.to_string());
+        }
+        let fresh: Vec<WireIntentChange> = changes
             .into_iter()
             .filter(|change| {
                 self.announced_intents.insert((path.to_string(), change.name.clone(), change.new.clone().unwrap_or_default()))
@@ -8273,7 +8308,7 @@ impl BlueprintPanel {
         let me = self.local_sender_id();
         let mut fresh = Vec::new();
         for change in changes {
-            let calls = calls_for(&change.name, &calls);
+            let calls = calls_for(&change, &calls);
             let known_before = self
                 .outgoing_impacts
                 .iter()
@@ -8487,7 +8522,8 @@ impl BlueprintPanel {
         };
         cx.spawn(async move |this, cx| {
             let files = sources.await;
-            let calls = calls_to_changes(&files, &path, &before, &names);
+            let found = calls_to_changes(&files, &path, &before, &names);
+            let calls: Vec<breaking_changes::CallSite> = changes.iter().flat_map(|change| calls_for(change, &found)).collect();
             this.update(cx, |panel, cx| panel.note_intent_calls(id, calls, cx))
         })
         .detach_and_log_err(cx);
@@ -8720,6 +8756,24 @@ impl BlueprintPanel {
         .detach_and_log_err(cx);
     }
 
+    /// "Your change", "Your AI's change" or "Bob's change".
+    fn change_by(&self, sender: &str, origin: Option<&str>) -> String {
+        if self.is_own_sender(sender) {
+            if origin == Some(ORIGIN_AGENT) { "Your AI's change".to_string() } else { "Your change".to_string() }
+        } else {
+            format!("{}'s change", self.author_label(sender, origin))
+        }
+    }
+
+    /// The same, mid-sentence: "your change", "your AI's change", "Bob's change".
+    fn change_by_in_sentence(&self, sender: &str, origin: Option<&str>) -> String {
+        let phrase = self.change_by(sender, origin);
+        match phrase.strip_prefix("Your") {
+            Some(rest) => format!("your{rest}"),
+            None => phrase,
+        }
+    }
+
     fn finish_test_run(&mut self, id: u64, passed: bool, output: &str, seconds: f32, cx: &mut Context<Self>) {
         let Some(run) = self.test_runs.iter_mut().find(|run| run.id == id) else {
             return;
@@ -8728,12 +8782,14 @@ impl BlueprintPanel {
         run.seconds = seconds;
         run.excerpt = if passed { String::new() } else { team_code::failure_excerpt(output, 6) };
         let run = run.clone();
+        // This result replaces older ones for the same tests.
+        self.test_runs.retain(|older| older.id == run.id || !superseded_by(older, &run));
         self.step_seq += 1;
         if !passed {
-            let who = self.author_label(&run.sender, run.origin.as_deref());
+            let change = self.change_by_in_sentence(&run.sender, run.origin.as_deref());
             self.show_toast(
                 NoticeTone::Problem,
-                format!("Tests fail after {who}'s change to {}. See Team activity.", run.paths.join(", ")).into(),
+                format!("Tests fail after {change} to {}. See Team activity.", run.paths.join(", ")).into(),
                 cx,
             );
         }
@@ -8749,13 +8805,19 @@ impl BlueprintPanel {
         let Some(run) = self.test_runs.iter().find(|run| run.id == id).cloned() else {
             return;
         };
+        let own = self.is_own_sender(&run.sender);
         let who = self.author_label(&run.sender, run.origin.as_deref());
         self.set_compose_mode(Some(ChatMode::Agent), window, cx);
         self.show_toast(NoticeTone::Progress, "Asking your AI to fix the failing tests…".into(), cx);
+        let caution = if own {
+            String::new()
+        } else {
+            format!(" If the fault is in {who}'s change itself, tell me what's wrong instead of rewriting their file.")
+        };
         self.ask_ai(
             format!(
-                "After {who}'s change to {}, these tests fail: {}.\nOutput:\n{}\nFind out why and fix it. If the fault is in \
-                 {who}'s change itself, tell me what's wrong instead of rewriting their file. Run the tests again when done.",
+                "After {} to {}, these tests fail: {}.\nOutput:\n{}\nFind out why and fix it.{caution} Run the tests again when done.",
+                self.change_by_in_sentence(&run.sender, run.origin.as_deref()),
                 run.paths.join(", "),
                 run.files.join(", "),
                 run.excerpt
@@ -8771,26 +8833,26 @@ impl BlueprintPanel {
             .test_runs
             .iter()
             .map(|run| {
-                let who = self.author_label(&run.sender, run.origin.as_deref());
+                let change = self.change_by_in_sentence(&run.sender, run.origin.as_deref());
                 let state = match run.state {
                     TestRunState::Running => "running now".to_string(),
                     TestRunState::Passed => "pass".to_string(),
                     TestRunState::Failed => format!("FAIL:\n  {}", run.excerpt.replace('\n', "\n  ")),
                 };
-                format!("- After {who}'s change to {}: {} {state}", run.paths.join(", "), run.files.join(", "))
+                format!("- After {change} to {}: {} {state}", run.paths.join(", "), run.files.join(", "))
             })
             .collect();
         if lines.is_empty() {
             return String::new();
         }
-        format!("Tests run automatically after teammates' changes:\n{}", lines.join("\n"))
+        format!("Tests run automatically after changes (your user's and teammates'):\n{}", lines.join("\n"))
     }
 
     fn toggle_auto_tests(&mut self, cx: &mut Context<Self>) {
         self.auto_tests = !self.auto_tests;
         self.save_sharing_preference(auto_tests_key, self.auto_tests.to_string(), cx);
         let message = if self.auto_tests {
-            "Affected tests: on. When a teammate's change lands, the tests that use what it touched run on your machine."
+            "Affected tests: on. After a change (yours, your AI's or a teammate's), the tests that use what it touched run on your machine."
         } else {
             "Affected tests: off."
         };
@@ -12053,9 +12115,9 @@ impl BlueprintPanel {
                             .toggle_state(self.brief_on(key))
                             .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_brief_section(key, cx)))
                     })))
-                    .child(heading("When teammates' changes arrive"))
+                    .child(heading("When code changes"))
                     .child(
-                        Button::new("blueprint_toggle_auto_tests", "Run the tests they affect, on my machine")
+                        Button::new("blueprint_toggle_auto_tests", "Run the tests a change affects (mine, my AI's or a teammate's)")
                             .label_size(LabelSize::XSmall)
                             .style(ButtonStyle::Subtle)
                             .toggle_state(self.auto_tests)
@@ -13103,10 +13165,9 @@ impl BlueprintPanel {
         }
         let colors = cx.theme().colors();
         Some(
-            self.activity_section(IconName::PlayFilled, Color::Muted, "Tests after teammates' changes", cx)
+            self.activity_section(IconName::PlayFilled, Color::Muted, "Tests after changes", cx)
                 .children(self.test_runs.iter().rev().map(|run| {
                     let id = run.id;
-                    let who = self.author_label(&run.sender, run.origin.as_deref());
                     let (icon, color, state) = match run.state {
                         TestRunState::Running => (IconName::ArrowCircle, Color::Muted, "Running…".to_string()),
                         TestRunState::Passed => (IconName::Check, Color::Success, format!("Passed · {:.1}s", run.seconds)),
@@ -13119,7 +13180,7 @@ impl BlueprintPanel {
                                 .gap_1()
                                 .child(Icon::new(icon).size(IconSize::XSmall).color(color))
                                 .child(Label::new(state).size(LabelSize::Small).color(color))
-                                .child(Label::new(format!("{who}'s change to {}", run.paths.join(", "))).size(LabelSize::XSmall).color(Color::Muted).truncate())
+                                .child(Label::new(format!("{} to {}", self.change_by(&run.sender, run.origin.as_deref()), run.paths.join(", "))).size(LabelSize::XSmall).color(Color::Muted).truncate())
                                 .child(div().flex_1())
                                 .child(
                                     IconButton::new(SharedString::from(format!("blueprint_tests_dismiss_{id}")), IconName::Close)
@@ -16020,6 +16081,12 @@ async fn execute_agent_tool(
     }
 }
 
+/// Whether `newer`'s result replaces `older`'s card: it ran the same tests
+/// (or more), and `older` isn't still running.
+fn superseded_by(older: &TestRun, newer: &TestRun) -> bool {
+    older.id != newer.id && older.state != TestRunState::Running && older.files.iter().all(|file| newer.files.contains(file))
+}
+
 /// Whether merging `theirs` into `mine`, both grown from `base`, needs a
 /// person: both sides changed the same lines differently.
 fn merge_would_conflict(base: &str, mine: &str, theirs: &str) -> bool {
@@ -16115,11 +16182,14 @@ fn calls_to_changes(
         .collect()
 }
 
-/// The calls among `calls` to the function `name`.
-fn calls_for(name: &str, calls: &[breaking_changes::CallSite]) -> Vec<breaking_changes::CallSite> {
+/// The calls among `calls` to `change`'s function that it really breaks: a
+/// call that still fits the new signature (say, a renamed parameter passed by
+/// position) isn't one.
+fn calls_for(change: &breaking_changes::SignatureChange, calls: &[breaking_changes::CallSite]) -> Vec<breaking_changes::CallSite> {
     calls
         .iter()
-        .filter(|call| breaking_changes::find_calls(&call.path, &call.text, &[name.to_string()]).len() == 1)
+        .filter(|call| breaking_changes::find_calls(&call.path, &call.text, std::slice::from_ref(&change.name)).len() == 1)
+        .filter(|call| breaking_changes::call_breaks(change, &call.text))
         .cloned()
         .collect()
 }
@@ -17777,6 +17847,29 @@ mod tests {
         assert_eq!(unknown.as_deref(), Some("v2 on main\n"), "without the branch, this branch's last commit");
         let refused = merge_base_content(root, "--output=/tmp/x", "cart.py", &mut async_cx).await;
         assert_eq!(refused.as_deref(), Some("v2 on main\n"), "a name git would read as an option isn't passed to it");
+    }
+
+
+    #[test]
+    fn a_newer_run_of_the_same_tests_replaces_the_older_card() {
+        let run = |id: u64, state: TestRunState, files: &[&str]| TestRun {
+            id,
+            sender: "bob".into(),
+            origin: None,
+            paths: vec!["ledger/invoice.py".into()],
+            files: files.iter().map(|file| file.to_string()).collect(),
+            state,
+            excerpt: String::new(),
+            seconds: 0.2,
+        };
+        let failed = run(1, TestRunState::Failed, &["tests/test_invoice.py"]);
+        let passed = run(2, TestRunState::Passed, &["tests/test_invoice.py", "tests/test_payments.py"]);
+        let other = run(3, TestRunState::Failed, &["tests/test_report.py"]);
+        let running = run(4, TestRunState::Running, &["tests/test_invoice.py"]);
+        assert!(superseded_by(&failed, &passed), "same tests, newer result");
+        assert!(!superseded_by(&other, &passed), "different tests stay");
+        assert!(!superseded_by(&running, &passed), "a run still going stays");
+        assert!(!superseded_by(&passed, &passed), "a run doesn't replace itself");
     }
 
 }
