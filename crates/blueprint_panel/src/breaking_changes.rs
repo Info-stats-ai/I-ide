@@ -229,12 +229,46 @@ pub fn refers_to(content: &str, module: Option<&str>, types: &BTreeSet<String>) 
     module.is_some_and(|module| contains_word(content, module)) || types.iter().any(|name| contains_word(content, name))
 }
 
-/// The lines in `content` that call any of `names`, skipping definitions and
-/// comment lines.
+/// Markers of a Python block whose body is expected to raise: a call inside it
+/// that fails is the point of the test, not a break.
+const PY_RAISES_BLOCKS: &[&str] = &["assertRaises(", "assertRaisesRegex(", "pytest.raises("];
+/// Markers of a one-line JS/TS check that the code on that line throws.
+const JS_THROWS_LINES: &[&str] = &[".toThrow(", ".toThrowError(", ".rejects.", "assert.throws(", "assert.rejects("];
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// The lines in `content` that call any of `names`, skipping definitions,
+/// comment lines, and calls a test expects to fail (inside
+/// `with self.assertRaises(...)` / `with pytest.raises(...)`, or on a line
+/// checked with `toThrow` / `assert.throws`).
 pub fn find_calls(path: &str, content: &str, names: &[String]) -> Vec<CallSite> {
     let mut calls = Vec::new();
+    // Indentation of the `with ...raises(...)` line we are inside, if any.
+    let mut expects_error_at: Option<usize> = None;
     for (index, line) in content.lines().enumerate() {
         let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(indent) = expects_error_at {
+            if indent_of(line) > indent {
+                continue;
+            }
+            expects_error_at = None;
+        }
+        if trimmed.starts_with("with ") && PY_RAISES_BLOCKS.iter().any(|marker| trimmed.contains(marker)) {
+            // `with pytest.raises(E): call()` on one line expects that call to fail too.
+            if !trimmed.trim_end().ends_with(':') {
+                continue;
+            }
+            expects_error_at = Some(indent_of(line));
+            continue;
+        }
+        if JS_THROWS_LINES.iter().any(|marker| trimmed.contains(marker)) {
+            continue;
+        }
         if trimmed.starts_with('#') || trimmed.starts_with("//") || trimmed.starts_with('*') {
             continue;
         }
@@ -497,6 +531,22 @@ mod tests {
         let orders = "from shoplite.cart import Cart\n\n# total() is cents\ndef checkout(cart):\n    due = cart.total()\n    subtotal = total_of(cart)\n    return due\n\ndef total(x):\n    pass\n";
         let calls = find_calls("shoplite/orders.py", orders, &["total".to_string()]);
         assert_eq!(calls, vec![CallSite { path: "shoplite/orders.py".into(), line: 5, text: "due = cart.total()".into() }]);
+    }
+
+    #[test]
+    fn calls_a_test_expects_to_fail_are_not_breaks() {
+        // The real test file Bob's AI wrote in the Ledger demo.
+        let test = "class T(unittest.TestCase):\n    def test_paid(self):\n        self.account.pay(Money(1), \"cash\")\n\n    def test_pay_requires_method(self):\n        with self.assertRaises(TypeError):\n            self.account.pay(Money(100))\n\n        self.account.pay(Money(5))\n\ndef test_raises():\n    with pytest.raises(TypeError): account.pay(Money(1))\n    with pytest.raises(\n        TypeError,\n    ):\n        account.pay(Money(2))\n    account.pay(Money(3))\n";
+        let lines: Vec<usize> = find_calls("tests/test_payments.py", test, &["pay".to_string()]).iter().map(|call| call.line).collect();
+        // Line 9 is after the block ends, so it still counts; so does line 17.
+        // Line 13's `with pytest.raises(` spans lines; its body (line 16) is
+        // not skipped because the opening line doesn't end in ':': it still
+        // counts, which errs on the side of warning.
+        assert_eq!(lines, vec![3, 9, 16, 17]);
+
+        let js = "it('throws', () => {\n  expect(() => pay(1)).toThrow(TypeError);\n  assert.throws(() => pay(2));\n  pay(3, 'cash');\n});\n";
+        let lines: Vec<usize> = find_calls("pay.test.ts", js, &["pay".to_string()]).iter().map(|call| call.line).collect();
+        assert_eq!(lines, vec![4]);
     }
 
     #[test]
