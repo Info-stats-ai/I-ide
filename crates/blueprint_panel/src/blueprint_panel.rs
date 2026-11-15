@@ -1,6 +1,7 @@
 mod breaking_changes;
 mod crdt_wire;
 mod file_patch;
+mod team_code;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -379,7 +380,13 @@ const BRIEF_SECTIONS: &[(&str, &str)] = &[
     ("sent_back", "Work sent back to you"),
     ("memory", "Relevant team memory"),
     ("breaking", "Breaking changes from teammates"),
+    ("intents", "Changes teammates' agents announced"),
+    ("tests", "Tests after teammates' changes"),
 ];
+
+fn auto_tests_key(user_id: &str) -> String {
+    format!("blueprint_auto_tests:{user_id}")
+}
 
 fn brief_sections_key(user_id: &str) -> String {
     format!("blueprint_brief_sections_off:{user_id}")
@@ -410,7 +417,11 @@ fn format_tokens(tokens: u64) -> String {
 }
 
 /// Tools the I-mode agent may use in Plan mode: it reads, never writes.
-const PLAN_MODE_TOOLS: &[&str] = &["read_file", "list_files"];
+const PLAN_MODE_TOOLS: &[&str] =
+    &["read_file", "list_files", "find_code", "find_references", "go_to_definition", "get_diagnostics", "show_code"];
+
+/// Tools the panel answers with the editor itself (editor use).
+const EDITOR_TOOLS: &[&str] = &["find_references", "go_to_definition", "rename_symbol", "get_diagnostics", "show_code"];
 
 /// One Agent panel thread, as the I-mode panel follows it.
 struct PartnerThread {
@@ -925,6 +936,80 @@ struct BreakingChange {
     calls: Vec<breaking_changes::CallSite>,
 }
 
+/// A run of the tests a teammate's change touched.
+#[derive(Debug, Clone)]
+struct TestRun {
+    id: u64,
+    sender: String,
+    origin: Option<String>,
+    // The teammate's changed files.
+    paths: Vec<String>,
+    // The test files run.
+    files: Vec<String>,
+    state: TestRunState,
+    // On failure, the lines that explain it.
+    excerpt: String,
+    seconds: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TestRunState {
+    Running,
+    Passed,
+    Failed,
+}
+
+/// Changes waiting for the test run that starts once arrivals settle.
+#[derive(Debug, Clone)]
+struct PendingTests {
+    sender: String,
+    origin: Option<String>,
+    paths: Vec<String>,
+    // Functions the changes touched, and the changed files' module names.
+    names: Vec<String>,
+    modules: Vec<String>,
+    // Test files that changed themselves: they run as they are.
+    test_files: Vec<String>,
+}
+
+/// A teammate's agent said it's about to change functions others may call.
+#[derive(Debug, Clone)]
+struct TeamIntent {
+    id: u64,
+    user_id: String,
+    path: String,
+    changes: Vec<breaking_changes::SignatureChange>,
+    // Where this person's code calls them.
+    calls: Vec<breaking_changes::CallSite>,
+    at: std::time::Instant,
+    held: bool,
+    seq: u64,
+}
+
+/// A teammate asked this person's AI to hold a change.
+#[derive(Debug, Clone)]
+struct IntentHold {
+    user_id: String,
+    path: String,
+    names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct WireIntentChange {
+    name: String,
+    old: String,
+    #[serde(default)]
+    new: Option<String>,
+}
+
+/// Arrivals this close together are tested together.
+const TESTS_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// The code index is read from disk again when older than this (saves and
+/// arrivals keep it current in between).
+const CODE_INDEX_STALE: std::time::Duration = std::time::Duration::from_secs(90);
+/// An announced change that never arrived is forgotten after this.
+const INTENT_KEEP: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Files searched for calls after a teammate's change, at most.
 const RADAR_MAX_FILES: usize = 4000;
 /// Files larger than this aren't searched.
@@ -1034,6 +1119,10 @@ enum BlueprintMessage {
     FileAck { path: String, applied: bool },
     // What a saved-but-unsent file defines: signatures only, never its body.
     FilePreview { path: String, outline: Vec<String> },
+    // This person's agent is about to change functions others may call.
+    AgentIntent { path: String, agent: String, changes: Vec<WireIntentChange> },
+    // "Hold on": asks `to`'s agent to stop changing `names` in `path`.
+    IntentHold { to: String, path: String, names: Vec<String> },
     // "This file has a real clash" (or, resolved, "it's sorted"): everyone
     // in the session is told.
     FileConflict { path: String, with: Option<String>, resolved: bool },
@@ -1480,6 +1569,23 @@ enum ServerNotice {
         user_id: String,
         #[serde(default)]
         outline: Vec<String>,
+    },
+    // A teammate's agent is about to change functions others may call.
+    AgentIntent {
+        path: String,
+        user_id: String,
+        #[serde(default)]
+        agent: String,
+        #[serde(default)]
+        changes: Vec<WireIntentChange>,
+    },
+    // A teammate asked `to`'s agent to hold its change.
+    IntentHold {
+        path: String,
+        user_id: String,
+        to: String,
+        #[serde(default)]
+        names: Vec<String>,
     },
     // Two people changed the same lines of a file (or, resolved, it's been
     // sorted out). `user_id` holds both versions; `with` wrote the other.
@@ -1979,6 +2085,28 @@ pub struct BlueprintPanel {
     // person's code calls, until handled or dismissed.
     breaking_changes: Vec<BreakingChange>,
     next_breaking_change_id: u64,
+    // Impact preview: this person's own changes that break code calling
+    // them, found before (or as) they're sent. `sender` is this person.
+    outgoing_impacts: Vec<BreakingChange>,
+    // Team code memory: every function and type in the project.
+    code_index: team_code::CodeIndex,
+    code_index_read_at: Option<std::time::Instant>,
+    code_index_loading: bool,
+    // Live affected tests: recent runs, the changes waiting to be tested,
+    // and the run in progress (dropping it stops the process).
+    test_runs: Vec<TestRun>,
+    next_test_run_id: u64,
+    pending_tests: Option<PendingTests>,
+    tests_settle_task: Option<Task<()>>,
+    tests_task: Option<Task<()>>,
+    auto_tests: bool,
+    // Intent before edit: teammates' agents' announced changes, holds
+    // teammates asked of this person's agent, and what this person's agent
+    // already announced (path, name, new signature).
+    team_intents: Vec<TeamIntent>,
+    next_intent_id: u64,
+    intent_holds: Vec<IntentHold>,
+    announced_intents: HashSet<(String, String, String)>,
     // Files this user's agent wrote since they were last synced, so a sync
     // is attributed to the agent and the user is reminded to share them.
     agent_written_paths: HashSet<String>,
@@ -2404,6 +2532,20 @@ impl BlueprintPanel {
                 unconfirmed_saves: HashMap::default(),
                 breaking_changes: Vec::new(),
                 next_breaking_change_id: 0,
+                outgoing_impacts: Vec::new(),
+                code_index: team_code::CodeIndex::default(),
+                code_index_read_at: None,
+                code_index_loading: false,
+                test_runs: Vec::new(),
+                next_test_run_id: 0,
+                pending_tests: None,
+                tests_settle_task: None,
+                tests_task: None,
+                auto_tests: true,
+                team_intents: Vec::new(),
+                next_intent_id: 0,
+                intent_holds: Vec::new(),
+                announced_intents: HashSet::default(),
                 agent_written_paths: HashSet::default(),
                 agent_edits_to_save: HashSet::default(),
                 team_changes: Vec::new(),
@@ -2696,6 +2838,7 @@ impl BlueprintPanel {
         self.share_terminal_runs = read(share_terminal_key(user_id)).as_deref() == Some("true");
         self.share_outlines = read(share_outlines_key(user_id)).as_deref() == Some("true");
         self.live_typing = read(live_typing_key(user_id)).as_deref() == Some("true");
+        self.auto_tests = read(auto_tests_key(user_id)).as_deref() != Some("false");
         self.share_mode = read(share_mode_key(user_id)).as_deref().and_then(ShareMode::from_key);
         self.accept_mode = read(accept_mode_key(user_id)).as_deref().and_then(AcceptMode::from_key);
         self.watch_for_saves(cx);
@@ -2861,6 +3004,26 @@ impl BlueprintPanel {
             let breaking = self.breaking_changes_context();
             if !breaking.is_empty() {
                 sections.push(breaking);
+            }
+            let impact = self.outgoing_impact_context();
+            if !impact.is_empty() {
+                sections.push(impact);
+            }
+        }
+        let holds = self.intent_holds_context();
+        if !holds.is_empty() {
+            sections.push(holds);
+        }
+        if self.brief_on("intents") {
+            let intents = self.team_intents_context(&new_mark);
+            if !intents.is_empty() {
+                sections.push(intents);
+            }
+        }
+        if self.brief_on("tests") {
+            let tests = self.test_runs_context();
+            if !tests.is_empty() {
+                sections.push(tests);
             }
         }
         // The other AI on this machine.
@@ -3393,7 +3556,8 @@ impl BlueprintPanel {
                             panel.share_files_from_disk(paths, true, cx);
                         } else {
                             // Nothing sends these on its own; show that
-                            // they're waiting.
+                            // they're waiting, and what they'd break.
+                            panel.preview_saved_files(paths.clone(), cx);
                             panel.mark_saved_files(paths, cx);
                         }
                     })
@@ -5334,6 +5498,14 @@ impl BlueprintPanel {
         self.ai_replies_pending += 1;
         cx.notify();
 
+        // Code already in the project that may do part of this: found in the
+        // local index, so it costs nothing to look up.
+        let code_section = if matches!(mode, ChatMode::Agent | ChatMode::Plan) {
+            self.refresh_code_index(cx);
+            self.code_index_section(&prompt)
+        } else {
+            String::new()
+        };
         let memory_lookup = match (&self.auth, self.current_session_id.clone(), self.connection) {
             (AuthState::LoggedIn { token, .. }, Some(session_id), ConnectionState::Connected) if self.brief_on("memory") => {
                 Some((token.clone(), session_id.to_string()))
@@ -5375,7 +5547,7 @@ impl BlueprintPanel {
                 };
                 user_content.push(MessageContent::Text(format!(
                     "{file_context}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
-                     Project:\n{project_overview}{session_section}{memory_section}"
+                     Project:\n{project_overview}{session_section}{memory_section}{code_section}"
                 )));
 
                 let mut messages = vec![
@@ -5527,7 +5699,12 @@ impl BlueprintPanel {
                         } else {
                             None
                         };
-                        let result = if let Some(result) = written_in_editor {
+                        let result = if tool_use.name.as_ref() == "find_code" {
+                            this.update(cx, |panel, cx| panel.find_code_tool(&input, cx))?
+                        } else if EDITOR_TOOLS.contains(&tool_use.name.as_ref()) {
+                            let name = tool_use.name.to_string();
+                            this.update_in(cx, |panel, window, cx| panel.editor_tool(&name, &input, window, cx))?.await
+                        } else if let Some(result) = written_in_editor {
                             result
                         } else if approved {
                             // Reads and commands go to disk; edits made in open
@@ -5578,7 +5755,8 @@ impl BlueprintPanel {
                                 },
                                 cx,
                             );
-                            if let Some((path, _)) = &result.written_file {
+                            if let Some((path, content)) = &result.written_file {
+                                panel.agent_changed_file(path, content, cx);
                                 panel.note_agent_wrote(path.clone(), cx);
                                 panel.agent_edits_to_save.insert(path.clone());
                                 written_this_run.push(path.clone());
@@ -6032,6 +6210,16 @@ impl BlueprintPanel {
         {
             return;
         }
+        // A teammate asked this person's AI to hold this change: it only goes
+        // out when they sync it themselves.
+        if automatic && let Some(hold) = self.intent_holds.iter().find(|hold| hold.path == path) {
+            let who = self.display_name(&hold.user_id);
+            self.note_held_back(&path, format!("{who} asked to hold this change. Sync it yourself when it's ready."), cx);
+            return;
+        }
+        if !automatic {
+            self.intent_holds.retain(|hold| hold.path != path);
+        }
         self.held_back.remove(&path);
         self.clear_unsynced_prompt(&path, cx);
         // Either this panel's agent or the Agent panel's wrote it.
@@ -6052,6 +6240,9 @@ impl BlueprintPanel {
             }
             return;
         }
+        // Checked against what the team had, before the new version goes out.
+        self.note_local_save(&path, &content, previous.clone(), origin.clone(), cx);
+        self.announced_intents.retain(|(announced, _, _)| *announced != path);
         let me = self.local_sender_id();
         self.set_file_sync(&path, FileSyncState::InSync, Some(me), cx);
         self.sent_outlines.remove(&path);
@@ -6334,8 +6525,17 @@ impl BlueprintPanel {
                 // What the file was before this change, as the team had it
                 // (or this person's copy, if the team never had it).
                 let before = last_team_version.clone().or_else(|| previous.clone());
-                if let Some(before) = before {
-                    panel.check_breaking_changes(sender.clone(), origin.clone(), path.clone(), &before, &content, cx);
+                if let Some(before) = &before {
+                    panel.check_breaking_changes(sender.clone(), origin.clone(), path.clone(), before, &content, cx);
+                }
+                // The announced change arrived: the radar takes it from here.
+                panel.team_intents.retain(|intent| !(intent.path == path && intent.user_id == sender));
+                if !keeps_local {
+                    panel.code_index.update(&path, &lands);
+                    panel.recheck_calls_in(&path, &lands, cx);
+                    if let Some(before) = before.clone() {
+                        panel.queue_affected_tests(sender.clone(), origin.clone(), path.clone(), before, content.clone(), cx);
+                    }
                 }
                 let (added, removed) =
                     line_change_counts(previous.as_deref().unwrap_or_default(), &content);
@@ -6739,53 +6939,17 @@ impl BlueprintPanel {
         if changes.is_empty() {
             return;
         }
-        let module = breaking_changes::module_name(&path);
-        let types = breaking_changes::type_names(before);
         let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
-        let found = self.workspace.read_with(cx, |workspace, cx| {
-            let project = workspace.project().read(cx);
-            let worktree = project.visible_worktrees(cx).next()?;
-            let root = worktree.read(cx).abs_path().to_path_buf();
-            let paths: Vec<String> = worktree
-                .read(cx)
-                .snapshot()
-                .files(false, 0)
-                .filter(|entry| entry.size <= RADAR_MAX_FILE_BYTES)
-                .map(|entry| entry.path.as_unix_str().to_string())
-                .filter(|candidate| {
-                    *candidate != path
-                        && !candidate.starts_with(".i-ide/")
-                        && candidate
-                            .rsplit('.')
-                            .next()
-                            .is_some_and(|extension| breaking_changes::SOURCE_EXTENSIONS.contains(&extension))
-                })
-                .take(RADAR_MAX_FILES)
-                .collect();
-            Some((workspace.app_state().fs.clone(), root, paths))
-        });
-        let Ok(Some((fs, root, paths))) = found else {
+        let before = before.to_string();
+        let excluded = path.clone();
+        let Some(sources) =
+            self.load_project_sources(move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
+        else {
             return;
         };
-        // Open editors may hold edits that aren't saved yet: read those.
-        let open_texts: HashMap<String, String> = paths
-            .iter()
-            .filter_map(|candidate| Some((candidate.clone(), self.open_editor_for(candidate, cx)?.read(cx).text(cx))))
-            .collect();
         cx.spawn(async move |this, cx| {
-            let mut calls: Vec<breaking_changes::CallSite> = Vec::new();
-            for candidate in paths {
-                let content = match open_texts.get(&candidate) {
-                    Some(text) => text.clone(),
-                    None => match fs.load(&root.join(&candidate)).await {
-                        Ok(content) => content,
-                        Err(_) => continue,
-                    },
-                };
-                if breaking_changes::refers_to(&content, module.as_deref(), &types) {
-                    calls.extend(breaking_changes::find_calls(&candidate, &content, &names));
-                }
-            }
+            let files = sources.await;
+            let calls = calls_to_changes(&files, &path, &before, &names);
             this.update(cx, |panel, cx| panel.note_breaking_changes(sender, origin, path, changes, calls, cx))
         })
         .detach_and_log_err(cx);
@@ -6803,11 +6967,7 @@ impl BlueprintPanel {
         let mut noted = 0;
         let mut places = 0;
         for change in changes {
-            let calls: Vec<breaking_changes::CallSite> = calls
-                .iter()
-                .filter(|call| breaking_changes::find_calls(&call.path, &call.text, std::slice::from_ref(&change.name)).len() == 1)
-                .cloned()
-                .collect();
+            let calls = calls_for(&change.name, &calls);
             if calls.is_empty() {
                 continue;
             }
@@ -6878,6 +7038,1050 @@ impl BlueprintPanel {
             cx,
         );
         self.dismiss_breaking_change(id, cx);
+    }
+
+    /// Reads this person's project files that pass `keep`: an open editor's
+    /// text when it has one (it may hold unsaved edits), otherwise disk.
+    fn load_project_sources(
+        &self,
+        keep: impl Fn(&str) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Vec<(String, String)>>> {
+        let (fs, root, paths) = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                let project = workspace.project().read(cx);
+                let worktree = project.visible_worktrees(cx).next()?;
+                let root = worktree.read(cx).abs_path().to_path_buf();
+                let paths: Vec<String> = worktree
+                    .read(cx)
+                    .snapshot()
+                    .files(false, 0)
+                    .filter(|entry| entry.size <= RADAR_MAX_FILE_BYTES)
+                    .map(|entry| entry.path.as_unix_str().to_string())
+                    .filter(|candidate| keep(candidate))
+                    .take(RADAR_MAX_FILES)
+                    .collect();
+                Some((workspace.app_state().fs.clone(), root, paths))
+            })
+            .ok()??;
+        let mut open_texts: HashMap<String, String> = paths
+            .iter()
+            .filter_map(|candidate| Some((candidate.clone(), self.open_editor_for(candidate, cx)?.read(cx).text(cx))))
+            .collect();
+        Some(cx.background_spawn(async move {
+            let mut files = Vec::with_capacity(paths.len());
+            for candidate in paths {
+                let content = match open_texts.remove(&candidate) {
+                    Some(text) => text,
+                    None => match fs.load(&root.join(&candidate)).await {
+                        Ok(content) => content,
+                        Err(_) => continue,
+                    },
+                };
+                files.push((candidate, content));
+            }
+            files
+        }))
+    }
+
+    // ---- Editor use -------------------------------------------------------
+
+    /// The editor-use tools: the AI drives the editor's language
+    /// intelligence (references, definitions, renames, diagnostics) and shows
+    /// code to its user, instead of guessing from text. Falls back to a text
+    /// search where a file has no language server.
+    fn editor_tool(
+        &mut self,
+        name: &str,
+        input: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<AgentToolResult> {
+        let failure = |text: String| Task::ready(AgentToolResult::failure(text.clone(), text));
+        let Some(workspace) = self.workspace.upgrade() else {
+            return failure("No project is open.".into());
+        };
+        let Some((_, root)) = self.project_root(cx) else {
+            return failure("No project folder is open.".into());
+        };
+        let project = workspace.read(cx).project().clone();
+        let path = input["path"].as_str().unwrap_or_default().trim().trim_start_matches("./").to_string();
+        let symbol = input["symbol"].as_str().unwrap_or_default().trim().to_string();
+        let line = input["line"].as_u64().map(|line| line.max(1) as u32);
+
+        if name == "get_diagnostics" && path.is_empty() {
+            let mut files: Vec<(String, usize, usize)> = Vec::new();
+            for (project_path, _, summary) in project.read(cx).diagnostic_summaries(false, cx) {
+                let file = project_path.path.as_unix_str().to_string();
+                match files.iter_mut().find(|(known, _, _)| *known == file) {
+                    Some(entry) => {
+                        entry.1 += summary.error_count;
+                        entry.2 += summary.warning_count;
+                    }
+                    None => files.push((file, summary.error_count, summary.warning_count)),
+                }
+            }
+            files.retain(|(_, errors, warnings)| errors + warnings > 0);
+            files.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+            let text = if files.is_empty() {
+                "No errors or warnings in files the language servers have checked.".to_string()
+            } else {
+                format!(
+                    "Files with problems (errors, warnings):\n{}",
+                    files.iter().take(40).map(|(file, errors, warnings)| format!("- {file}: {errors}, {warnings}")).collect::<Vec<_>>().join("\n")
+                )
+            };
+            return Task::ready(AgentToolResult::success(text, "checked the project's diagnostics".into()));
+        }
+        if path.is_empty() {
+            return failure("Give the file's path.".into());
+        }
+        let Some(project_path) = project.read(cx).find_project_path(root.join(&path), cx) else {
+            return failure(format!("{path} isn't in the project."));
+        };
+
+        if name == "show_code" {
+            let open = workspace.update(cx, |workspace, cx| workspace.open_path(project_path, None, false, window, cx));
+            let row = line.unwrap_or(1) - 1;
+            let rows = input["lines"].as_u64().unwrap_or(1).clamp(1, 80) as u32;
+            return cx.spawn_in(window, async move |_, cx| {
+                let shown: anyhow::Result<()> = async {
+                    let item = open.await?;
+                    if let Some(editor) = item.downcast::<Editor>() {
+                        editor.update_in(cx, |editor, window, cx| {
+                            editor.go_to_singleton_buffer_range(
+                                text::Point::new(row, 0)..text::Point::new(row + rows - 1, u32::MAX / 2),
+                                window,
+                                cx,
+                            )
+                        })?;
+                    }
+                    Ok(())
+                }
+                .await;
+                match shown {
+                    Ok(()) => AgentToolResult::success(
+                        format!("Showing {path} at line {} to your user.", row + 1),
+                        format!("showed {path}:{}", row + 1),
+                    ),
+                    Err(error) => AgentToolResult::failure(format!("Couldn't open {path}: {error}"), format!("couldn't open {path}")),
+                }
+            });
+        }
+
+        if symbol.is_empty() {
+            return failure("Give the symbol's name.".into());
+        }
+        let new_name = input["new_name"].as_str().unwrap_or_default().trim().to_string();
+        if name == "rename_symbol" && new_name.is_empty() {
+            return failure("Give the new name.".into());
+        }
+        let open = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
+        let name = name.to_string();
+        cx.spawn(async move |this, cx| {
+            let result: anyhow::Result<AgentToolResult> = async {
+                let buffer = open.await?;
+                // Keeps the language server attached to this file while asked.
+                let _attached = project.update(cx, |project, cx| project.register_buffer_with_language_servers(&buffer, cx));
+                let content = buffer.read_with(cx, |buffer, _| buffer.text());
+                let Some(point) = symbol_position(&content, &symbol, line) else {
+                    return Ok(AgentToolResult::failure(
+                        format!("`{symbol}` isn't in {path}."),
+                        format!("`{symbol}` not in {path}"),
+                    ));
+                };
+                // A language server that's just starting answers nothing at
+                // first: ask again a few times before falling back.
+                let pause = std::time::Duration::from_millis(1200);
+                match name.as_str() {
+                    "find_references" => {
+                        let mut found = None;
+                        for _ in 0..3 {
+                            let request = project.update(cx, |project, cx| project.references(&buffer, point, cx));
+                            if let Ok(Some(locations)) = request.await
+                                && !locations.is_empty()
+                            {
+                                found = Some(locations);
+                                break;
+                            }
+                            cx.background_executor().timer(pause).await;
+                        }
+                        let lines = match found {
+                            Some(locations) => cx.update(|cx| {
+                                locations.iter().take(60).map(|location| describe_location(location, cx)).collect::<Vec<_>>()
+                            }),
+                            None => {
+                                let sources = this.update(cx, |panel, cx| panel.load_project_sources(team_code::is_source_path, cx))?;
+                                let files = match sources {
+                                    Some(sources) => sources.await,
+                                    None => Vec::new(),
+                                };
+                                let mut lines: Vec<String> = files
+                                    .iter()
+                                    .flat_map(|(file, content)| breaking_changes::find_calls(file, content, std::slice::from_ref(&symbol)))
+                                    .take(60)
+                                    .map(|call| format!("- {}:{}: {}", call.path, call.line, call.text))
+                                    .collect();
+                                if !lines.is_empty() {
+                                    lines.insert(0, "(No language server answered for this file, so these are calls found by text search.)".into());
+                                }
+                                lines
+                            }
+                        };
+                        let count = lines.len();
+                        Ok(if lines.is_empty() {
+                            AgentToolResult::success(format!("No references to `{symbol}` found."), format!("no references to {symbol}"))
+                        } else {
+                            AgentToolResult::success(
+                                format!("References to `{symbol}`:\n{}", lines.join("\n")),
+                                format!("found {count} references to {symbol}"),
+                            )
+                        })
+                    }
+                    "go_to_definition" => {
+                        let mut found = None;
+                        for _ in 0..3 {
+                            let request = project.update(cx, |project, cx| project.definitions(&buffer, point, cx));
+                            if let Ok(Some(links)) = request.await
+                                && !links.is_empty()
+                            {
+                                found = Some(links);
+                                break;
+                            }
+                            cx.background_executor().timer(pause).await;
+                        }
+                        let text = match found {
+                            Some(links) => cx.update(|cx| {
+                                links
+                                    .iter()
+                                    .take(5)
+                                    .map(|link| {
+                                        let target = &link.target;
+                                        let snapshot = target.buffer.read(cx).snapshot();
+                                        let start = text::ToPoint::to_point(&target.range.start, &snapshot).row;
+                                        let lines: Vec<String> = snapshot
+                                            .text()
+                                            .lines()
+                                            .skip(start as usize)
+                                            .take(14)
+                                            .map(str::to_string)
+                                            .collect();
+                                        format!("{}\n```\n{}\n```", describe_location(target, cx), lines.join("\n"))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n")
+                            }),
+                            None => this.update(cx, |panel, _| {
+                                let hits: Vec<String> = panel
+                                    .code_index
+                                    .search(&symbol, 20)
+                                    .into_iter()
+                                    .filter(|hit| hit.symbol.name == symbol)
+                                    .map(|hit| format!("- {}:{} `{}`", hit.path, hit.symbol.line, hit.symbol.signature))
+                                    .collect();
+                                if hits.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("(No language server answered, so from the code index:)\n{}", hits.join("\n"))
+                                }
+                            })?,
+                        };
+                        Ok(if text.is_empty() {
+                            AgentToolResult::success(format!("No definition of `{symbol}` found."), format!("no definition of {symbol}"))
+                        } else {
+                            AgentToolResult::success(format!("Definition of `{symbol}`:\n{text}"), format!("went to {symbol}'s definition"))
+                        })
+                    }
+                    "rename_symbol" => {
+                        let request = project.update(cx, |project, cx| {
+                            project.perform_rename(buffer.clone(), point, new_name.clone(), None, cx)
+                        });
+                        let transaction = match request.await {
+                            Ok(transaction) if !transaction.0.is_empty() => transaction,
+                            _ => {
+                                return Ok(AgentToolResult::failure(
+                                    format!(
+                                        "No language server could rename `{symbol}` here. Use find_references for the places and edit_file on each."
+                                    ),
+                                    format!("couldn't rename {symbol}"),
+                                ));
+                            }
+                        };
+                        let mut changed: Vec<(String, String)> = Vec::new();
+                        for buffer in transaction.0.keys() {
+                            project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx)).await.ok();
+                            let (file, content) = buffer.read_with(cx, |buffer, _| {
+                                (buffer.file().map(|file| file.path().as_unix_str().to_string()), buffer.text())
+                            });
+                            if let Some(file) = file {
+                                changed.push((file, content));
+                            }
+                        }
+                        let paths: Vec<String> = changed.iter().map(|(file, _)| file.clone()).collect();
+                        this.update(cx, |panel, cx| {
+                            for (file, content) in &changed {
+                                panel.agent_changed_file(file, content, cx);
+                                panel.note_agent_wrote(file.clone(), cx);
+                            }
+                            panel.remind_to_sync(paths.clone(), cx);
+                        })?;
+                        Ok(AgentToolResult::success(
+                            format!("Renamed `{symbol}` to `{new_name}` in {} file(s): {}", paths.len(), paths.join(", ")),
+                            format!("renamed {symbol} → {new_name} in {} files", paths.len()),
+                        ))
+                    }
+                    _ => {
+                        // get_diagnostics for one file: give a fresh server a
+                        // moment to check it.
+                        let count = |cx: &mut gpui::AsyncApp| -> usize {
+                            buffer.read_with(cx, |buffer, _| {
+                                let snapshot = buffer.snapshot();
+                                snapshot.diagnostics_in_range::<_, text::Point>(0..snapshot.len(), false).count()
+                            })
+                        };
+                        if count(cx) == 0 {
+                            cx.background_executor().timer(pause).await;
+                        }
+                        let lines = buffer.read_with(cx, |buffer, _| {
+                            let snapshot = buffer.snapshot();
+                            snapshot
+                                .diagnostics_in_range::<_, text::Point>(0..snapshot.len(), false)
+                                .filter(|entry| entry.diagnostic.severity <= language::DiagnosticSeverity::WARNING)
+                                .take(40)
+                                .map(|entry| {
+                                    let kind = if entry.diagnostic.severity == language::DiagnosticSeverity::ERROR { "error" } else { "warning" };
+                                    format!("- line {}: {kind}: {}", entry.range.start.row + 1, truncate_for_prompt(entry.diagnostic.message.as_str(), 200))
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        Ok(if lines.is_empty() {
+                            AgentToolResult::success(format!("No errors or warnings in {path}."), format!("{path}: no problems"))
+                        } else {
+                            let count = lines.len();
+                            AgentToolResult::success(format!("Problems in {path}:\n{}", lines.join("\n")), format!("{path}: {count} problems"))
+                        })
+                    }
+                }
+            }
+            .await;
+            result.unwrap_or_else(|error| AgentToolResult::failure(format!("Error: {error}"), "editor tool failed".into()))
+        })
+    }
+
+    // ---- Team code memory -------------------------------------------------
+
+    /// Reads every source file into the code index again, unless it was read
+    /// recently: saves and arrivals keep it current in between.
+    fn refresh_code_index(&mut self, cx: &mut Context<Self>) {
+        if self.code_index_loading || self.code_index_read_at.is_some_and(|at| at.elapsed() < CODE_INDEX_STALE) {
+            return;
+        }
+        let Some(sources) = self.load_project_sources(team_code::is_source_path, cx) else {
+            return;
+        };
+        self.code_index_loading = true;
+        cx.spawn(async move |this, cx| {
+            let files = sources.await;
+            this.update(cx, |panel, _| {
+                panel.code_index.replace(files);
+                panel.code_index_read_at = Some(std::time::Instant::now());
+                panel.code_index_loading = false;
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// " (Bob, Alice's agent)": who changed `path` this session, besides
+    /// this person.
+    fn code_owner(&self, path: &str) -> String {
+        let Some(change) = self.session_changes.iter().find(|change| change.path == path) else {
+            return String::new();
+        };
+        let mut names: Vec<String> = Vec::new();
+        for author in &change.authors {
+            if self.is_own_sender(&author.user_id) && author.origin != ORIGIN_AGENT {
+                continue;
+            }
+            let name = self.author_label(&author.user_id, Some(author.origin.as_str()));
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) }
+    }
+
+    /// The project's definitions that best match `query`, with their score:
+    /// the code index, plus signatures of teammates' unsent work.
+    fn code_search(&self, query: &str, limit: usize) -> Vec<(u32, String)> {
+        let wanted = team_code::query_words(query);
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<(u32, String)> = self
+            .code_index
+            .search(query, limit)
+            .into_iter()
+            .map(|hit| {
+                (hit.score, format!("- {}:{} `{}`{}", hit.path, hit.symbol.line, hit.symbol.signature, self.code_owner(&hit.path)))
+            })
+            .collect();
+        for (path, preview) in &self.unsent_outlines {
+            for line in &preview.outline {
+                let score = team_code::score(&wanted, line, line, path);
+                if score > 0 {
+                    found.push((
+                        score,
+                        format!("- {path} `{line}` ({}, saved but not sent yet: call it as written)", self.display_name(&preview.user_id)),
+                    ));
+                }
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.truncate(limit);
+        found
+    }
+
+    /// For the start of an AI request: code that may already do part of
+    /// what was asked. Only strong matches, so it's short or absent.
+    fn code_index_section(&self, prompt: &str) -> String {
+        let hits: Vec<String> = self.code_search(prompt, 6).into_iter().filter(|(score, _)| *score >= 4).map(|(_, line)| line).collect();
+        if hits.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\nCode already in the project that may do part of this. Reuse or extend it rather than writing a second copy \
+             (find_code searches for more):\n{}",
+            hits.join("\n")
+        )
+    }
+
+    fn find_code_tool(&mut self, input: &serde_json::Value, cx: &mut Context<Self>) -> AgentToolResult {
+        self.refresh_code_index(cx);
+        let query = input["query"].as_str().unwrap_or_default().trim().to_string();
+        let hits = self.code_search(&query, 15);
+        let short: String = query.chars().take(60).collect();
+        if hits.is_empty() {
+            return AgentToolResult::success(
+                format!(
+                    "Nothing in the project matches \"{query}\" ({} definitions searched). It probably doesn't exist yet.",
+                    self.code_index.len()
+                ),
+                format!("searched code for \"{short}\": nothing"),
+            );
+        }
+        let count = hits.len();
+        AgentToolResult::success(
+            format!(
+                "Definitions matching \"{query}\", best first:\n{}",
+                hits.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n")
+            ),
+            format!("searched code for \"{short}\": {count} found"),
+        )
+    }
+
+    // ---- Impact preview ---------------------------------------------------
+
+    /// This person saved (or is sending) `path`: keep the code index current,
+    /// clear warnings whose calls this save fixed, and check whether the
+    /// change breaks code that calls it.
+    fn note_local_save(
+        &mut self,
+        path: &str,
+        content: &Arc<str>,
+        team_version: Option<Arc<str>>,
+        origin: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !team_code::is_source_path(path) {
+            return;
+        }
+        self.code_index.update(path, content);
+        self.recheck_calls_in(path, content, cx);
+        if let Some(before) = team_version
+            && before.as_ref() != content.as_ref()
+        {
+            self.preview_impact(path.to_string(), before, content.clone(), origin, cx);
+        }
+    }
+
+    /// Drops call sites in `path` that its new `content` no longer has, and
+    /// warnings left with none: fixing the calls clears the card.
+    fn recheck_calls_in(&mut self, path: &str, content: &str, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for list in [&mut self.breaking_changes, &mut self.outgoing_impacts] {
+            for known in list.iter_mut() {
+                let before = known.calls.len();
+                if known.calls.iter().any(|call| call.path == path) {
+                    let still = breaking_changes::find_calls(path, content, std::slice::from_ref(&known.change.name));
+                    // A call that still passes the old arguments can't be told
+                    // from a fixed one by name alone, so only a removed call
+                    // (or a removed function's last caller) clears.
+                    known.calls.retain(|call| call.path != path || still.iter().any(|now| now.text == call.text));
+                }
+                changed |= known.calls.len() != before;
+            }
+            list.retain(|known| !known.calls.is_empty());
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// The impact preview: does this person's change to `path` break code
+    /// that calls it? Their own copy holds the team's synced code, so it's
+    /// checked here, before (or as) the change goes out.
+    fn preview_impact(&mut self, path: String, before: Arc<str>, after: Arc<str>, origin: Option<String>, cx: &mut Context<Self>) {
+        let changes = breaking_changes::changed_signatures(&before, &after);
+        let changed: HashSet<String> = changes.iter().map(|change| change.name.clone()).collect();
+        let had = self.outgoing_impacts.len();
+        self.outgoing_impacts.retain(|known| known.path != path || changed.contains(&known.change.name));
+        if self.outgoing_impacts.len() != had {
+            cx.notify();
+        }
+        if changes.is_empty() {
+            return;
+        }
+        let names: Vec<String> = changed.into_iter().collect();
+        let excluded = path.clone();
+        let Some(sources) =
+            self.load_project_sources(move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let files = sources.await;
+            let calls = calls_to_changes(&files, &path, &before, &names);
+            this.update(cx, |panel, cx| panel.note_outgoing_impact(path, origin, changes, calls, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn note_outgoing_impact(
+        &mut self,
+        path: String,
+        origin: Option<String>,
+        changes: Vec<breaking_changes::SignatureChange>,
+        calls: Vec<breaking_changes::CallSite>,
+        cx: &mut Context<Self>,
+    ) {
+        let me = self.local_sender_id();
+        let mut fresh = Vec::new();
+        for change in changes {
+            let calls = calls_for(&change.name, &calls);
+            let known_before = self
+                .outgoing_impacts
+                .iter()
+                .any(|known| known.path == path && known.change.name == change.name && known.change.new == change.new);
+            self.outgoing_impacts.retain(|known| !(known.path == path && known.change.name == change.name));
+            if calls.is_empty() {
+                continue;
+            }
+            if !known_before {
+                fresh.push((change.name.clone(), calls.len()));
+            }
+            self.next_breaking_change_id += 1;
+            self.outgoing_impacts.push(BreakingChange {
+                id: self.next_breaking_change_id,
+                sender: me.clone(),
+                origin: origin.clone(),
+                path: path.clone(),
+                change,
+                calls,
+            });
+        }
+        if let Some((name, places)) = fresh.first() {
+            let who = if origin.as_deref() == Some(ORIGIN_AGENT) { "Your AI's change" } else { "Your change" };
+            self.show_toast(
+                NoticeTone::NeedsYou,
+                format!(
+                    "{who} to {name}() in {path} breaks {places} call{} elsewhere. See Team activity.",
+                    if *places == 1 { "" } else { "s" }
+                )
+                .into(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Files saved with sync on Manual (nothing sent yet): preview their
+    /// impact from disk.
+    fn preview_saved_files(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let paths: Vec<String> = paths.into_iter().filter(|path| team_code::is_source_path(path)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut loaded = Vec::new();
+            for path in paths {
+                if let Ok(content) = fs.load(&root.join(&path)).await {
+                    loaded.push((path, content));
+                }
+            }
+            this.update(cx, |panel, cx| {
+                for (path, content) in loaded {
+                    let team_version = panel.team_versions.get(&path).cloned();
+                    panel.note_local_save(&path, &content.into(), team_version, None, cx);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn dismiss_outgoing_impact(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.outgoing_impacts.retain(|known| known.id != id);
+        cx.notify();
+    }
+
+    fn ask_ai_to_fix_outgoing_impact(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(known) = self.outgoing_impacts.iter().find(|known| known.id == id).cloned() else {
+            return;
+        };
+        let places = known
+            .calls
+            .iter()
+            .map(|call| format!("- {}:{}{}: {}", call.path, call.line, self.code_owner(&call.path), call.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let what = match &known.change.new {
+            Some(new) => format!("I changed `{}` in {}: it was `{}` and is now `{new}`", known.change.name, known.path, known.change.old),
+            None => format!("I removed `{}` from {} (it was `{}`)", known.change.name, known.path, known.change.old),
+        };
+        self.set_compose_mode(Some(ChatMode::Agent), window, cx);
+        self.show_toast(NoticeTone::Progress, format!("Asking your AI to update the calls to {}…", known.change.name).into(), cx);
+        self.ask_ai(
+            format!(
+                "{what}. Code still calls the old version here:\n{places}\nUpdate each call so it works with the new version. \
+                 Some of these files are teammates' (named in brackets): change only the calls, nothing else. \
+                 Run the tests afterwards if there are any."
+            ),
+            window,
+            cx,
+        );
+        self.dismiss_outgoing_impact(id, cx);
+    }
+
+    /// For this person's AIs: their own change breaks code that calls it.
+    fn outgoing_impact_context(&self) -> String {
+        if self.outgoing_impacts.is_empty() {
+            return String::new();
+        }
+        let lines: Vec<String> = self
+            .outgoing_impacts
+            .iter()
+            .map(|known| {
+                let what = match &known.change.new {
+                    Some(new) => format!("`{}` became `{new}`", known.change.old),
+                    None => format!("`{}` was removed", known.change.old),
+                };
+                format!("- In {}, {what}; still called at {}", known.path, breaking_changes::describe_calls(&known.calls, 8))
+            })
+            .collect();
+        format!(
+            "Your user's own change breaks code that calls it. Update those calls in the same piece of work unless your \
+             user says otherwise (in teammates' files, change only the calls):\n{}",
+            lines.join("\n")
+        )
+    }
+
+    // ---- Intent before edit -----------------------------------------------
+
+    /// This person's AI just wrote `path`: keep the index current, tell the
+    /// team about functions it's changing (before the file is synced), and
+    /// check what the change would break.
+    fn agent_changed_file(&mut self, path: &str, content: &str, cx: &mut Context<Self>) {
+        if !team_code::is_source_path(path) {
+            return;
+        }
+        let content: Arc<str> = content.into();
+        let team_version = self.team_versions.get(path).cloned();
+        if self.connection == ConnectionState::Connected
+            && let Some(before) = &team_version
+        {
+            let fresh: Vec<WireIntentChange> = breaking_changes::changed_signatures(before, &content)
+                .into_iter()
+                .filter(|change| {
+                    self.announced_intents.insert((path.to_string(), change.name.clone(), change.new.clone().unwrap_or_default()))
+                })
+                .map(|change| WireIntentChange { name: change.name, old: change.old, new: change.new })
+                .collect();
+            if !fresh.is_empty() {
+                self.send_wire_message(
+                    BlueprintMessage::AgentIntent { path: path.to_string(), agent: I_MODE_AGENT.to_string(), changes: fresh },
+                    cx,
+                );
+            }
+        }
+        self.note_local_save(path, &content, team_version, Some(ORIGIN_AGENT.to_string()), cx);
+    }
+
+    fn receive_intent(&mut self, user_id: String, _agent: String, path: String, changes: Vec<WireIntentChange>, cx: &mut Context<Self>) {
+        self.team_intents.retain(|intent| intent.at.elapsed() < INTENT_KEEP);
+        let changes: Vec<breaking_changes::SignatureChange> = changes
+            .into_iter()
+            .take(12)
+            .map(|change| breaking_changes::SignatureChange {
+                name: truncate_for_prompt(&change.name, 100),
+                old: truncate_for_prompt(&change.old, 300),
+                new: change.new.map(|new| truncate_for_prompt(&new, 300)),
+            })
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        self.step_seq += 1;
+        let seq = self.step_seq;
+        let id = match self.team_intents.iter_mut().find(|intent| intent.user_id == user_id && intent.path == path) {
+            Some(intent) => {
+                for change in &changes {
+                    intent.changes.retain(|known| known.name != change.name);
+                }
+                intent.changes.extend(changes.iter().cloned());
+                intent.at = std::time::Instant::now();
+                intent.seq = seq;
+                intent.id
+            }
+            None => {
+                self.next_intent_id += 1;
+                self.team_intents.push(TeamIntent {
+                    id: self.next_intent_id,
+                    user_id,
+                    path: path.clone(),
+                    changes: changes.clone(),
+                    calls: Vec::new(),
+                    at: std::time::Instant::now(),
+                    held: false,
+                    seq,
+                });
+                self.next_intent_id
+            }
+        };
+        cx.notify();
+        // Does this person's code call what's changing?
+        let Some(before) = self.team_versions.get(&path).cloned() else {
+            return;
+        };
+        let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
+        let excluded = path.clone();
+        let Some(sources) =
+            self.load_project_sources(move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let files = sources.await;
+            let calls = calls_to_changes(&files, &path, &before, &names);
+            this.update(cx, |panel, cx| panel.note_intent_calls(id, calls, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn note_intent_calls(&mut self, id: u64, calls: Vec<breaking_changes::CallSite>, cx: &mut Context<Self>) {
+        let Some(intent) = self.team_intents.iter_mut().find(|intent| intent.id == id) else {
+            return;
+        };
+        let had = intent.calls.len();
+        for call in calls {
+            if !intent.calls.contains(&call) {
+                intent.calls.push(call);
+            }
+        }
+        if intent.calls.len() > had {
+            let (user_id, name, path, places) = (
+                intent.user_id.clone(),
+                intent.changes.first().map(|change| change.name.clone()).unwrap_or_default(),
+                intent.path.clone(),
+                intent.calls.len(),
+            );
+            let who = self.author_label(&user_id, Some(ORIGIN_AGENT));
+            self.show_toast(
+                NoticeTone::NeedsYou,
+                format!(
+                    "{who} is about to change {name}() in {path}, which your code calls ({places} place{}). Hold on, or let it through, in Team activity.",
+                    if places == 1 { "" } else { "s" }
+                )
+                .into(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn hold_intent(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(intent) = self.team_intents.iter_mut().find(|intent| intent.id == id) else {
+            return;
+        };
+        intent.held = true;
+        let (to, path) = (intent.user_id.clone(), intent.path.clone());
+        let names: Vec<String> = intent.changes.iter().map(|change| change.name.clone()).collect();
+        let who = self.author_label(&to, Some(ORIGIN_AGENT));
+        self.send_wire_message(BlueprintMessage::IntentHold { to, path: path.clone(), names }, cx);
+        self.show_toast(NoticeTone::Info, format!("Asked {who} to hold its change to {path}.").into(), cx);
+        cx.notify();
+    }
+
+    fn dismiss_intent(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.team_intents.retain(|intent| intent.id != id);
+        cx.notify();
+    }
+
+    fn receive_intent_hold(&mut self, user_id: String, path: String, names: Vec<String>, cx: &mut Context<Self>) {
+        let names: Vec<String> = names.iter().take(12).map(|name| truncate_for_prompt(name, 100)).collect();
+        self.intent_holds.retain(|hold| !(hold.path == path && hold.user_id == user_id));
+        let who = self.display_name(&user_id);
+        let what = if names.is_empty() { path.clone() } else { format!("{}() in {path}", names.join("(), ")) };
+        self.intent_holds.push(IntentHold { user_id, path, names });
+        self.show_toast(
+            NoticeTone::NeedsYou,
+            format!("{who} asked your AI to hold its change to {what}. It won't sync until you sync it yourself.").into(),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn dismiss_intent_hold(&mut self, path: String, cx: &mut Context<Self>) {
+        self.intent_holds.retain(|hold| hold.path != path);
+        cx.notify();
+    }
+
+    fn team_intents_context(&self, new_mark: &dyn Fn(u64) -> &'static str) -> String {
+        let lines: Vec<String> = self
+            .team_intents
+            .iter()
+            .filter(|intent| intent.at.elapsed() < INTENT_KEEP)
+            .flat_map(|intent| {
+                let who = self.author_label(&intent.user_id, Some(ORIGIN_AGENT));
+                let calls = if intent.calls.is_empty() {
+                    String::new()
+                } else {
+                    format!("; your user's code calls it at {}", breaking_changes::describe_calls(&intent.calls, 6))
+                };
+                intent.changes.iter().map(move |change| {
+                    let what = match &change.new {
+                        Some(new) => format!("`{}` to `{new}`", change.old),
+                        None => format!("removing `{}`", change.old),
+                    };
+                    format!("- {}{who} is changing {what} in {} (not synced yet){calls}", new_mark(intent.seq), intent.path)
+                })
+            })
+            .take(10)
+            .collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+        format!(
+            "Changes teammates' agents announced but haven't synced. Write new code against the new versions, and \
+             expect calls to the old ones to need updating:\n{}",
+            lines.join("\n")
+        )
+    }
+
+    fn intent_holds_context(&self) -> String {
+        if self.intent_holds.is_empty() {
+            return String::new();
+        }
+        let lines: Vec<String> = self
+            .intent_holds
+            .iter()
+            .map(|hold| {
+                let what = if hold.names.is_empty() { "your change".to_string() } else { format!("`{}`", hold.names.join("`, `")) };
+                format!("- {} asked you to hold {what} in {}", self.display_name(&hold.user_id), hold.path)
+            })
+            .collect();
+        format!(
+            "Holds teammates asked for. Stop changing these; where you can, keep the old version working (a default \
+             for a new parameter, say) and tell your user:\n{}",
+            lines.join("\n")
+        )
+    }
+
+    // ---- Live affected tests ----------------------------------------------
+
+    /// A teammate's change landed in this person's copy: queue the tests that
+    /// exercise what it touched. Arrivals close together run together.
+    fn queue_affected_tests(
+        &mut self,
+        sender: String,
+        origin: Option<String>,
+        path: String,
+        before: Arc<str>,
+        after: Arc<str>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.auto_tests || !team_code::is_source_path(&path) {
+            return;
+        }
+        let is_test = team_code::is_test_path(&path);
+        let names = if is_test { Vec::new() } else { team_code::changed_functions(&before, &after) };
+        if names.is_empty() && !is_test {
+            return;
+        }
+        let pending = self.pending_tests.get_or_insert_with(|| PendingTests {
+            sender: sender.clone(),
+            origin: origin.clone(),
+            paths: Vec::new(),
+            names: Vec::new(),
+            modules: Vec::new(),
+            test_files: Vec::new(),
+        });
+        if !pending.paths.contains(&path) {
+            pending.paths.push(path.clone());
+        }
+        if is_test {
+            pending.test_files.push(path.clone());
+        } else {
+            pending.names.extend(names);
+            pending.modules.extend(breaking_changes::module_name(&path));
+        }
+        self.tests_settle_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TESTS_SETTLE).await;
+            this.update(cx, |panel, cx| panel.start_affected_tests(cx)).ok();
+        }));
+    }
+
+    fn start_affected_tests(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_tests.take() else {
+            return;
+        };
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Some(sources) = self.load_project_sources(team_code::is_test_path, cx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let tests = sources.await;
+            let mut files: Vec<String> = pending.test_files.clone();
+            for module in pending.modules.iter().map(Some).chain(std::iter::once(None)) {
+                for file in team_code::affected_tests(&tests, &pending.names, module.map(String::as_str)) {
+                    if !files.contains(&file) {
+                        files.push(file);
+                    }
+                }
+            }
+            if files.is_empty() {
+                return Ok(());
+            }
+            let package_json = std::fs::read_to_string(root.join("package.json")).ok();
+            let Some(command) = team_code::test_command(&files, |path| root.join(path).exists(), package_json.as_deref()) else {
+                return Ok(());
+            };
+            let id = this.update(cx, |panel, cx| {
+                panel.next_test_run_id += 1;
+                let id = panel.next_test_run_id;
+                // A newer change replaces a run still going.
+                panel.test_runs.retain(|run| run.state != TestRunState::Running);
+                panel.test_runs.push(TestRun {
+                    id,
+                    sender: pending.sender.clone(),
+                    origin: pending.origin.clone(),
+                    paths: pending.paths.clone(),
+                    files: files.clone(),
+                    state: TestRunState::Running,
+                    excerpt: String::new(),
+                    seconds: 0.,
+                });
+                if panel.test_runs.len() > 3 {
+                    panel.test_runs.remove(0);
+                }
+                cx.notify();
+                id
+            })?;
+            let executor = cx.background_executor().clone();
+            let task = cx.background_spawn(async move {
+                let started = std::time::Instant::now();
+                let result = run_shell_command(&command, &root, &executor).await;
+                (result, started.elapsed().as_secs_f32())
+            });
+            this.update(cx, |panel, cx| {
+                panel.tests_task = Some(cx.spawn(async move |this, cx| {
+                    let (result, seconds) = task.await;
+                    this.update(cx, |panel, cx| panel.finish_test_run(id, !result.is_error, &result.output, seconds, cx)).ok();
+                }));
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn finish_test_run(&mut self, id: u64, passed: bool, output: &str, seconds: f32, cx: &mut Context<Self>) {
+        let Some(run) = self.test_runs.iter_mut().find(|run| run.id == id) else {
+            return;
+        };
+        run.state = if passed { TestRunState::Passed } else { TestRunState::Failed };
+        run.seconds = seconds;
+        run.excerpt = if passed { String::new() } else { team_code::failure_excerpt(output, 6) };
+        let run = run.clone();
+        self.step_seq += 1;
+        if !passed {
+            let who = self.author_label(&run.sender, run.origin.as_deref());
+            self.show_toast(
+                NoticeTone::Problem,
+                format!("Tests fail after {who}'s change to {}. See Team activity.", run.paths.join(", ")).into(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn dismiss_test_run(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.test_runs.retain(|run| run.id != id);
+        cx.notify();
+    }
+
+    fn ask_ai_to_fix_tests(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.test_runs.iter().find(|run| run.id == id).cloned() else {
+            return;
+        };
+        let who = self.author_label(&run.sender, run.origin.as_deref());
+        self.set_compose_mode(Some(ChatMode::Agent), window, cx);
+        self.show_toast(NoticeTone::Progress, "Asking your AI to fix the failing tests…".into(), cx);
+        self.ask_ai(
+            format!(
+                "After {who}'s change to {}, these tests fail: {}.\nOutput:\n{}\nFind out why and fix it. If the fault is in \
+                 {who}'s change itself, tell me what's wrong instead of rewriting their file. Run the tests again when done.",
+                run.paths.join(", "),
+                run.files.join(", "),
+                run.excerpt
+            ),
+            window,
+            cx,
+        );
+        self.dismiss_test_run(id, cx);
+    }
+
+    fn test_runs_context(&self) -> String {
+        let lines: Vec<String> = self
+            .test_runs
+            .iter()
+            .map(|run| {
+                let who = self.author_label(&run.sender, run.origin.as_deref());
+                let state = match run.state {
+                    TestRunState::Running => "running now".to_string(),
+                    TestRunState::Passed => "pass".to_string(),
+                    TestRunState::Failed => format!("FAIL:\n  {}", run.excerpt.replace('\n', "\n  ")),
+                };
+                format!("- After {who}'s change to {}: {} {state}", run.paths.join(", "), run.files.join(", "))
+            })
+            .collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+        format!("Tests run automatically after teammates' changes:\n{}", lines.join("\n"))
+    }
+
+    fn toggle_auto_tests(&mut self, cx: &mut Context<Self>) {
+        self.auto_tests = !self.auto_tests;
+        self.save_sharing_preference(auto_tests_key, self.auto_tests.to_string(), cx);
+        let message = if self.auto_tests {
+            "Affected tests: on. When a teammate's change lands, the tests that use what it touched run on your machine."
+        } else {
+            "Affected tests: off."
+        };
+        self.push_notice(NoticeTone::Setting, message.into(), cx);
     }
 
     /// The radar's findings, for this person's AIs.
@@ -7388,6 +8592,26 @@ impl BlueprintPanel {
             let breaking = self.breaking_changes_context();
             if !breaking.is_empty() {
                 sections.push(breaking);
+            }
+            let impact = self.outgoing_impact_context();
+            if !impact.is_empty() {
+                sections.push(impact);
+            }
+        }
+        let holds = self.intent_holds_context();
+        if !holds.is_empty() {
+            sections.push(holds);
+        }
+        if self.brief_on("intents") {
+            let intents = self.team_intents_context(&|_| "");
+            if !intents.is_empty() {
+                sections.push(intents);
+            }
+        }
+        if self.brief_on("tests") {
+            let tests = self.test_runs_context();
+            if !tests.is_empty() {
+                sections.push(tests);
             }
         }
         let steps = self.agent_steps_context(I_MODE_AGENT);
@@ -8760,6 +9984,16 @@ impl BlueprintPanel {
                         cx.notify();
                     }
                 }
+                ServerNotice::AgentIntent { path, user_id, agent, changes } => {
+                    if !self.is_own_sender(&user_id) && !is_sensitive_path(&path) {
+                        self.receive_intent(user_id, agent, path, changes, cx);
+                    }
+                }
+                ServerNotice::IntentHold { path, user_id, to, names } => {
+                    if self.is_own_sender(&to) && !self.is_own_sender(&user_id) {
+                        self.receive_intent_hold(user_id, path, names, cx);
+                    }
+                }
                 ServerNotice::Notice { message } => {
                     self.show_toast(NoticeTone::Problem, truncate_for_prompt(&message, 300).into(), cx);
                 }
@@ -9144,6 +10378,8 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::FileFetch { .. })
             | Ok(BlueprintMessage::FileAck { .. })
             | Ok(BlueprintMessage::FilePreview { .. })
+            | Ok(BlueprintMessage::AgentIntent { .. })
+            | Ok(BlueprintMessage::IntentHold { .. })
             | Ok(BlueprintMessage::FileConflict { .. })
             | Ok(BlueprintMessage::SetAgentListens { .. })
             | Ok(BlueprintMessage::PreviewStart { .. })
@@ -10071,6 +11307,15 @@ impl BlueprintPanel {
                             .toggle_state(self.brief_on(key))
                             .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_brief_section(key, cx)))
                     })))
+                    .child(heading("When teammates' changes arrive"))
+                    .child(
+                        Button::new("blueprint_toggle_auto_tests", "Run the tests they affect, on my machine")
+                            .label_size(LabelSize::XSmall)
+                            .style(ButtonStyle::Subtle)
+                            .toggle_state(self.auto_tests)
+                            .tooltip(Tooltip::text("Only the test files that use what the change touched. Python, Go, and JS/TS with Vitest or Jest."))
+                            .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_tests(cx))),
+                    )
                     .child(
                         Button::new(
                             "blueprint_toggle_brief_preview",
@@ -10906,6 +12151,230 @@ impl BlueprintPanel {
         )
     }
 
+    /// One warning card's frame, shared by the impact preview, intents and
+    /// test cards.
+    fn activity_card(&self, cx: &Context<Self>) -> Div {
+        let colors = cx.theme().colors();
+        v_flex()
+            .w_full()
+            .gap_0p5()
+            .p_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface_background)
+    }
+
+    fn activity_section(&self, icon: IconName, color: Color, title: &str, cx: &Context<Self>) -> Div {
+        let colors = cx.theme().colors();
+        v_flex()
+            .w_full()
+            .gap_1p5()
+            .p_2()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                    .child(Label::new(title.to_string()).size(LabelSize::Small).color(color)),
+            )
+    }
+
+    /// The impact preview: this person's own change breaks code calling it.
+    fn render_outgoing_impacts(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.outgoing_impacts.is_empty() && self.intent_holds.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        Some(
+            self.activity_section(IconName::Warning, Color::Warning, "Your change breaks callers", cx)
+                .children(self.intent_holds.iter().map(|hold| {
+                    let path = hold.path.clone();
+                    let what = if hold.names.is_empty() { hold.path.clone() } else { format!("{}() in {}", hold.names.join("(), "), hold.path) };
+                    self.activity_card(cx).child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                Label::new(format!("{} asked your AI to hold {what}. It stays unsent until you sync it.", self.display_name(&hold.user_id)))
+                                    .size(LabelSize::Small),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                IconButton::new(SharedString::from(format!("blueprint_hold_dismiss_{path}")), IconName::Close)
+                                    .icon_size(IconSize::XSmall)
+                                    .icon_color(Color::Muted)
+                                    .tooltip(Tooltip::text("Dismiss: sync works as usual again"))
+                                    .on_click(cx.listener(move |panel, _, _, cx| panel.dismiss_intent_hold(path.clone(), cx))),
+                            ),
+                    )
+                }))
+                .children(self.outgoing_impacts.iter().map(|known| {
+                    let id = known.id;
+                    let by_ai = known.origin.as_deref() == Some(ORIGIN_AGENT);
+                    let what = match &known.change.new {
+                        Some(_) => format!("{} changed {}() in {}", if by_ai { "Your AI" } else { "You" }, known.change.name, known.path),
+                        None => format!("{} removed {}() from {}", if by_ai { "Your AI" } else { "You" }, known.change.name, known.path),
+                    };
+                    let before_after = match &known.change.new {
+                        Some(new) => format!("{}  →  {new}", known.change.old),
+                        None => format!("{}  →  (removed)", known.change.old),
+                    };
+                    let mut owners: Vec<String> = Vec::new();
+                    for call in &known.calls {
+                        let owner = self.code_owner(&call.path);
+                        if !owner.is_empty() && !owners.contains(&owner) {
+                            owners.push(owner);
+                        }
+                    }
+                    let places = format!("{}{}", breaking_changes::describe_calls(&known.calls, 3), owners.join(""));
+                    self.activity_card(cx)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Label::new(what).size(LabelSize::Small).truncate())
+                                .child(div().flex_1())
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_impact_dismiss_{id}")), IconName::Close)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Muted)
+                                        .tooltip(Tooltip::text("Keep the change as it is"))
+                                        .on_click(cx.listener(move |panel, _, _, cx| panel.dismiss_outgoing_impact(id, cx))),
+                                ),
+                        )
+                        .child(div().w_full().font_buffer(cx).text_xs().text_color(colors.text_muted).child(before_after))
+                        .child(Label::new(format!("Still called at: {places}")).size(LabelSize::XSmall).color(Color::Warning))
+                        .child(
+                            h_flex().pt_0p5().child(
+                                Button::new(SharedString::from(format!("blueprint_impact_fix_{id}")), "Fix the calls too")
+                                    .label_size(LabelSize::XSmall)
+                                    .style(ButtonStyle::Filled)
+                                    .start_icon(Icon::new(IconName::Sparkle).size(IconSize::XSmall))
+                                    .tooltip(Tooltip::text("Your AI updates every call to the new version, before teammates hit it"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.ask_ai_to_fix_outgoing_impact(id, window, cx))),
+                            ),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Changes teammates' agents announced before syncing them.
+    fn render_intents(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let intents: Vec<&TeamIntent> = self.team_intents.iter().filter(|intent| intent.at.elapsed() < INTENT_KEEP).collect();
+        if intents.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        Some(
+            self.activity_section(IconName::ArrowCircle, Color::Accent, "Changes on the way", cx)
+                .children(intents.into_iter().map(|intent| {
+                    let id = intent.id;
+                    let who = self.author_label(&intent.user_id, Some(ORIGIN_AGENT));
+                    let names: Vec<String> = intent.changes.iter().map(|change| format!("{}()", change.name)).collect();
+                    let lines: Vec<String> = intent
+                        .changes
+                        .iter()
+                        .map(|change| match &change.new {
+                            Some(new) => format!("{}  →  {new}", change.old),
+                            None => format!("{}  →  (removed)", change.old),
+                        })
+                        .collect();
+                    self.activity_card(cx)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Label::new(format!("{who} is changing {} in {}", names.join(", "), intent.path)).size(LabelSize::Small).truncate())
+                                .child(div().flex_1())
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_intent_dismiss_{id}")), IconName::Close)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Muted)
+                                        .tooltip(Tooltip::text("Fine by me"))
+                                        .on_click(cx.listener(move |panel, _, _, cx| panel.dismiss_intent(id, cx))),
+                                ),
+                        )
+                        .child(div().w_full().font_buffer(cx).text_xs().text_color(colors.text_muted).child(lines.join("\n")))
+                        .child(
+                            Label::new(if intent.calls.is_empty() {
+                                "Not synced yet. Your AI already knows to use the new version.".to_string()
+                            } else {
+                                format!("Your code calls it: {}", breaking_changes::describe_calls(&intent.calls, 3))
+                            })
+                            .size(LabelSize::XSmall)
+                            .color(if intent.calls.is_empty() { Color::Muted } else { Color::Warning }),
+                        )
+                        .child(
+                            h_flex().pt_0p5().child(if intent.held {
+                                Label::new("You asked it to hold").size(LabelSize::XSmall).color(Color::Muted).into_any_element()
+                            } else {
+                                Button::new(SharedString::from(format!("blueprint_intent_hold_{id}")), "Hold on")
+                                    .label_size(LabelSize::XSmall)
+                                    .style(ButtonStyle::Subtle)
+                                    .tooltip(Tooltip::text("Ask their AI to stop changing this; it stays unsent until they choose"))
+                                    .on_click(cx.listener(move |panel, _, _, cx| panel.hold_intent(id, cx)))
+                                    .into_any_element()
+                            }),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Tests run automatically after teammates' changes landed.
+    fn render_test_runs(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.test_runs.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        Some(
+            self.activity_section(IconName::PlayFilled, Color::Muted, "Tests after teammates' changes", cx)
+                .children(self.test_runs.iter().rev().map(|run| {
+                    let id = run.id;
+                    let who = self.author_label(&run.sender, run.origin.as_deref());
+                    let (icon, color, state) = match run.state {
+                        TestRunState::Running => (IconName::ArrowCircle, Color::Muted, "Running…".to_string()),
+                        TestRunState::Passed => (IconName::Check, Color::Success, format!("Passed · {:.1}s", run.seconds)),
+                        TestRunState::Failed => (IconName::XCircle, Color::Error, format!("Failed · {:.1}s", run.seconds)),
+                    };
+                    self.activity_card(cx)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                                .child(Label::new(state).size(LabelSize::Small).color(color))
+                                .child(Label::new(format!("{who}'s change to {}", run.paths.join(", "))).size(LabelSize::XSmall).color(Color::Muted).truncate())
+                                .child(div().flex_1())
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_tests_dismiss_{id}")), IconName::Close)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Muted)
+                                        .tooltip(Tooltip::text("Dismiss"))
+                                        .on_click(cx.listener(move |panel, _, _, cx| panel.dismiss_test_run(id, cx))),
+                                ),
+                        )
+                        .child(Label::new(run.files.join(", ")).size(LabelSize::XSmall).color(Color::Muted).truncate())
+                        .when(run.state == TestRunState::Failed, |card| {
+                            card.child(div().w_full().font_buffer(cx).text_xs().text_color(colors.text_muted).child(run.excerpt.clone()))
+                                .child(
+                                    h_flex().pt_0p5().child(
+                                        Button::new(SharedString::from(format!("blueprint_tests_fix_{id}")), "Ask AI to fix")
+                                            .label_size(LabelSize::XSmall)
+                                            .style(ButtonStyle::Filled)
+                                            .start_icon(Icon::new(IconName::Sparkle).size(IconSize::XSmall))
+                                            .on_click(cx.listener(move |panel, _, window, cx| panel.ask_ai_to_fix_tests(id, window, cx))),
+                                    ),
+                                )
+                        })
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The team's pinned decisions, which every agent follows.
     fn render_decisions(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.decisions.is_empty() {
@@ -10999,6 +12468,9 @@ impl BlueprintPanel {
             // A teammate's change that breaks this person's code comes first:
             // it's the one thing here that needs doing now.
             .children(self.render_breaking_changes(cx))
+            .children(self.render_outgoing_impacts(cx))
+            .children(self.render_intents(cx))
+            .children(self.render_test_runs(cx))
             .child(self.render_tasks_tab(cx))
             .child(self.render_team_tab(window, cx))
             .into_any_element()
@@ -12556,6 +14028,90 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
     };
     vec![
         LanguageModelRequestTool::function(
+            "find_code".into(),
+            "Searches the functions and types defined across the whole project: the team's synced code, this \
+             person's own, and the signatures of teammates' work that isn't sent yet. Use it before writing a new \
+             helper, to reuse or extend what exists instead of writing a second copy. Returns path:line, the \
+             signature and who wrote it. Instant and free."
+                .into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "What the code does, in a few words or names, e.g. \"format price\" or \"cart total\""}},
+                "required": ["query"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "find_references".into(),
+            "Editor use: every place in the project that uses a function, class or variable, from the language server \
+             (exact, not a text search). Use before changing something others may call.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "A file that defines or uses the symbol"},
+                    "symbol": {"type": "string", "description": "The name, e.g. total"},
+                    "line": {"type": "integer", "description": "Optional 1-based line where it appears"}
+                },
+                "required": ["path", "symbol"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "go_to_definition".into(),
+            "Editor use: where a function, class or variable is defined, with its code, from the language server.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "A file that uses the symbol"},
+                    "symbol": {"type": "string"},
+                    "line": {"type": "integer", "description": "Optional 1-based line where it's used"}
+                },
+                "required": ["path", "symbol"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "rename_symbol".into(),
+            "Editor use: renames a function, class or variable everywhere it's used, safely, with the language server, \
+             and saves the files. One call instead of editing each place.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "A file that defines or uses the symbol"},
+                    "symbol": {"type": "string"},
+                    "new_name": {"type": "string"},
+                    "line": {"type": "integer", "description": "Optional 1-based line where it appears"}
+                },
+                "required": ["path", "symbol", "new_name"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "get_diagnostics".into(),
+            "Editor use: the errors and warnings the editor shows. With a path, that file's problems by line; without, \
+             which files have problems. Check after editing, before running anything.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Optional file path"}}
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "show_code".into(),
+            "Editor use: opens a file in your user's editor at a line and selects the lines, so they see what you mean. \
+             Use when pointing them at something.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "line": {"type": "integer", "description": "1-based first line"},
+                    "lines": {"type": "integer", "description": "How many lines to select (default 1)"}
+                },
+                "required": ["path"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
             "create_file".into(),
             "Creates or completely overwrites a file with the given content. Use for new files or full rewrites.".into(),
             serde_json::json!({
@@ -13679,11 +15235,87 @@ async fn execute_agent_tool(
             };
             run_shell_command(command, &cwd, executor).await
         }
+        // Answered by the panel, which holds the code index and the editor.
+        "find_code" | "find_references" | "go_to_definition" | "rename_symbol" | "get_diagnostics" | "show_code" => AgentToolResult::failure(
+            "This tool isn't available here; use list_files and read_file.".into(),
+            "editor tool unavailable".into(),
+        ),
         unknown => AgentToolResult::failure(
             format!("Unknown tool: {unknown}"),
             format!("unknown tool {unknown}"),
         ),
     }
+}
+
+/// Where `symbol` is in `content`: on `line` (1-based) if given and it's
+/// there, otherwise its definition, otherwise its first use.
+fn symbol_position(content: &str, symbol: &str, line: Option<u32>) -> Option<text::Point> {
+    let column_in = |text: &str| {
+        text.match_indices(symbol).find_map(|(at, _)| {
+            let before_ok = text[..at].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let after_ok = text[at + symbol.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            (before_ok && after_ok).then_some(at as u32)
+        })
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    if let Some(line) = line {
+        let row = line.saturating_sub(1) as usize;
+        for candidate in [row, row.saturating_sub(1), row + 1] {
+            if let Some(column) = lines.get(candidate).and_then(|text| column_in(text)) {
+                return Some(text::Point::new(candidate as u32, column));
+            }
+        }
+    }
+    let definition = breaking_changes::definitions(content)
+        .into_iter()
+        .chain(breaking_changes::type_definitions(content))
+        .find(|definition| definition.name == symbol);
+    if let Some(definition) = definition {
+        let row = definition.line - 1;
+        if let Some(column) = lines.get(row).and_then(|text| column_in(text)) {
+            return Some(text::Point::new(row as u32, column));
+        }
+    }
+    lines
+        .iter()
+        .enumerate()
+        .find_map(|(row, text)| column_in(text).map(|column| text::Point::new(row as u32, column)))
+}
+
+/// "- shoplite/cart.py:12: def total(self):"
+fn describe_location(location: &language::Location, cx: &App) -> String {
+    let buffer = location.buffer.read(cx);
+    let snapshot = buffer.snapshot();
+    let row = text::ToPoint::to_point(&location.range.start, &snapshot).row;
+    let file = buffer.file().map(|file| file.path().as_unix_str().to_string()).unwrap_or_else(|| "(unsaved)".into());
+    let text: String = snapshot.text().lines().nth(row as usize).unwrap_or_default().trim().chars().take(160).collect();
+    format!("- {file}:{}: {text}", row + 1)
+}
+
+/// Calls in `files` to the functions named, for a change to `changed_path`
+/// whose earlier content was `before`: only in files that refer to it.
+fn calls_to_changes(
+    files: &[(String, String)],
+    changed_path: &str,
+    before: &str,
+    names: &[String],
+) -> Vec<breaking_changes::CallSite> {
+    let module = breaking_changes::module_name(changed_path);
+    let types = breaking_changes::type_names(before);
+    files
+        .iter()
+        .filter(|(path, content)| path != changed_path && breaking_changes::refers_to(content, module.as_deref(), &types))
+        .flat_map(|(path, content)| breaking_changes::find_calls(path, content, names))
+        .collect()
+}
+
+/// The calls among `calls` to the function `name`.
+fn calls_for(name: &str, calls: &[breaking_changes::CallSite]) -> Vec<breaking_changes::CallSite> {
+    calls
+        .iter()
+        .filter(|call| breaking_changes::find_calls(&call.path, &call.text, &[name.to_string()]).len() == 1)
+        .cloned()
+        .collect()
 }
 
 async fn run_shell_command(

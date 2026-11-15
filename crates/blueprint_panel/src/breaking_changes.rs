@@ -74,12 +74,19 @@ fn collapse_whitespace(text: &str) -> String {
     collapsed.replace("( ", "(").replace(" )", ")").replace(",)", ")")
 }
 
-/// Every function a file defines, by name, with its signature: the name, the
-/// parameters and any return type, whitespace normalized. A name defined more
-/// than once (methods of different classes) keeps every signature.
-pub fn signatures(content: &str) -> BTreeMap<String, BTreeSet<String>> {
+/// One function definition: its name, signature and 1-based line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Definition {
+    pub name: String,
+    pub signature: String,
+    pub line: usize,
+}
+
+/// Every function a file defines, in order, with its signature: the name, the
+/// parameters and any return type, whitespace normalized.
+pub fn definitions(content: &str) -> Vec<Definition> {
     let lines: Vec<&str> = content.lines().collect();
-    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut found = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         let Some(mut rest) = FUNCTION_KEYWORDS.iter().find_map(|keyword| trimmed.strip_prefix(keyword)) else {
@@ -125,15 +132,47 @@ pub fn signatures(content: &str) -> BTreeMap<String, BTreeSet<String>> {
         let tail = tail.strip_suffix(':').unwrap_or(tail).trim();
         let tail = tail.split(" where ").next().unwrap_or("").trim();
         let signature = collapse_whitespace(&text);
-        let full = match tail {
+        let signature = match tail {
             "" => signature,
             // TypeScript: `(items: Item[]): number`.
             tail if tail.starts_with(':') => format!("{signature}{}", collapse_whitespace(tail)),
             tail => format!("{signature} {}", collapse_whitespace(tail)),
         };
-        found.entry(name).or_default().insert(full);
+        found.push(Definition { name, signature, line: index + 1 });
     }
     found
+}
+
+/// Every function a file defines, by name, with its signatures. A name
+/// defined more than once (methods of different classes) keeps every one.
+pub fn signatures(content: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for definition in definitions(content) {
+        found.entry(definition.name).or_default().insert(definition.signature);
+    }
+    found
+}
+
+/// The types a file defines with their 1-based lines: `class Cart`.
+pub fn type_definitions(content: &str) -> Vec<Definition> {
+    content
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let trimmed = line.trim_start();
+            let (keyword, rest) = TYPE_KEYWORDS.iter().find_map(|keyword| Some((*keyword, trimmed.strip_prefix(keyword)?)))?;
+            let name: String = rest.chars().take_while(|c| is_identifier_char(*c)).collect();
+            (name.len() > 1).then(|| Definition {
+                signature: format!("{}{name}", keyword.trim_start_matches("export default ").trim_start_matches("export ")),
+                name,
+                line: index + 1,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn contains_word_in(text: &str, word: &str) -> bool {
+    contains_word(text, word)
 }
 
 /// The types a file defines, which code using it usually names.
