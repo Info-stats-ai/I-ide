@@ -6335,9 +6335,18 @@ impl BlueprintPanel {
         if !automatic {
             self.intent_holds.retain(|hold| hold.path != path);
         }
-        // This person's AI changed what code elsewhere calls, mid-task: it goes
-        // out when the task ends, with the AI's fixes to the callers.
-        if automatic && self.ai_replies_pending > 0 && self.agent_held_paths.contains(&path) {
+        // This person's AI changed what code elsewhere calls, mid-task: that
+        // file, and everything else the task writes, goes out when the task
+        // ends, together, so teammates never get the callers' fixes without
+        // the change (or the other way round).
+        if hold_for_agent_task(
+            automatic,
+            self.ai_replies_pending > 0,
+            &self.agent_held_paths,
+            &path,
+            self.agent_written_paths.contains(&path),
+        ) {
+            self.agent_held_paths.insert(path.clone());
             self.set_file_sync(&path, FileSyncState::NotSent, None, cx);
             return;
         }
@@ -16081,6 +16090,20 @@ async fn execute_agent_tool(
     }
 }
 
+/// Whether an automatic sync of `path` waits for this person's AI to finish
+/// its task: while a task runs and has held a file (it changed a signature),
+/// that file and every other file the task writes wait, so they go out
+/// together.
+fn hold_for_agent_task(
+    automatic: bool,
+    task_running: bool,
+    held: &HashSet<String>,
+    path: &str,
+    written_by_agent: bool,
+) -> bool {
+    automatic && task_running && (held.contains(path) || (!held.is_empty() && written_by_agent))
+}
+
 /// Whether `newer`'s result replaces `older`'s card: it ran the same tests
 /// (or more), and `older` isn't still running.
 fn superseded_by(older: &TestRun, newer: &TestRun) -> bool {
@@ -17870,6 +17893,20 @@ mod tests {
         assert!(!superseded_by(&other, &passed), "different tests stay");
         assert!(!superseded_by(&running, &passed), "a run still going stays");
         assert!(!superseded_by(&passed, &passed), "a run doesn't replace itself");
+    }
+
+
+    #[test]
+    fn a_task_that_changed_a_signature_holds_everything_it_writes() {
+        let mut held = HashSet::default();
+        // Nothing held yet: files go out as usual.
+        assert!(!hold_for_agent_task(true, true, &held, "tests/test_payments.py", true));
+        held.insert("ledger/payments.py".to_string());
+        assert!(hold_for_agent_task(true, true, &held, "ledger/payments.py", true), "the changed file");
+        assert!(hold_for_agent_task(true, true, &held, "tests/test_payments.py", true), "its callers' fixes wait too");
+        assert!(!hold_for_agent_task(true, true, &held, "notes.md", false), "the person's own edits don't wait");
+        assert!(!hold_for_agent_task(true, false, &held, "ledger/payments.py", true), "once the task ends, all go");
+        assert!(!hold_for_agent_task(false, true, &held, "ledger/payments.py", true), "syncing by hand always sends");
     }
 
 }
