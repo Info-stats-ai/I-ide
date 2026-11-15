@@ -8163,10 +8163,50 @@ impl BlueprintPanel {
         }
         self.code_index.update(path, content);
         self.recheck_calls_in(path, content, cx);
-        if let Some(before) = team_version
-            && before.as_ref() != content.as_ref()
-        {
-            self.preview_impact(path.to_string(), before, content.clone(), origin, cx);
+        match team_version {
+            Some(before) if before.as_ref() != content.as_ref() => {
+                self.preview_impact(path.to_string(), before, content.clone(), origin, cx);
+            }
+            Some(_) => {}
+            // The team hasn't synced this file yet: measure the change from
+            // where everyone started, the last commit.
+            None => {
+                let Some((_, root)) = self.project_root(cx) else {
+                    return;
+                };
+                let (path, content) = (path.to_string(), content.clone());
+                cx.spawn(async move |this, cx| {
+                    let Some(before) = merge_base_content(&root, "", &path, cx).await else {
+                        return Ok(());
+                    };
+                    if before.as_str() == content.as_ref() {
+                        return Ok(());
+                    }
+                    this.update(cx, |panel, cx| panel.preview_impact(path, before.into(), content, origin, cx))
+                })
+                .detach_and_log_err(cx);
+            }
+        }
+    }
+
+    /// Tells the team which functions this person's AI is about to change,
+    /// before the file syncs: only changes not announced yet.
+    fn announce_intents(&mut self, path: &str, before: &str, content: &str, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        let fresh: Vec<WireIntentChange> = breaking_changes::changed_signatures(before, content)
+            .into_iter()
+            .filter(|change| {
+                self.announced_intents.insert((path.to_string(), change.name.clone(), change.new.clone().unwrap_or_default()))
+            })
+            .map(|change| WireIntentChange { name: change.name, old: change.old, new: change.new })
+            .collect();
+        if !fresh.is_empty() {
+            self.send_wire_message(
+                BlueprintMessage::AgentIntent { path: path.to_string(), agent: I_MODE_AGENT.to_string(), changes: fresh },
+                cx,
+            );
         }
     }
 
@@ -8364,21 +8404,20 @@ impl BlueprintPanel {
         }
         let content: Arc<str> = content.into();
         let team_version = self.team_versions.get(path).cloned();
-        if self.connection == ConnectionState::Connected
-            && let Some(before) = &team_version
-        {
-            let fresh: Vec<WireIntentChange> = breaking_changes::changed_signatures(before, &content)
-                .into_iter()
-                .filter(|change| {
-                    self.announced_intents.insert((path.to_string(), change.name.clone(), change.new.clone().unwrap_or_default()))
-                })
-                .map(|change| WireIntentChange { name: change.name, old: change.old, new: change.new })
-                .collect();
-            if !fresh.is_empty() {
-                self.send_wire_message(
-                    BlueprintMessage::AgentIntent { path: path.to_string(), agent: I_MODE_AGENT.to_string(), changes: fresh },
-                    cx,
-                );
+        match &team_version {
+            Some(before) => self.announce_intents(path, before, &content, cx),
+            // Not synced yet: announce against the last commit.
+            None => {
+                if let Some((_, root)) = self.project_root(cx) {
+                    let (path, content) = (path.to_string(), content.clone());
+                    cx.spawn(async move |this, cx| {
+                        if let Some(before) = merge_base_content(&root, "", &path, cx).await {
+                            this.update(cx, |panel, cx| panel.announce_intents(&path, &before, &content, cx))?;
+                        }
+                        anyhow::Ok(())
+                    })
+                    .detach_and_log_err(cx);
+                }
             }
         }
         self.note_local_save(path, &content, team_version, Some(ORIGIN_AGENT.to_string()), cx);
@@ -8426,9 +8465,18 @@ impl BlueprintPanel {
             }
         };
         cx.notify();
-        // Does this person's code call what's changing?
-        let Some(before) = self.team_versions.get(&path).cloned() else {
-            return;
+        // Does this person's code call what's changing? The changed file's
+        // module and types come from the team's version, or this person's own
+        // copy when the team hasn't synced it yet.
+        let before: Arc<str> = match self.team_versions.get(&path).cloned() {
+            Some(before) => before,
+            None => match self.open_editor_for(&path, cx) {
+                Some(editor) => editor.read(cx).text(cx).into(),
+                None => match self.project_root(cx).map(|(_, root)| std::fs::read_to_string(root.join(&path))) {
+                    Some(Ok(content)) => content.into(),
+                    _ => return,
+                },
+            },
         };
         let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
         let excluded = path.clone();
