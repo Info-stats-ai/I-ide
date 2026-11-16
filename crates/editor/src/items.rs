@@ -1331,6 +1331,18 @@ impl SerializableItem for Editor {
             "Deserialized editor {item_id:?} in workspace {workspace_id:?}, {serialized_editor:?}"
         );
 
+        // A blank untitled file in a window with no project has nothing to
+        // restore, and leaving it out lets the home screen show instead of
+        // an empty tab.
+        if serialized_editor.abs_path.is_none()
+            && serialized_editor.contents.as_deref().is_none_or(str::is_empty)
+            && project.read(cx).visible_worktrees(cx).next().is_none()
+        {
+            return Task::ready(Err(anyhow!(
+                "a blank untitled file in a window with no project isn't restored"
+            )));
+        }
+
         match serialized_editor {
             SerializedEditor {
                 abs_path: None,
@@ -2974,6 +2986,68 @@ mod tests {
                 assert!(!buffer.content_language_detection_enabled());
                 assert!(buffer.file().is_none()); // The buffer should not have an associated file
             });
+        }
+
+        // A blank untitled file in a window with no project isn't restored
+        // (the home screen shows instead); one with text, or in a project, is.
+        {
+            let project = Project::test(fs.clone(), [], cx).await;
+            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+                MultiWorkspace::test_new(project.clone(), window, cx)
+            });
+            let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+            let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
+            let editor_db = cx.update(|_, cx| EditorDb::global(cx));
+            let workspace_id = db.next_id().await.unwrap();
+
+            let restore = |item_id: ItemId, contents: Option<&str>| {
+                let editor_db = editor_db.clone();
+                let workspace = workspace.clone();
+                let project = project.clone();
+                let contents = contents.map(str::to_string);
+                let mut cx = cx.clone();
+                async move {
+                    editor_db
+                        .save_serialized_editor(
+                            item_id,
+                            workspace_id,
+                            SerializedEditor { abs_path: None, contents, language: None, mtime: None },
+                        )
+                        .await
+                        .unwrap();
+                    workspace
+                        .update_in(&mut cx, |workspace, window, cx| {
+                            Editor::deserialize(project, workspace.weak_handle(), workspace_id, item_id, window, cx)
+                        })
+                        .await
+                }
+            };
+            assert!(restore(7001, None).await.is_err(), "blank, never typed in");
+            assert!(restore(7002, Some("")).await.is_err(), "blank, text deleted");
+            let kept = restore(7003, Some("notes to self")).await.expect("unsaved text is always restored");
+            kept.update(cx, |editor, cx| assert_eq!(editor.text(cx), "notes to self"));
+        }
+        {
+            // In a project, a blank untitled tab is restored as before.
+            let project = Project::test(fs.clone(), [path!("/file.rs").as_ref()], cx).await;
+            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+                MultiWorkspace::test_new(project.clone(), window, cx)
+            });
+            let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+            let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
+            let editor_db = cx.update(|_, cx| EditorDb::global(cx));
+            let workspace_id = db.next_id().await.unwrap();
+            let item_id = 7004 as ItemId;
+            editor_db
+                .save_serialized_editor(
+                    item_id,
+                    workspace_id,
+                    SerializedEditor { abs_path: None, contents: None, language: None, mtime: None },
+                )
+                .await
+                .unwrap();
+            let deserialized = deserialize_editor(item_id, workspace_id, workspace, project, cx).await;
+            deserialized.update(cx, |editor, cx| assert_eq!(editor.text(cx), ""));
         }
 
         // Test case 4: Deserialize with path, content, and old mtime

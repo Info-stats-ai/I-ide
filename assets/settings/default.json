@@ -1216,7 +1216,7 @@
       // The provider to use.
       "provider": "anthropic",
       // The model to use.
-      "model": "claude-sonnet-4-6",
+      "model": "claude-sonnet-5-5",
       // Whether thinking is enabled.
       "enable_thinking": false,
     },

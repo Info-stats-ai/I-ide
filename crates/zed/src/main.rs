@@ -1598,7 +1598,7 @@ pub(crate) async fn restore_or_create_workspace(
 /// What a new window shows when there's no project to restore: the home
 /// screen (recent projects, open a folder), not a blank untitled file, unless
 /// the person asked for an empty tab.
-fn open_start_screen(
+pub(crate) fn open_start_screen(
     workspace: &mut workspace::Workspace,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<workspace::Workspace>,

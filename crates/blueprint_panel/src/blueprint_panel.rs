@@ -354,6 +354,8 @@ fn new_run_id() -> String {
 }
 
 const I_MODE_AGENT: &str = "I-mode agent";
+/// The two answers to "How do you want to work on this project?", in order.
+const WORK_MODE_CHOICES: [&str; 2] = ["Solo", "I-mode"];
 /// A decision the team pinned from its chat; every agent is given these.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct DecisionRecord {
@@ -2419,6 +2421,7 @@ pub struct BlueprintPanel {
     newest_chat_id: Option<i64>,
     local_only_entries: Vec<(Option<i64>, LocalOnlyEntry)>,
     _workspace_subscription: Subscription,
+    _work_mode_watch: Option<Subscription>,
     _model_registry_subscription: Subscription,
     _chat_input_subscription: Subscription,
 }
@@ -2835,6 +2838,7 @@ impl BlueprintPanel {
                 local_only_entries: Vec::new(),
                 conversation_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(1024.)),
                 _workspace_subscription: workspace_subscription,
+                _work_mode_watch: None,
                 _model_registry_subscription: model_registry_subscription,
                 _chat_input_subscription: chat_input_subscription,
             };
@@ -2891,8 +2895,84 @@ impl BlueprintPanel {
                     .ok();
             });
             panel.start_partner_link(window.window_handle(), cx);
+            panel.watch_for_work_mode_question(window, cx);
             panel
         })
+    }
+
+    /// When a project is opened from the home screen, the window it opens in
+    /// asks how the person wants to work on it: Solo or I-mode. Opening one
+    /// any other way, or reopening the last session, never asks.
+    fn watch_for_work_mode_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.workspace.upgrade().map(|workspace| workspace.read(cx).project().clone()) else {
+            return;
+        };
+        // The folder is added to a window that's already open...
+        self._work_mode_watch = Some(cx.subscribe_in(&project, window, |panel, _, event: &project::Event, window, cx| {
+            if matches!(event, project::Event::WorktreeAdded(_)) {
+                panel.ask_how_to_work(window, cx);
+            }
+        }));
+        // ...or the window opens with it, a moment before or after this panel.
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..20 {
+                let asked = this.update_in(cx, |panel, window, cx| panel.ask_how_to_work(window, cx))?;
+                if asked {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Asks Solo or I-mode, if this window has a project and the home screen
+    /// asked for the question. Returns whether it asked.
+    fn ask_how_to_work(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let has_project = self
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).project().read(cx).visible_worktrees(cx).next().is_some());
+        if !has_project || !workspace::welcome::take_how_to_work_request(cx) {
+            return false;
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            "How do you want to work on this project?",
+            Some(
+                "Solo: just you and your AI, like a normal code editor. Nothing is shared.\n\n\
+                 I-mode: you, your team and everyone's AI in one live session.",
+            ),
+            &[WORK_MODE_CHOICES[0], WORK_MODE_CHOICES[1]],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            // Closing the question changes nothing.
+            let Ok(choice) = answer.await else {
+                return anyhow::Ok(());
+            };
+            this.update_in(cx, |panel, window, cx| panel.set_work_mode(choice == 1, window, cx))
+        })
+        .detach_and_log_err(cx);
+        true
+    }
+
+    /// Solo: a normal editor with this person's AI, nothing shared. I-mode: a
+    /// live team session, so the panel opens ready to start or join one.
+    fn set_work_mode(&mut self, i_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if CollabModeSetting::is_multi_user(cx) != i_mode {
+            self.toggle_i_mode(window, cx);
+        }
+        if i_mode {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.open_panel::<BlueprintPanel>(window, cx))
+                .ok();
+            if self.connection == ConnectionState::Disconnected && self.session_form.is_none() {
+                self.session_form = Some(SessionForm::Create);
+            }
+        }
+        cx.notify();
     }
 
     fn push_conversation(&mut self, entry: ConversationEntry, cx: &mut Context<Self>) {
@@ -5744,7 +5824,7 @@ impl BlueprintPanel {
         let registry = LanguageModelRegistry::read_global(cx);
         let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
             self.push_system_message(
-                "No AI model is set up. Pick one with the model selector below, or add a provider key in Settings → AI.".into(),
+                "Your AI needs a Claude key. Add one in Settings → AI, then ask again.".into(),
                 cx,
             );
             return;
@@ -15094,7 +15174,7 @@ impl BlueprintPanel {
             .as_ref()
             .map(|model| model.name.0.to_string())
             .or_else(|| registry.default_model().map(|model| model.name.0.to_string()))
-            .unwrap_or_else(|| "No model".to_string());
+            .unwrap_or_else(|| "Add a Claude key".to_string());
         let provider_icon = self
             .selected_model
             .as_ref()
@@ -15131,7 +15211,7 @@ impl BlueprintPanel {
                         LanguageModelRegistry::read_global(cx).available_models(cx).collect();
                     if models.is_empty() {
                         menu = menu.item(
-                            ui::ContextMenuEntry::new("No models available — configure one in Agent Settings")
+                            ui::ContextMenuEntry::new("No model yet: add your Claude key in Settings → AI")
                                 .disabled(true),
                         );
                     }
@@ -15729,10 +15809,11 @@ fn redact_secrets(text: &str) -> String {
     output
 }
 
-/// With no default model configured but some provider ready, picks one so
-/// neither the I-mode panel nor the Agent panel sits at "no model": the
-/// strongest Claude model available, otherwise the first model listed. Only
-/// the in-memory default changes; the user's settings are left alone.
+/// With no default model configured but a Claude key ready, picks the
+/// strongest Claude model so neither the I-mode panel nor the Agent panel
+/// sits at "no model". Nothing else is ever picked for the person: without a
+/// Claude key they're asked for one. Only the in-memory default changes; the
+/// user's settings are left alone.
 fn choose_default_model(cx: &mut App) {
     let registry = LanguageModelRegistry::global(cx);
     let current = registry.read(cx).default_model();
@@ -15747,24 +15828,12 @@ fn choose_default_model(cx: &mut App) {
         }
     }
     let models: Vec<LanguageModel> = registry.read(cx).available_models(cx).collect();
-    let rank = |model: &LanguageModel| {
-        let name = model.name.0.to_lowercase();
-        if name.contains("opus") {
-            0
-        } else if name.contains("sonnet") {
-            1
-        } else if name.contains("claude") {
-            2
-        } else {
-            3
-        }
-    };
-    let Some(best) = models
+    let names: Vec<String> = models
         .iter()
         .filter(|model| model.disabled_reason.is_none())
-        .min_by_key(|model| rank(model))
-        .cloned()
-    else {
+        .map(|model| model.name.0.to_string())
+        .collect();
+    let Some(best) = best_claude_model(&names).and_then(|name| models.iter().find(|model| model.name.0.as_ref() == name).cloned()) else {
         return;
     };
     if current.is_some_and(|current| current.is_same_as(&best)) {
@@ -15772,6 +15841,24 @@ fn choose_default_model(cx: &mut App) {
     }
     cx.set_global(AutoChosenDefaultModel(best.clone()));
     registry.update(cx, |registry, cx| registry.set_default_model(Some(best), cx));
+}
+
+/// The Claude model to use by default out of `names`: Opus before Sonnet
+/// before any other Claude. `None` when there's no Claude model at all.
+fn best_claude_model(names: &[String]) -> Option<&str> {
+    let rank = |name: &str| {
+        let name = name.to_lowercase();
+        if !name.contains("claude") {
+            None
+        } else if name.contains("opus") {
+            Some(0)
+        } else if name.contains("sonnet") {
+            Some(1)
+        } else {
+            Some(2)
+        }
+    };
+    names.iter().filter_map(|name| rank(name).map(|rank| (rank, name.as_str()))).min_by_key(|(rank, _)| *rank).map(|(_, name)| name)
 }
 
 struct AutoChosenDefaultModel(LanguageModel);
@@ -17637,6 +17724,18 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_claude_is_ever_picked_for_you() {
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(best_claude_model(&names(&["GPT-5", "Claude Sonnet 5.5", "Claude Opus 5.5", "Claude Haiku 5.5"])), Some("Claude Opus 5.5"));
+        assert_eq!(best_claude_model(&names(&["Claude Haiku 5.5", "Claude Sonnet 5.5"])), Some("Claude Sonnet 5.5"));
+        assert_eq!(best_claude_model(&names(&["claude-haiku-5-5"])), Some("claude-haiku-5-5"));
+        // No Claude: nothing is chosen, so the person is asked for a key
+        // instead of landing on whatever model happens to be around.
+        assert_eq!(best_claude_model(&names(&["GPT-5", "llama3.2:1b", "o4-mini"])), None);
+        assert_eq!(best_claude_model(&[]), None);
+    }
 
     #[test]
     fn step_keys_match_the_servers() {

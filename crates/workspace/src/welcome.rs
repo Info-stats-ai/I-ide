@@ -1,16 +1,15 @@
 use crate::{
     NewFile, Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation,
-    ToggleWorkspaceSidebar, Workspace, WorkspaceSettings,
+    Workspace, WorkspaceSettings,
     item::{Item, ItemEvent},
     persistence::WorkspaceDb,
 };
-use agent_settings::AgentSettings;
 use git::Clone as GitClone;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     ParentElement, Render, Styled, Task, TaskExt, Window, actions,
 };
-use gpui::{WeakEntity, linear_color_stop, linear_gradient};
+use gpui::WeakEntity;
 use menu::{SelectNext, SelectPrevious};
 
 use schemars::JsonSchema;
@@ -19,7 +18,7 @@ use settings::{DefaultOpenBehavior, Settings};
 use ui::{ButtonLike, Divider, DividerColor, KeyBinding, Vector, VectorName, prelude::*};
 use util::ResultExt;
 use zed_actions::{
-    Extensions, OpenKeymap, OpenOnboarding, OpenSettings, assistant::ToggleFocus, command_palette,
+    Extensions, OpenKeymap, OpenOnboarding, OpenSettings,
 };
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
@@ -36,6 +35,30 @@ actions!(
         ShowWelcome
     ]
 );
+
+/// Set when a project is being opened from the home screen, so the window
+/// that opens it asks how the person wants to work there: Solo or I-mode.
+/// It's one-shot and goes stale after a few minutes, so a cancelled folder
+/// picker doesn't make some later, unrelated project ask.
+struct HowToWorkRequest(std::time::Instant);
+
+impl gpui::Global for HowToWorkRequest {}
+
+const HOW_TO_WORK_REQUEST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+pub fn ask_how_to_work_on_next_project(cx: &mut App) {
+    cx.set_global(HowToWorkRequest(std::time::Instant::now()));
+}
+
+/// Whether the project that just opened should ask Solo or I-mode. Asking
+/// uses the request up.
+pub fn take_how_to_work_request(cx: &mut App) -> bool {
+    if !cx.has_global::<HowToWorkRequest>() {
+        return false;
+    }
+    let asked_at = cx.remove_global::<HowToWorkRequest>().0;
+    asked_at.elapsed() < HOW_TO_WORK_REQUEST_LIFETIME
+}
 
 #[derive(IntoElement)]
 struct SectionHeader {
@@ -127,115 +150,8 @@ impl RenderOnce for SectionButton {
     }
 }
 
-enum SectionVisibility {
-    Always,
-}
-
-impl SectionVisibility {
-    fn is_visible(&self) -> bool {
-        match self {
-            SectionVisibility::Always => true,
-        }
-    }
-}
-
-struct SectionEntry {
-    icon: IconName,
-    title: &'static str,
-    action: &'static dyn Action,
-    visibility_guard: SectionVisibility,
-}
-
-impl SectionEntry {
-    fn render(&self, button_index: usize, focus: &FocusHandle) -> Option<impl IntoElement> {
-        self.visibility_guard.is_visible().then(|| {
-            SectionButton::new(
-                self.title,
-                self.icon,
-                self.action,
-                button_index,
-                focus.clone(),
-            )
-        })
-    }
-}
-
-const CONTENT: (Section<4>, Section<3>) = (
-    Section {
-        title: "Get Started",
-        entries: [
-            SectionEntry {
-                icon: IconName::Plus,
-                title: "New File",
-                action: &NewFile,
-                visibility_guard: SectionVisibility::Always,
-            },
-            SectionEntry {
-                icon: IconName::FolderOpen,
-                title: "Open Project",
-                action: &Open::DEFAULT,
-                visibility_guard: SectionVisibility::Always,
-            },
-            SectionEntry {
-                icon: IconName::CloudDownload,
-                title: "Clone Repository",
-                action: &GitClone,
-                visibility_guard: SectionVisibility::Always,
-            },
-            SectionEntry {
-                icon: IconName::ListCollapse,
-                title: "Open Command Palette",
-                action: &command_palette::Toggle,
-                visibility_guard: SectionVisibility::Always,
-            },
-        ],
-    },
-    Section {
-        title: "Configure",
-        entries: [
-            SectionEntry {
-                icon: IconName::Settings,
-                title: "Open Settings",
-                action: &OpenSettings,
-                visibility_guard: SectionVisibility::Always,
-            },
-            SectionEntry {
-                icon: IconName::Keyboard,
-                title: "Customize Keymaps",
-                action: &OpenKeymap,
-                visibility_guard: SectionVisibility::Always,
-            },
-            SectionEntry {
-                icon: IconName::Blocks,
-                title: "Explore Extensions",
-                action: &Extensions {
-                    category_filter: None,
-                    id: None,
-                },
-                visibility_guard: SectionVisibility::Always,
-            },
-        ],
-    },
-);
-
-struct Section<const COLS: usize> {
-    title: &'static str,
-    entries: [SectionEntry; COLS],
-}
-
-impl<const COLS: usize> Section<COLS> {
-    fn render(self, index_offset: usize, focus: &FocusHandle) -> impl IntoElement {
-        v_flex()
-            .min_w_full()
-            .child(SectionHeader::new(self.title))
-            .children(
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, entry)| entry.render(index_offset + index, focus)),
-            )
-    }
-}
+/// How many links [`WelcomePage::render_quiet_links`] shows.
+const QUIET_LINKS: usize = 5;
 
 pub struct WelcomePage {
     workspace: WeakEntity<Workspace>,
@@ -303,6 +219,7 @@ impl WelcomePage {
     ) {
         if let Some(recent_workspaces) = &self.recent_workspaces {
             if let Some(workspace) = recent_workspaces.get(action.index) {
+                ask_how_to_work_on_next_project(cx);
                 let is_local = matches!(workspace.location, SerializedWorkspaceLocation::Local);
 
                 if is_local {
@@ -326,111 +243,108 @@ impl WelcomePage {
         }
     }
 
-    fn render_agent_card(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = self.focus_handle.clone();
+    /// The two ways to work, side by side: Solo (a normal editor with your
+    /// AI) and I-mode (a live session with your team and everyone's AI).
+    fn render_mode_cards(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let color = cx.theme().colors();
-
-        let description = "Run multiple threads at once, mix and match any ACP-compatible agent, and keep work conflict-free with worktrees.";
-
-        v_flex()
-            .w_full()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(color.border_variant)
-            .bg(linear_gradient(
-                360.,
-                linear_color_stop(color.panel_background, 1.0),
-                linear_color_stop(color.editor_background, 0.45),
-            ))
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .child(
-                        Icon::new(IconName::ZedAssistant)
-                            .color(Color::Muted)
-                            .size(IconSize::Small),
-                    )
-                    .child(Label::new("Collaborate with Agents")),
-            )
-            .child(
-                Label::new(description)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(
-                Button::new("open-agent", "Open Agent Panel")
-                    .full_width()
-                    .tab_index(tab_index as isize)
-                    .style(ButtonStyle::Outlined)
-                    .key_binding(
-                        KeyBinding::for_action_in(&ToggleFocus, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
-                    )
-                    .on_click(move |_, window, cx| {
-                        focus.dispatch_action(&ToggleWorkspaceSidebar, window, cx);
-                        focus.dispatch_action(&ToggleFocus, window, cx);
-                    }),
-            )
-    }
-
-    /// What sets I-IDE apart: working in one session with your team and
-    /// everyone's agents.
-    fn render_team_card(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let color = cx.theme().colors();
+        let card = || v_flex().flex_1().min_w(gpui::px(0.)).p_2().gap_2().rounded_md().border_1().border_color(color.border_variant);
+        let open_focus = self.focus_handle.clone();
         let start_focus = self.focus_handle.clone();
         let join_focus = self.focus_handle.clone();
         v_flex()
             .w_full()
-            .p_2()
-            .gap_2()
-            .rounded_md()
-            .border_1()
-            .border_color(color.border_variant)
+            .child(SectionHeader::new("How do you want to work?"))
             .child(
-                h_flex()
-                    .gap_1p5()
-                    .child(Icon::new(IconName::UserGroup).color(Color::Muted).size(IconSize::Small))
-                    .child(Label::new("Work as a team")),
-            )
-            .child(
-                Label::new(
-                    "Start a session to share chat, code and your agents' work with your team, \
-                     or join one with an invite link. You choose what your agents share.",
-                )
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-            )
-            .child(
-                // Two equal halves; full-width buttons side by side would
-                // let the first take the whole row.
                 h_flex()
                     .w_full()
                     .gap_2()
+                    .items_start()
                     .child(
-                        div().flex_1().child(
-                            Button::new("welcome-start-session", "Start a team session")
-                                .full_width()
-                                .tab_index(tab_index as isize)
-                                .style(ButtonStyle::Filled)
-                                .on_click(move |_, window, cx| {
-                                    start_focus.dispatch_action(&zed_actions::i_mode::NewSession, window, cx);
-                                }),
-                        ),
+                        card()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(Icon::new(IconName::Person).color(Color::Muted).size(IconSize::Small))
+                                    .child(Label::new("Solo")),
+                            )
+                            .child(
+                                Label::new("Just you and your AI. Works like the code editor you already know. Nothing is shared.")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Button::new("welcome-solo-open", "Open a project")
+                                    .full_width()
+                                    .tab_index(tab_index as isize)
+                                    .style(ButtonStyle::Outlined)
+                                    .on_click(move |_, window, cx| {
+                                        ask_how_to_work_on_next_project(cx);
+                                        open_focus.dispatch_action(&Open::DEFAULT, window, cx);
+                                    }),
+                            ),
                     )
                     .child(
-                        div().flex_1().child(
-                            Button::new("welcome-join-session", "Join with an invite link")
-                                .full_width()
-                                .tab_index(tab_index as isize + 1)
-                                .style(ButtonStyle::Outlined)
-                                .on_click(move |_, window, cx| {
-                                    join_focus.dispatch_action(&zed_actions::i_mode::JoinSession, window, cx);
-                                }),
-                        ),
+                        card()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(Icon::new(IconName::UserGroup).color(Color::Accent).size(IconSize::Small))
+                                    .child(Label::new("I-mode")),
+                            )
+                            .child(
+                                Label::new("You, your team and everyone's AI in one live session. Code, chat and AI work stay in step.")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Button::new("welcome-start-session", "Start a team session")
+                                    .full_width()
+                                    .tab_index(tab_index as isize + 1)
+                                    .style(ButtonStyle::Filled)
+                                    .on_click(move |_, window, cx| {
+                                        start_focus.dispatch_action(&zed_actions::i_mode::NewSession, window, cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("welcome-join-session", "Join with an invite link")
+                                    .full_width()
+                                    .tab_index(tab_index as isize + 2)
+                                    .style(ButtonStyle::Outlined)
+                                    .on_click(move |_, window, cx| {
+                                        join_focus.dispatch_action(&zed_actions::i_mode::JoinSession, window, cx);
+                                    }),
+                            ),
                     ),
             )
+    }
+
+    /// The less common things, as one quiet row under the main choices.
+    fn render_quiet_links(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let link = |id: &'static str, label: &'static str, offset: usize, action: Box<dyn Action>, opens_project: bool| {
+            let focus = self.focus_handle.clone();
+            Button::new(id, label)
+                .label_size(LabelSize::Small)
+                .color(Color::Muted)
+                .tab_index((tab_index + offset) as isize)
+                .on_click(move |_, window, cx| {
+                    if opens_project {
+                        ask_how_to_work_on_next_project(cx);
+                    }
+                    focus.dispatch_action(&*action, window, cx)
+                })
+        };
+        h_flex()
+            .w_full()
+            .justify_center()
+            .gap_3()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(link("welcome-new-file", "New file", 0, NewFile.boxed_clone(), false))
+            .child(link("welcome-clone", "Clone a repository", 1, GitClone.boxed_clone(), true))
+            .child(link("welcome-extensions", "Extensions", 2, Extensions { category_filter: None, id: None }.boxed_clone(), false))
+            .child(link("welcome-keys", "Keyboard shortcuts", 3, OpenKeymap.boxed_clone(), false))
+            .child(link("welcome-settings", "Settings", 4, OpenSettings.boxed_clone(), false))
     }
 
     fn render_recent_project_section(
@@ -439,7 +353,7 @@ impl WelcomePage {
     ) -> impl IntoElement {
         v_flex()
             .w_full()
-            .child(SectionHeader::new("Recent Projects"))
+            .child(SectionHeader::new("Pick up where you left off"))
             .children(recent_projects)
     }
 
@@ -471,12 +385,9 @@ impl WelcomePage {
 
 impl Render for WelcomePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (first_section, second_section) = CONTENT;
-        let first_section_entries = first_section.entries.len();
-        let mut next_tab_index = first_section_entries + second_section.entries.len();
-
-        let ai_enabled = AgentSettings::get_global(cx).enabled(cx);
-
+        // Tab order: the three buttons on the two cards, recent projects,
+        // then the quiet links.
+        let recent_tab_start = 3;
         let recent_projects = self
             .recent_workspaces
             .as_ref()
@@ -485,31 +396,11 @@ impl Render for WelcomePage {
             .take(5)
             .enumerate()
             .map(|(index, workspace)| {
-                self.render_recent_project(
-                    index,
-                    first_section_entries + index,
-                    &workspace.location,
-                    &workspace.identity_paths,
-                )
+                self.render_recent_project(index, recent_tab_start + index, &workspace.location, &workspace.identity_paths)
             })
             .collect::<Vec<_>>();
-
-        let showing_recent_projects =
-            self.fallback_to_recent_projects && !recent_projects.is_empty();
-        let second_section = if showing_recent_projects {
-            self.render_recent_project_section(recent_projects)
-                .into_any_element()
-        } else {
-            second_section
-                .render(first_section_entries, &self.focus_handle)
-                .into_any_element()
-        };
-
-        let welcome_label = if self.fallback_to_recent_projects {
-            "Welcome back to I-IDE"
-        } else {
-            "Welcome to I-IDE"
-        };
+        let links_tab_start = recent_tab_start + recent_projects.len();
+        let showing_recent_projects = self.fallback_to_recent_projects && !recent_projects.is_empty();
 
         h_flex()
             .key_context("Welcome")
@@ -530,38 +421,25 @@ impl Render for WelcomePage {
                     .justify_center()
                     .overflow_y_scroll()
                     .child(
-                        h_flex()
+                        // The same opening as i-ide.dev: one line of what it
+                        // is, one of who it's for.
+                        v_flex()
                             .w_full()
-                            .justify_center()
-                            .mb_4()
-                            .gap_4()
-                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(45_f32)))
-                            .child(
-                                v_flex().child(Headline::new(welcome_label)).child(
-                                    Label::new("The code editor for teams working with AI agents")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .italic(),
-                                ),
-                            ),
+                            .items_center()
+                            .gap_1()
+                            .mb_2()
+                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(52_f32)))
+                            .child(div().mt_3().child(Headline::new("Build together.").size(HeadlineSize::XLarge)))
+                            .child(Label::new("You, your team and your AI, working in one place.").color(Color::Muted)),
                     )
-                    .child(first_section.render(Default::default(), &self.focus_handle))
-                    .child(second_section)
-                    .child({
-                        let team_tab_index = next_tab_index;
-                        next_tab_index += 2;
-                        self.render_team_card(team_tab_index, cx)
-                    })
-                    .when(ai_enabled && !showing_recent_projects, |this| {
-                        let agent_tab_index = next_tab_index;
-                        next_tab_index += 1;
-                        this.child(self.render_agent_card(agent_tab_index, cx))
-                    })
+                    .child(self.render_mode_cards(0, cx))
+                    .when(showing_recent_projects, |this| this.child(self.render_recent_project_section(recent_projects)))
+                    .child(self.render_quiet_links(links_tab_start, cx))
                     .when(!self.fallback_to_recent_projects, |this| {
                         this.child(
                             v_flex().gap_4().child(Divider::horizontal()).child(
                                 Button::new("welcome-exit", "Return to Onboarding")
-                                    .tab_index(next_tab_index as isize)
+                                    .tab_index((links_tab_start + QUIET_LINKS) as isize)
                                     .full_width()
                                     .label_size(LabelSize::XSmall)
                                     .on_click(|_, window, cx| {
