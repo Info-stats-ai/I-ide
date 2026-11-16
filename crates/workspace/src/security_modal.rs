@@ -88,9 +88,9 @@ impl Render for SecurityModal {
 
         let restricted_count = self.restricted_paths.len();
         let header_label: SharedString = if restricted_count == 1 {
-            "Unrecognized Project".into()
+            "Do you trust this project?".into()
         } else {
-            format!("Unrecognized Projects ({})", restricted_count).into()
+            format!("Do you trust these projects? ({})", restricted_count).into()
         };
 
         let path_style = self.path_style(cx);
@@ -191,23 +191,23 @@ impl Render for SecurityModal {
                         v_flex()
                             .child(
                                 Label::new(
-                                    "Untrusted projects are opened in Restricted Mode to protect your system.",
+                                    "Trust it only if you know where it came from. Until you do, it opens in Restricted Mode to keep your computer safe.",
                                 )
                                 .color(Color::Muted),
                             )
                             .child(
                                 Label::new(
-                                    "Review .i-ide/settings.json for any extensions or commands configured by this project.",
+                                    "Not sure? Look at .i-ide/settings.json in the project first: it lists what the project wants to run.",
                                 )
                                 .color(Color::Muted),
                             ),
                     )
                     .child(
                         v_flex()
-                            .child(Label::new("Restricted Mode prevents:").color(Color::Muted))
-                            .child(ListBulletItem::new("Project settings from being applied"))
-                            .child(ListBulletItem::new("Language servers from running"))
-                            .child(ListBulletItem::new("MCP Server integrations from installing")),
+                            .child(Label::new("In Restricted Mode, these stay off:").color(Color::Muted))
+                            .child(ListBulletItem::new("The project's own settings"))
+                            .child(ListBulletItem::new("Code suggestions and error checking that run the project's tools"))
+                            .child(ListBulletItem::new("AI tool connections the project asks for")),
                     )
                     .map(|this| {
                         let Some(trust_label) = trust_label else {

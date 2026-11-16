@@ -270,7 +270,7 @@ impl WelcomePage {
                         v_flex()
                             .gap_1p5()
                             .child(promise("Works like the editor you already know", Color::Muted))
-                            .child(promise("Your AI sits beside your code", Color::Muted))
+                            .child(promise("Your own AI, one click away", Color::Muted))
                             .child(promise("Nothing is shared with anyone", Color::Muted)),
                     )
                     // Keeps the button at the bottom, level with the other card's.

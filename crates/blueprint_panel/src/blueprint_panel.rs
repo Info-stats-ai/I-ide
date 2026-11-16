@@ -855,6 +855,25 @@ const FIRST_RUN_SHOWN_KEY: &str = "i_mode_panel_shown_once";
 /// The very first time (with I-mode on) it also opens, so a new user sees
 /// I-mode instead of a plain editor; after that the window keeps whatever the
 /// user left open.
+/// Solo has no team panel, so a layout saved with it open doesn't bring it
+/// back at startup. Called once the window's panels are restored.
+pub fn hide_when_solo(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if !CollabModeSetting::is_multi_user(cx) && workspace.panel::<BlueprintPanel>(cx).is_some() {
+        workspace.close_panel::<BlueprintPanel>(window, cx);
+    }
+}
+
+/// Opens Settings on the AI page, where the Claude key goes.
+fn open_ai_settings(window: &mut Window, cx: &mut App) {
+    window.dispatch_action(
+        Box::new(zed_actions::OpenSettingsPage {
+            page: "AI".to_string(),
+            target: None,
+        }),
+        cx,
+    );
+}
+
 /// The home screen is where a person picks Solo or I-mode, so a window with
 /// no project keeps this panel closed until they do.
 fn window_has_project(workspace: &Workspace, cx: &App) -> bool {
@@ -3004,7 +3023,18 @@ impl BlueprintPanel {
         });
     }
 
-    /// Solo: a normal editor with this person's AI, nothing shared. I-mode: a
+    /// The team panel belongs to I-mode. In Solo it's put away, like any
+    /// closed panel; the I-mode button in the title bar brings it back.
+    fn hide_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.close_panel::<BlueprintPanel>(window, cx))
+                .ok();
+        });
+    }
+
+    /// Solo: a normal editor, nothing shared, and no team panel. I-mode: a
     /// live team session, so the panel opens ready to start or join one.
     fn set_work_mode(&mut self, i_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
         if CollabModeSetting::is_multi_user(cx) != i_mode {
@@ -3015,6 +3045,8 @@ impl BlueprintPanel {
             if self.connection == ConnectionState::Disconnected && self.session_form.is_none() {
                 self.session_form = Some(SessionForm::Create);
             }
+        } else {
+            self.hide_panel(window, cx);
         }
         cx.notify();
     }
@@ -3151,8 +3183,10 @@ impl BlueprintPanel {
             self.conversation.clear();
             self.conversation_list.reset(0);
             self.set_solo_placeholder(window, cx);
+            self.hide_panel(window, cx);
         } else {
             self.restore_previous_session(window, cx);
+            self.show_panel(window, cx);
         }
         cx.notify();
     }
@@ -5865,9 +5899,10 @@ impl BlueprintPanel {
         let registry = LanguageModelRegistry::read_global(cx);
         let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
             self.push_system_message(
-                "Your AI needs a Claude key. Add one in Settings → AI, then ask again.".into(),
+                "Your AI needs a Claude key. Settings is open on the AI page: add it there, then ask again.".into(),
                 cx,
             );
+            open_ai_settings(window, cx);
             return;
         };
         let provider = match registry.provider_for_model(&model) {
@@ -12069,44 +12104,37 @@ impl BlueprintPanel {
         }
     }
 
-    /// I-mode off: the AI still works on your project, just privately — no
-    /// sign-in, no session. Turning I-mode on adds sharing on top.
-    fn render_solo_view(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    /// I-mode off: this panel is the team's, so in Solo there's no chat here,
+    /// only the way into I-mode. (Solo keeps the panel closed; this is what
+    /// shows if someone opens it anyway.)
+    fn render_solo_view(&self, _window: &Window, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .id("blueprint_solo_view")
             .size_full()
+            .justify_center()
+            .p_4()
+            .gap_3()
             .child(
-                v_flex()
-                    .id("blueprint_solo_content")
-                    .flex_1()
-                    .min_h(gpui::px(0.))
-                    .when(self.conversation.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .p_3()
-                                .gap_2()
-                                .child(Label::new("Solo mode").size(LabelSize::Large))
-                                .child(
-                                    Label::new(
-                                        "The AI below works on this project with you — it can read your files, \
-                                         create and edit them, and run commands. Nothing is shared.",
-                                    )
-                                    .color(Color::Muted)
-                                    .size(LabelSize::Small),
-                                )
-                                .child(
-                                    Button::new("blueprint_solo_turn_on", "Turn on I-mode to collaborate")
-                                        .start_icon(Icon::new(IconName::UserGroup))
-                                        .style(ButtonStyle::Filled)
-                                        .on_click(cx.listener(|panel, _, window, cx| {
-                                            panel.toggle_i_mode(window, cx);
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(self.render_conversation_list(window, cx)),
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(IconName::UserGroup).color(Color::Accent))
+                    .child(Label::new("You're working Solo").size(LabelSize::Large)),
             )
-            .child(self.render_chat_composer(window, cx))
+            .child(
+                Label::new(
+                    "This panel is for working with your team: one chat, one plan, and everyone's AI in step. \
+                     Nothing is shared until you turn I-mode on.",
+                )
+                .color(Color::Muted),
+            )
+            .child(
+                Button::new("blueprint_solo_turn_on", "Turn on I-mode")
+                    .full_width()
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.toggle_i_mode(window, cx);
+                    })),
+            )
     }
 
     /// renders while logged out — no session/blueprint/chat UI is reachable
@@ -14663,12 +14691,55 @@ impl BlueprintPanel {
             .ok();
     }
 
+    /// Shown in an empty chat when I-mode is on and there's no session: the
+    /// two ways into one, as buttons, so nobody has to hunt through a menu.
+    fn render_start_or_join(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .m_2()
+            .p_3()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(Label::new("Work with your team"))
+            .child(
+                Label::new("Start a session and invite people, or join one with a link. Until then, this chat is just you and your AI.")
+                    .color(Color::Muted)
+                    .size(LabelSize::Small),
+            )
+            .child(
+                Button::new("blueprint_empty_start", "Start a team session")
+                    .full_width()
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .on_click(cx.listener(|panel, _, window, cx| panel.start_or_join(SessionForm::Create, window, cx))),
+            )
+            .child(
+                Button::new("blueprint_empty_join", "Join with an invite link")
+                    .full_width()
+                    .style(ButtonStyle::Outlined)
+                    .on_click(cx.listener(|panel, _, window, cx| panel.start_or_join(SessionForm::Join, window, cx))),
+            )
+    }
+
+    /// Opens the form to start or join a session, signing in first if needed.
+    fn start_or_join(&mut self, form: SessionForm, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.auth, AuthState::LoggedIn { .. }) {
+            self.open_session_form(form, window, cx);
+        } else {
+            self.login(window, cx);
+        }
+    }
+
     fn render_conversation_list(&self, _window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let empty_hint = match (CollabModeSetting::is_multi_user(cx), self.connection) {
             (false, _) => None,
             (true, ConnectionState::Connected) => Some("No messages yet. Say hi, or ask the AI something."),
-            (true, _) => Some("You can chat with the AI now. To work with others, start or join a session from the people menu next to the I-mode switch."),
+            (true, _) => None,
         };
+        // I-mode is on but there's no session yet: offer the two ways in.
+        let offer_a_session = CollabModeSetting::is_multi_user(cx)
+            && self.connection == ConnectionState::Disconnected
+            && self.session_form.is_none();
         let mut working: Vec<(&String, &AgentActivity)> = self
             .peer_agent_activity
             .iter()
@@ -14722,6 +14793,7 @@ impl BlueprintPanel {
                 this.children(empty_hint.map(|hint| {
                     div().p_2().child(Label::new(hint).color(Color::Muted).size(LabelSize::Small))
                 }))
+                .when(offer_a_session, |this| this.child(self.render_start_or_join(cx)))
             })
             .child(
                 gpui::list(
@@ -15251,10 +15323,10 @@ impl BlueprintPanel {
                     let models: Vec<LanguageModel> =
                         LanguageModelRegistry::read_global(cx).available_models(cx).collect();
                     if models.is_empty() {
-                        menu = menu.item(
-                            ui::ContextMenuEntry::new("No model yet: add your Claude key in Settings → AI")
-                                .disabled(true),
-                        );
+                        // No key yet: one click takes the person to where it goes.
+                        menu = menu.entry("Add your Claude key in Settings…", None, |window, cx| {
+                            open_ai_settings(window, cx);
+                        });
                     }
                     for model in models {
                         let weak_panel = weak_panel.clone();
@@ -18645,7 +18717,7 @@ mod tests {
         assert!(!cx.has_pending_prompt(), "Solo was already chosen on the home screen");
         assert_eq!(saved_work_mode(&fs).await.as_deref(), Some("single"), "saved, so it holds after a restart");
         assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "and it applies straight away");
-        assert!(!panel_is_open(&workspace, cx), "Solo is a normal editor: no team panel");
+        assert!(!panel_is_open(&workspace, cx), "Solo is a normal editor: the team panel is put away");
         assert_eq!(cx.update(|_, cx| workspace::welcome::take_how_to_work_request(cx)), None, "the choice is used once");
     }
 
@@ -18681,7 +18753,24 @@ mod tests {
 
         assert_eq!(saved_work_mode(&fs).await.as_deref(), Some("single"));
         assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)));
-        assert!(!panel_is_open(&workspace, cx));
+        assert!(!panel_is_open(&workspace, cx), "Solo is a normal editor: the team panel is put away");
+    }
+
+    #[gpui::test]
+    async fn the_switch_puts_the_team_panel_away_in_solo_and_brings_it_back(cx: &mut gpui::TestAppContext) {
+        let (workspace, _project, _fs, cx) = window_with_panel(&["/shopfront"], cx).await;
+        assert!(panel_is_open(&workspace, cx), "I-mode starts with the panel open");
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
+
+        panel.update_in(cx, |panel, window, cx| panel.toggle_i_mode(window, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "now Solo");
+        assert!(!panel_is_open(&workspace, cx), "Solo has no team panel");
+
+        panel.update_in(cx, |panel, window, cx| panel.toggle_i_mode(window, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "I-mode again");
+        assert!(panel_is_open(&workspace, cx), "and the panel is back");
     }
 
     #[gpui::test]

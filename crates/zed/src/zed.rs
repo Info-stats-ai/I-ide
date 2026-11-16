@@ -831,6 +831,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             if workspace.project().read(cx).visible_worktrees(cx).next().is_none() {
                 workspace.close_all_docks(window, cx);
             }
+            blueprint_panel::hide_when_solo(workspace, window, cx);
         })?;
 
         anyhow::Ok(())
