@@ -824,8 +824,13 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         // After the built-in panels, so a restored layout can include it.
         blueprint_panel::add_at_startup(workspace_handle.clone(), cx.clone()).await.log_err();
 
-        workspace_handle.update(cx, |workspace, cx| {
+        workspace_handle.update_in(cx, |workspace, window, cx| {
             workspace.finish_dock_restoration(cx);
+            // A window with no project is the home screen: just the choice of
+            // Solo or I-mode, with no side panels around it.
+            if workspace.project().read(cx).visible_worktrees(cx).next().is_none() {
+                workspace.close_all_docks(window, cx);
+            }
         })?;
 
         anyhow::Ok(())
