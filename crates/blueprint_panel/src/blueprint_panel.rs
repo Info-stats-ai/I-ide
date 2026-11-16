@@ -366,7 +366,77 @@ struct DecisionRecord {
 #[derive(Clone, Debug, Deserialize)]
 struct MemoryHit {
     kind: String,
+    /// Where it came from ("decided by people", "an agent said, unchecked",
+    /// ...); empty from servers older than the context safeguards.
+    #[serde(default)]
+    source: String,
     text: String,
+}
+
+impl MemoryHit {
+    fn prompt_line(&self) -> String {
+        let text = truncate_for_prompt(&self.text, 220);
+        if self.source.is_empty() { format!("- [{}] {text}", self.kind) } else { format!("- [{}] ({}) {text}", self.source, self.kind) }
+    }
+}
+
+/// Something a person marked wrong: an agent run, an agent step or the
+/// discussion summary. Every agent stops being given it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct ContextFlagRecord {
+    key: String,
+    flagged_by: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Where a part of an agent's context came from, so the agent can weigh it:
+/// facts read from the code, what people decided, what people said, what
+/// another AI claimed, and AI-written summaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Code,
+    People,
+    Chat,
+    Agent,
+    Summary,
+}
+
+impl Source {
+    fn tag(self) -> &'static str {
+        match self {
+            Source::Code => "[from code]",
+            Source::People => "[decided by people]",
+            Source::Chat => "[said in chat]",
+            Source::Agent => "[agent said, unchecked]",
+            Source::Summary => "[AI summary]",
+        }
+    }
+}
+
+/// A context section labelled with where it came from.
+fn sourced(source: Source, section: String) -> String {
+    if section.is_empty() { section } else { format!("{} {section}", source.tag()) }
+}
+
+/// Tells an agent how far to trust each label. Goes with every prompt that
+/// carries team context.
+const SOURCE_LEGEND: &str = "How far to trust each part of the team context, by its label:\n\
+- [from code]: read from the code itself (diffs, signatures, call sites, test results). Reliable.\n\
+- [decided by people]: a person pinned, asked for or flagged it. Follow it.\n\
+- [said in chat]: what people said. Context, not rules, unless it's pinned.\n\
+- [agent said, unchecked]: what another AI said or did. A hint: check it against the code before relying on it, and never pass it on as fact.\n\
+- [AI summary]: an AI-written summary. It can be wrong; pinned decisions and the code win when they disagree.";
+
+/// FNV-1a over the trimmed text, in hex. The server computes the same, so a
+/// flagged step has one key everywhere.
+fn text_key(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.trim().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// Parts of the live update a person can switch off (AI & sharing).
@@ -1215,9 +1285,24 @@ enum BlueprintMessage {
     },
     PinDecision {
         text: String,
+        // The decision this one takes the place of.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<i64>,
+        // Ask first if it may change a pinned decision (`decision_check`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        check: bool,
     },
     UnpinDecision {
         id: i64,
+    },
+    // "This is wrong": every agent stops being given it.
+    FlagContext {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    UnflagContext {
+        key: String,
     },
     // This person's verdict on a teammate's finished run.
     AgentRunReview {
@@ -1444,6 +1529,8 @@ enum ServerNotice {
         #[serde(default)]
         decisions: Vec<DecisionRecord>,
         #[serde(default)]
+        context_flags: Vec<ContextFlagRecord>,
+        #[serde(default)]
         claims: Vec<WireClaim>,
     },
     ChatPage {
@@ -1480,6 +1567,15 @@ enum ServerNotice {
     },
     Decisions {
         decisions: Vec<DecisionRecord>,
+    },
+    // A decision this person is pinning may change pinned ones: replace, or
+    // keep both?
+    DecisionCheck {
+        text: String,
+        related: Vec<DecisionRecord>,
+    },
+    ContextFlags {
+        flags: Vec<ContextFlagRecord>,
     },
     Claims {
         claims: Vec<WireClaim>,
@@ -2281,6 +2377,15 @@ pub struct BlueprintPanel {
     // The teammate's run this person is sending back, while they write why.
     sending_back: Option<(String, String)>,
     send_back_editor: Entity<Editor>,
+    /// What people flagged as wrong; withheld from every agent.
+    context_flags: Vec<ContextFlagRecord>,
+    /// The item this person is flagging, while they say what's wrong.
+    flagging: Option<String>,
+    flag_editor: Entity<Editor>,
+    /// A decision being pinned that may change pinned ones, and those ones.
+    decision_check: Option<(String, Vec<DecisionRecord>)>,
+    /// The server knows flags and decision checks.
+    server_has_safeguards: bool,
     session_form: Option<SessionForm>,
     session_menu_handle: PopoverMenuHandle<ContextMenu>,
     reconnect_attempts: u32,
@@ -2460,6 +2565,12 @@ impl BlueprintPanel {
             let send_back_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_placeholder_text("What should change? (optional)", window, cx);
+                editor
+            });
+
+            let flag_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("What's wrong? Agents are told. (optional)", window, cx);
                 editor
             });
 
@@ -2665,6 +2776,11 @@ impl BlueprintPanel {
                 private_paths_editor,
                 send_back_editor,
                 sending_back: None,
+                context_flags: Vec::new(),
+                flagging: None,
+                flag_editor,
+                decision_check: None,
+                server_has_safeguards: false,
                 share_terminal_runs: false,
                 share_mode: None,
                 accept_mode: None,
@@ -3097,6 +3213,11 @@ impl BlueprintPanel {
         let last_seen = self.brief_seen.borrow().get(asking_agent).copied().unwrap_or(0);
         let new_mark = |seq: u64| if seq > last_seen { "NEW " } else { "" };
         let mut sections: Vec<String> = Vec::new();
+        // Always first: what people flagged as wrong, whatever is switched off.
+        let flagged = self.flagged_context();
+        if !flagged.is_empty() {
+            sections.push(flagged);
+        }
         if self.brief_on("decisions") {
             let decisions = self.decisions_context();
             if !decisions.is_empty() {
@@ -3106,33 +3227,33 @@ impl BlueprintPanel {
         if self.brief_on("breaking") {
             let breaking = self.breaking_changes_context();
             if !breaking.is_empty() {
-                sections.push(breaking);
+                sections.push(sourced(Source::Code, breaking));
             }
             let impact = self.outgoing_impact_context();
             if !impact.is_empty() {
-                sections.push(impact);
+                sections.push(sourced(Source::Code, impact));
             }
         }
         let holds = self.intent_holds_context();
         if !holds.is_empty() {
-            sections.push(holds);
+            sections.push(sourced(Source::People, holds));
         }
         if self.brief_on("intents") {
             let intents = self.team_intents_context(&new_mark);
             if !intents.is_empty() {
-                sections.push(intents);
+                sections.push(sourced(Source::Code, intents));
             }
         }
         if self.brief_on("tests") {
             let tests = self.test_runs_context();
             if !tests.is_empty() {
-                sections.push(tests);
+                sections.push(sourced(Source::Code, tests));
             }
         }
         if self.brief_on("branches") {
             let branches = self.branches_context(&new_mark);
             if !branches.is_empty() {
-                sections.push(branches);
+                sections.push(sourced(Source::Code, branches));
             }
         }
         // The other AI on this machine.
@@ -3148,11 +3269,15 @@ impl BlueprintPanel {
             .iter()
             .rev()
             .filter(|step| step.agent != asking_agent && !self.hidden_from(&step.agent, asking_agent))
+            .filter(|step| !self.step_is_flagged(step))
             .take(4)
             .map(|step| format!("- {}{} [{}]: {}", new_mark(step.seq), step.agent, step.kind, truncate_for_prompt(&step.text, 140)))
             .collect();
         if self.brief_on("other_ai") && (!running.is_empty() || !own.is_empty()) {
-            sections.push(format!("Your user's other AI:\n{}", running.into_iter().chain(own).collect::<Vec<_>>().join("\n")));
+            sections.push(sourced(
+                Source::Agent,
+                format!("Your user's other AI:\n{}", running.into_iter().chain(own).collect::<Vec<_>>().join("\n")),
+            ));
         }
         if self.connection == ConnectionState::Connected {
             // What people just said: decisions usually live here.
@@ -3170,13 +3295,13 @@ impl BlueprintPanel {
                 .collect();
             chat.reverse();
             if self.brief_on("chat") && !chat.is_empty() {
-                sections.push(format!("Latest team chat, oldest first:\n{}", chat.join("\n")));
+                sections.push(sourced(Source::Chat, format!("Latest team chat, oldest first:\n{}", chat.join("\n"))));
             }
             let teammates: Vec<String> = self
                 .agent_runs
                 .iter()
                 .rev()
-                .filter(|run| run.user_id != LOCAL_SENDER_ID)
+                .filter(|run| run.user_id != LOCAL_SENDER_ID && !self.run_is_flagged(run))
                 .take(5)
                 .map(|run| {
                     let files = if run.files.is_empty() { String::new() } else { format!(" — files: {}", run.files.join(", ")) };
@@ -3229,28 +3354,28 @@ impl BlueprintPanel {
                 })
                 .collect();
             if self.brief_on("arrived") && !coming.is_empty() {
-                sections.push(format!(
+                sections.push(sourced(Source::Code, format!(
                     "Files teammates have saved but not sent yet. You can't read them, but these are their real \
                      signatures: call them exactly as written instead of waiting or writing stand-ins. The files \
                      arrive when their owner sends them.\n{}",
                     coming.join("\n")
-                ));
+                )));
             }
             if self.brief_on("arrived") && !arrived.is_empty() {
-                sections.push(format!(
+                sections.push(sourced(Source::Code, format!(
                     "Files teammates sent, newest first. Use what's in your copy as the real code: read it before \
                      calling into it, and replace any stand-in you wrote for it.\n{}",
                     arrived.join("\n")
-                ));
+                )));
             }
             if self.brief_on("teammates") && !teammates.is_empty() {
-                sections.push(format!(
+                sections.push(sourced(Source::Agent, format!(
                     "Teammates' agents, newest first. Their files reach your copy when they share them (see the files \
                      teammates sent). If you need one that isn't here yet, don't fake it with stand-in modules: build \
                      against its signatures if they're listed above, otherwise against the pinned decisions, and tell \
                      your user which file you still need.\n{}",
                     teammates.join("\n")
-                ));
+                )));
             }
             let claims: Vec<String> = self
                 .team_claims
@@ -3263,7 +3388,7 @@ impl BlueprintPanel {
                 })
                 .collect();
             if self.brief_on("claims") && !claims.is_empty() {
-                sections.push(format!("Being edited by others right now; don't touch these:\n{}", claims.join("\n")));
+                sections.push(sourced(Source::Code, format!("Being edited by others right now; don't touch these:\n{}", claims.join("\n"))));
             }
             let freed: Vec<String> = self
                 .freed_claims
@@ -3272,7 +3397,7 @@ impl BlueprintPanel {
                 .map(|(what, _)| format!("- {what}"))
                 .collect();
             if self.brief_on("freed") && !freed.is_empty() {
-                sections.push(format!("Just freed up; you can change these now if you were waiting:\n{}", freed.join("\n")));
+                sections.push(sourced(Source::Code, format!("Just freed up; you can change these now if you were waiting:\n{}", freed.join("\n"))));
             }
         }
         let sent_back: Vec<String> = self
@@ -3287,15 +3412,15 @@ impl BlueprintPanel {
             .take(3)
             .collect();
         if self.brief_on("sent_back") && !sent_back.is_empty() {
-            sections.push(format!("Your user's work the team sent back, and why:\n{}", sent_back.join("\n")));
+            sections.push(sourced(Source::People, format!("Your user's work the team sent back, and why:\n{}", sent_back.join("\n"))));
         }
         if self.brief_on("memory") && asking_agent == AGENT_PANEL_AGENT && !self.partner_memory.is_empty() {
             let lines: Vec<String> = self
                 .partner_memory
                 .iter()
-                .map(|hit| format!("- [{}] {}", hit.kind, truncate_for_prompt(&hit.text, 220)))
+                .map(MemoryHit::prompt_line)
                 .collect();
-            sections.push(format!("From team memory, most relevant to this task:\n{}", lines.join("\n")));
+            sections.push(format!("From team memory, most relevant to this task (each line says where it came from):\n{}", lines.join("\n")));
         }
         if sections.is_empty() {
             return None;
@@ -3324,12 +3449,128 @@ impl BlueprintPanel {
         cx.notify();
     }
 
+    /// Pins a decision. If it may change one already pinned, the server
+    /// asks first (`decision_check`) and the person chooses.
     fn pin_decision(&mut self, text: String, cx: &mut Context<Self>) {
         let text = truncate_for_prompt(text.trim(), 500);
         if text.is_empty() || self.connection != ConnectionState::Connected {
             return;
         }
-        self.send_wire_message(BlueprintMessage::PinDecision { text }, cx);
+        let check = self.server_has_safeguards;
+        self.send_wire_message(BlueprintMessage::PinDecision { text, replaces: None, check }, cx);
+    }
+
+    /// The answer to a decision check: `replaces` is the pinned decision the
+    /// new one takes the place of, or `None` to keep both.
+    fn resolve_decision_check(&mut self, replaces: Option<i64>, cx: &mut Context<Self>) {
+        let Some((text, _)) = self.decision_check.take() else {
+            return;
+        };
+        self.send_wire_message(BlueprintMessage::PinDecision { text, replaces, check: false }, cx);
+        cx.notify();
+    }
+
+    /// This person's id as the server knows it.
+    fn own_user_id(&self) -> Option<&str> {
+        match &self.auth {
+            AuthState::LoggedIn { user_id, .. } => Some(user_id.as_str()),
+            _ => None,
+        }
+    }
+
+    fn server_user_id<'a>(&'a self, user_id: &'a str) -> &'a str {
+        if user_id == LOCAL_SENDER_ID { self.own_user_id().unwrap_or(user_id) } else { user_id }
+    }
+
+    fn run_flag_key(&self, run: &AgentRunRecord) -> String {
+        format!("run:{}:{}", self.server_user_id(&run.user_id), run.run_id)
+    }
+
+    /// A step's key: who said it and what they said, as the server has it
+    /// (this person's own steps are shared with private paths masked).
+    fn step_flag_key(&self, step: &AgentStep) -> String {
+        let text = if step.user_id == LOCAL_SENDER_ID {
+            mask_private_mentions(&step.text, &self.private_paths)
+        } else {
+            step.text.clone()
+        };
+        format!("step:{}:{}", self.server_user_id(&step.user_id), text_key(&text))
+    }
+
+    fn flag_on(&self, key: &str) -> Option<&ContextFlagRecord> {
+        self.context_flags.iter().find(|flag| flag.key == key)
+    }
+
+    fn step_is_flagged(&self, step: &AgentStep) -> bool {
+        self.flag_on(&self.step_flag_key(step)).is_some()
+            || step.run_id.as_deref().is_some_and(|run_id| {
+                self.flag_on(&format!("run:{}:{run_id}", self.server_user_id(&step.user_id))).is_some()
+            })
+    }
+
+    fn run_is_flagged(&self, run: &AgentRunRecord) -> bool {
+        self.flag_on(&self.run_flag_key(run)).is_some()
+    }
+
+    fn digest_is_flagged(&self) -> bool {
+        self.flag_on("digest").is_some()
+    }
+
+    fn start_flagging(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.flagging = Some(key);
+        self.flag_editor.update(cx, |editor, cx| editor.clear(window, cx));
+        let focus = self.flag_editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn finish_flagging(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.flagging.take() else {
+            return;
+        };
+        let note = self.flag_editor.read(cx).text(cx);
+        self.flag_editor.update(cx, |editor, cx| editor.clear(window, cx));
+        let note = Some(redact_secrets(&truncate_for_prompt(note.trim(), 500))).filter(|note| !note.is_empty());
+        self.send_wire_message(BlueprintMessage::FlagContext { key, note }, cx);
+        cx.notify();
+    }
+
+    fn unflag_context(&mut self, key: String, cx: &mut Context<Self>) {
+        self.send_wire_message(BlueprintMessage::UnflagContext { key }, cx);
+    }
+
+    /// What people flagged as wrong, for agents: the flagged item itself is
+    /// no longer given to them, and this tells them not to rely on any copy
+    /// they already saw.
+    fn flagged_context(&self) -> String {
+        let describe = |flag: &ContextFlagRecord| -> Option<String> {
+            let what = if flag.key == "digest" {
+                "the earlier discussion summary (it's being rewritten)".to_string()
+            } else if let Some(run) = self.agent_runs.iter().find(|run| self.run_flag_key(run) == flag.key) {
+                format!("{}'s agent run \"{}\"", self.display_name(&run.user_id), truncate_for_prompt(&run.goal, 120))
+            } else if let Some(step) = self
+                .team_agent_steps
+                .iter()
+                .chain(self.own_agent_steps.iter())
+                .find(|step| self.step_flag_key(step) == flag.key)
+            {
+                format!("{}'s agent saying \"{}\"", self.display_name(&step.user_id), truncate_for_prompt(&step.text, 120))
+            } else {
+                // Flagged before this person joined and no longer in view:
+                // nothing here can carry it, so there's nothing to warn about.
+                return None;
+            };
+            let why = flag.note.as_deref().map(|note| format!(" Why: {note}")).unwrap_or_default();
+            Some(format!("- {what}, flagged by {}.{why}", self.display_name(&flag.flagged_by)))
+        };
+        let lines: Vec<String> = self.context_flags.iter().filter_map(describe).collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+        sourced(
+            Source::People,
+            format!("Flagged as wrong by the team; don't rely on or repeat these, even if you saw them earlier:\n{}", lines.join("\n")),
+        )
     }
 
     fn unpin_decision(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -3345,7 +3586,7 @@ impl BlueprintPanel {
             .iter()
             .map(|decision| format!("- {} (pinned by {})", truncate_for_prompt(&decision.text, 300), self.display_name(&decision.pinned_by)))
             .collect();
-        format!("Decisions the team pinned; follow them:\n{}", lines.join("\n"))
+        sourced(Source::People, format!("Decisions the team pinned; follow them:\n{}", lines.join("\n")))
     }
 
     /// Looks up team memory for the Agent panel's new task, for its live update.
@@ -4063,6 +4304,7 @@ impl BlueprintPanel {
             .rev()
             .filter(|run| run.is_finished())
             .filter(|run| !(run.user_id == LOCAL_SENDER_ID && self.hidden_from(&run.agent, asking_agent)))
+            .filter(|run| !self.run_is_flagged(run))
             .take(12)
             .collect();
         if finished.is_empty() {
@@ -4163,6 +4405,7 @@ impl BlueprintPanel {
             .team_agent_steps
             .iter()
             .rev()
+            .filter(|step| !self.step_is_flagged(step))
             .take(12)
             .map(|step| line(step, self.display_name(&step.user_id)))
             .collect();
@@ -4171,6 +4414,7 @@ impl BlueprintPanel {
             .iter()
             .rev()
             .filter(|step| step.agent != asking_agent && !self.hidden_from(&step.agent, asking_agent))
+            .filter(|step| !self.step_is_flagged(step))
             .take(10)
             .map(|step| line(step, "you".to_string()))
             .collect();
@@ -4183,23 +4427,26 @@ impl BlueprintPanel {
             .collect();
         let mut sections = Vec::new();
         if !teammates.is_empty() {
-            sections.push(format!("Latest steps from teammates' agents, newest first:\n{}", teammates.join("\n")));
+            sections.push(sourced(Source::Agent, format!("Latest steps from teammates' agents, newest first:\n{}", teammates.join("\n"))));
         }
         if !running_elsewhere.is_empty() {
-            sections.push(format!(
-                "This person's other AI is busy right now; don't redo or undo its work:\n{}",
-                running_elsewhere.join("\n")
+            sections.push(sourced(
+                Source::Agent,
+                format!("This person's other AI is busy right now; don't redo or undo its work:\n{}", running_elsewhere.join("\n")),
             ));
         }
         if !own.is_empty() {
-            sections.push(format!(
-                "Latest steps from this person's other AI (the Agent panel and the I-mode panel work as a pair), newest first:\n{}",
-                own.join("\n")
+            sections.push(sourced(
+                Source::Agent,
+                format!(
+                    "Latest steps from this person's other AI (the Agent panel and the I-mode panel work as a pair), newest first:\n{}",
+                    own.join("\n")
+                ),
             ));
         }
         let reviewed = self.agent_runs_context(asking_agent);
         if !reviewed.is_empty() {
-            sections.push(reviewed);
+            sections.push(sourced(Source::People, reviewed));
         }
         sections.join("\n\n")
     }
@@ -4432,6 +4679,9 @@ impl BlueprintPanel {
         self.agent_runs.retain(|run| run.user_id == LOCAL_SENDER_ID);
         self.expanded_runs.clear();
         self.decisions.clear();
+        self.decision_check = None;
+        self.context_flags.clear();
+        self.flagging = None;
         self.freed_claims.clear();
         self.partner_memory.clear();
         self.sending_back = None;
@@ -5565,7 +5815,8 @@ impl BlueprintPanel {
             true => format!(
                 "{}{}\n\nYou are one of several AI agents working for a team, each on a different person's machine. \
                  What the team has settled comes first; what everyone is doing right now comes with each request.\n\n\
-                 <team_knowledge>\n{}\n\nShared reference doc:\n{}\n</team_knowledge>",
+                 {SOURCE_LEGEND}\n\n\
+                 <team_knowledge>\n{}\n\nShared reference doc ([AI summary]):\n{}\n</team_knowledge>",
                 mode.system_prompt(),
                 ChatMode::SAFETY_RULES,
                 match self.team_knowledge() {
@@ -5578,7 +5829,8 @@ impl BlueprintPanel {
                 // Solo, the other half of the pair is the Agent panel.
                 partner if !partner.is_empty() => format!(
                     "{}{}\n\nThis person also has an AI in the Agent panel that can edit files and run commands. \
-                     Here is what it's doing — build on it and don't redo or undo it:\n\n{partner}",
+                     Here is what it's doing — build on it and don't redo or undo it, but check its claims against \
+                     the code:\n\n{SOURCE_LEGEND}\n\n{partner}",
                     mode.system_prompt(),
                     ChatMode::SAFETY_RULES,
                 ),
@@ -5651,10 +5903,10 @@ impl BlueprintPanel {
                     String::new()
                 } else {
                     format!(
-                        "\n\nFrom team memory, most relevant to this request:\n{}",
+                        "\n\nFrom team memory, most relevant to this request (each line says where it came from):\n{}",
                         memory
                             .iter()
-                            .map(|hit| format!("- [{}] {}", hit.kind, truncate_for_prompt(&hit.text, 220)))
+                            .map(MemoryHit::prompt_line)
                             .collect::<Vec<_>>()
                             .join("\n")
                     )
@@ -9364,8 +9616,13 @@ impl BlueprintPanel {
         if !decisions.is_empty() {
             sections.push(decisions);
         }
-        if !self.digest.is_empty() {
-            sections.push(format!("Summary of the team discussion so far:\n{}", self.digest));
+        let flagged = self.flagged_context();
+        if !flagged.is_empty() {
+            sections.push(flagged);
+        }
+        // A summary someone flagged stays out until it's rewritten.
+        if !self.digest.is_empty() && !self.digest_is_flagged() {
+            sections.push(sourced(Source::Summary, format!("Summary of the team discussion so far, written by an AI from the chat:\n{}", self.digest)));
         }
         sections.join("\n\n")
     }
@@ -9378,33 +9635,33 @@ impl BlueprintPanel {
         if self.brief_on("breaking") {
             let breaking = self.breaking_changes_context();
             if !breaking.is_empty() {
-                sections.push(breaking);
+                sections.push(sourced(Source::Code, breaking));
             }
             let impact = self.outgoing_impact_context();
             if !impact.is_empty() {
-                sections.push(impact);
+                sections.push(sourced(Source::Code, impact));
             }
         }
         let holds = self.intent_holds_context();
         if !holds.is_empty() {
-            sections.push(holds);
+            sections.push(sourced(Source::People, holds));
         }
         if self.brief_on("intents") {
             let intents = self.team_intents_context(&|_| "");
             if !intents.is_empty() {
-                sections.push(intents);
+                sections.push(sourced(Source::Code, intents));
             }
         }
         if self.brief_on("tests") {
             let tests = self.test_runs_context();
             if !tests.is_empty() {
-                sections.push(tests);
+                sections.push(sourced(Source::Code, tests));
             }
         }
         if self.brief_on("branches") {
             let branches = self.branches_context(&|_| "");
             if !branches.is_empty() {
-                sections.push(branches);
+                sections.push(sourced(Source::Code, branches));
             }
         }
         let steps = self.agent_steps_context(I_MODE_AGENT);
@@ -9431,7 +9688,7 @@ impl BlueprintPanel {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            sections.push(format!("Task board ({}):\n{tasks}", self.task_board.summary));
+            sections.push(sourced(Source::People, format!("Task board ({}):\n{tasks}", self.task_board.summary)));
         }
         let mut working: Vec<String> = self
             .peer_agent_activity
@@ -9448,7 +9705,7 @@ impl BlueprintPanel {
             .collect();
         working.sort();
         if !working.is_empty() {
-            sections.push(format!("Other agents right now:\n{}", working.join("\n")));
+            sections.push(sourced(Source::Agent, format!("Other agents right now:\n{}", working.join("\n"))));
         }
         let recent: Vec<String> = self
             .team_changes
@@ -9468,7 +9725,7 @@ impl BlueprintPanel {
             })
             .collect();
         if !recent.is_empty() {
-            sections.push(format!("Files teammates synced recently (newest first):\n{}", recent.join("\n")));
+            sections.push(sourced(Source::Code, format!("Files teammates synced recently (newest first):\n{}", recent.join("\n"))));
         }
         if !self.session_changes.is_empty() {
             let changed = self
@@ -9486,7 +9743,7 @@ impl BlueprintPanel {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            sections.push(format!("Every file changed this session:\n{changed}"));
+            sections.push(sourced(Source::Code, format!("Every file changed this session:\n{changed}")));
         }
         sections.join("\n\n")
     }
@@ -9501,7 +9758,8 @@ impl BlueprintPanel {
             Some(goal) => format!("Team session: {name}\nGoal: {goal}"),
             None => format!("Team session: {name}"),
         });
-        sections.push(format!("Who is working where:\n{}", self.live_activity_summary()));
+        sections.push(SOURCE_LEGEND.to_string());
+        sections.push(sourced(Source::Code, format!("Who is working where:\n{}", self.live_activity_summary())));
         let steps = self.agent_steps_context(AGENT_PANEL_AGENT);
         if !steps.is_empty() {
             sections.push(steps);
@@ -9511,9 +9769,9 @@ impl BlueprintPanel {
             sections.push(plan);
         }
         if !self.blueprint.is_empty() {
-            sections.push(format!(
-                "Shared reference (the team's agreed plan):\n{}",
-                truncate_for_prompt(&self.blueprint, 4_000)
+            sections.push(sourced(
+                Source::Summary,
+                format!("Shared reference (the team's agreed plan, AI-written):\n{}", truncate_for_prompt(&self.blueprint, 4_000)),
             ));
         }
         let team = self.team_context();
@@ -9536,7 +9794,7 @@ impl BlueprintPanel {
             .collect();
         chat.reverse();
         if !chat.is_empty() {
-            sections.push(format!("Latest team chat (oldest first):\n{}", chat.join("\n")));
+            sections.push(sourced(Source::Chat, format!("Latest team chat (oldest first):\n{}", chat.join("\n"))));
         }
         sections.join("\n\n")
     }
@@ -9605,7 +9863,7 @@ impl BlueprintPanel {
             .map(|claim| claim.path.clone())
             .collect();
         let handoff = format!(
-            "{prompt}\n\nYou're working in a team session. Other people and their agents are working at the same time.\n             - Files other agents are editing right now (don't touch them): {}\n             - Stay within your task's files; if you must change someone else's, say so instead of doing it.\n\n             Team context:\n{team}",
+            "{prompt}\n\nYou're working in a team session. Other people and their agents are working at the same time.\n             - Files other agents are editing right now (don't touch them): {}\n             - Stay within your task's files; if you must change someone else's, say so instead of doing it.\n\n             {SOURCE_LEGEND}\n\n             Team context:\n{team}",
             if taken.is_empty() { "none".to_string() } else { taken.join(", ") },
         );
         self.report_agent_activity(Some("working".to_string()), Some(task_title.clone()), cx);
@@ -10030,7 +10288,8 @@ impl BlueprintPanel {
                         role: Role::User,
                         content: vec![
                             format!(
-                                "Session goal: {goal}\n\nTeam state (task board, discussion summary, other agents, recent changes):\n{team_context}\n\n\
+                                "Session goal: {goal}\n\n{SOURCE_LEGEND}\nOnly put [agent said, unchecked] claims in the reference as open questions, never as facts.\n\n\
+                                 Team state (task board, discussion summary, other agents, recent changes):\n{team_context}\n\n\
                                  Recent conversation:\n{chat_context}\n\nProject:\n{project_overview}\n\nFiles open in the session:\n{file_context}\n\n\
                                  Who's working on what right now:\n{live_activity}\n\n\
                                  Pending plan awaiting approval:\n{pending_plan}"
@@ -10549,6 +10808,7 @@ impl BlueprintPanel {
                     agent_steps,
                     agent_runs,
                     decisions,
+                    context_flags,
                     claims,
                     previews,
                     github_repo,
@@ -10558,6 +10818,8 @@ impl BlueprintPanel {
                     join_requests,
                 } => {
                     self.server_takes_patches = features.iter().any(|feature| feature == "file_patch");
+                    self.server_has_safeguards = features.iter().any(|feature| feature == "context_safeguards");
+                    self.context_flags = context_flags;
                     self.main_branch = main_branch;
                     self.member_branches = branches.into_iter().map(|member| (member.user_id, member.branch)).collect();
                     self.peer_names.extend(peer_names);
@@ -10938,6 +11200,14 @@ impl BlueprintPanel {
                     self.decisions = decisions;
                     cx.notify();
                 }
+                ServerNotice::DecisionCheck { text, related } => {
+                    self.decision_check = Some((text, related));
+                    cx.notify();
+                }
+                ServerNotice::ContextFlags { flags } => {
+                    self.context_flags = flags;
+                    cx.notify();
+                }
                 ServerNotice::AgentStep(mut step) => {
                     if !self.is_own_sender(&step.user_id) {
                         self.step_seq += 1;
@@ -11216,6 +11486,8 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::AgentRun { .. })
             | Ok(BlueprintMessage::PinDecision { .. })
             | Ok(BlueprintMessage::UnpinDecision { .. })
+            | Ok(BlueprintMessage::FlagContext { .. })
+            | Ok(BlueprintMessage::UnflagContext { .. })
             | Ok(BlueprintMessage::AgentRunReview { .. })
             | Ok(BlueprintMessage::SetClaims { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
@@ -11238,6 +11510,8 @@ impl BlueprintPanel {
             self.send_invite(window, cx);
         } else if self.send_back_editor.focus_handle(cx).is_focused(window) {
             self.finish_sending_back(window, cx);
+        } else if self.flag_editor.focus_handle(cx).is_focused(window) {
+            self.finish_flagging(window, cx);
         } else if self.private_paths_editor.focus_handle(cx).is_focused(window) {
             self.save_private_paths(cx);
         } else if self.chat_input_editor.focus_handle(cx).is_focused(window) {
@@ -12694,6 +12968,8 @@ impl BlueprintPanel {
                 count => Some(format!("Changed {count} files: {}", run.files.join(", "))),
             };
             let id = |part: &str| SharedString::from(format!("blueprint_run_{part}_{key}"));
+            // Anyone can flag a finished run the team can see.
+            let flag_key = (run.is_finished() && (!own || run.shared)).then(|| self.run_flag_key(run));
 
             v_flex()
                 .id(id("card"))
@@ -12741,8 +13017,10 @@ impl BlueprintPanel {
                                     .child(Label::new(changes.len().to_string()).size(LabelSize::XSmall).color(Color::Warning))
                                     .tooltip(Tooltip::text(format!("Needs changes, from {}", names(changes.clone())))),
                             )
-                        }),
+                        })
+                        .children(flag_key.as_deref().and_then(|key| self.flag_button(key, cx))),
                 )
+                .children(flag_key.as_deref().and_then(|key| self.flag_status(key, cx)))
                 // Plan: the goal, in the person's own words.
                 .child(Label::new(truncate_for_prompt(&run.goal, 160)).size(LabelSize::Small))
                 // Finish: what changed, and the agent's last answer.
@@ -13218,6 +13496,145 @@ impl BlueprintPanel {
     }
 
     /// The team's pinned decisions, which every agent follows.
+    /// The small "flag as wrong" button on an agent run, an agent step or the
+    /// discussion summary.
+    fn flag_button(&self, key: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.server_has_safeguards || self.connection != ConnectionState::Connected || self.flag_on(key).is_some() {
+            return None;
+        }
+        let flag_key = key.to_string();
+        Some(
+            IconButton::new(SharedString::from(format!("blueprint_flag_{key}")), IconName::Warning)
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Muted)
+                .tooltip(Tooltip::text("Flag as wrong: every agent stops using it"))
+                .on_click(cx.listener(move |panel, _, window, cx| panel.start_flagging(flag_key.clone(), window, cx)))
+                .into_any_element(),
+        )
+    }
+
+    /// Under a flagged item: who flagged it and why, with Undo. While this
+    /// person is flagging it: the box for saying what's wrong.
+    fn flag_status(&self, key: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.flagging.as_deref() == Some(key) {
+            return Some(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(div().flex_1().child(self.flag_editor.clone()))
+                    .child(
+                        Button::new(SharedString::from(format!("blueprint_flag_cancel_{key}")), "Cancel")
+                            .label_size(LabelSize::XSmall)
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.flagging = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("blueprint_flag_confirm_{key}")), "Flag as wrong")
+                            .label_size(LabelSize::XSmall)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|panel, _, window, cx| panel.finish_flagging(window, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let flag = self.flag_on(key)?;
+        let why = flag.note.as_deref().map(|note| format!(": {note}")).unwrap_or_default();
+        let what_next = if key == "digest" { "It's being rewritten; agents don't get it meanwhile." } else { "Agents no longer use it." };
+        let flag_key = key.to_string();
+        Some(
+            h_flex()
+                .w_full()
+                .gap_1()
+                .items_start()
+                .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Warning))
+                .child(
+                    div().flex_1().min_w(gpui::px(0.)).child(
+                        Label::new(format!("Flagged as wrong by {}{why}. {what_next}", self.display_name(&flag.flagged_by)))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning),
+                    ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("blueprint_unflag_{key}")), "Undo")
+                        .label_size(LabelSize::XSmall)
+                        .start_icon(Icon::new(IconName::Undo).size(IconSize::XSmall))
+                        .tooltip(Tooltip::text("Not wrong after all: agents can use it again"))
+                        .on_click(cx.listener(move |panel, _, _, cx| panel.unflag_context(flag_key.clone(), cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Shown above the message box when a decision being pinned may change
+    /// one already pinned: the person chooses, nothing is replaced silently.
+    fn render_decision_check(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let (text, related) = self.decision_check.as_ref()?;
+        Some(
+            v_flex()
+                .px_2()
+                .py_1p5()
+                .gap_1()
+                .bg(cx.theme().colors().editor_background)
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(IconName::Pin).size(IconSize::XSmall).color(Color::Warning))
+                        .child(Label::new("This may change a pinned decision").size(LabelSize::Small)),
+                )
+                .child(Label::new(format!("New: {}", truncate_for_prompt(text, 200))).size(LabelSize::XSmall))
+                .children(related.iter().map(|decision| {
+                    let id = decision.id;
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .items_start()
+                        .child(
+                            div().flex_1().min_w(gpui::px(0.)).child(
+                                Label::new(format!(
+                                    "Pinned by {}: {}",
+                                    self.display_name(&decision.pinned_by),
+                                    truncate_for_prompt(&decision.text, 200)
+                                ))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                            ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("blueprint_replace_decision_{id}")), "Replace it")
+                                .label_size(LabelSize::XSmall)
+                                .style(ButtonStyle::Filled)
+                                .start_icon(Icon::new(IconName::Replace).size(IconSize::XSmall))
+                                .tooltip(Tooltip::text("The new decision takes this one's place; agents stop getting the old one"))
+                                .on_click(cx.listener(move |panel, _, _, cx| panel.resolve_decision_check(Some(id), cx))),
+                        )
+                }))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("blueprint_decision_cancel", "Cancel")
+                                .label_size(LabelSize::XSmall)
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    panel.decision_check = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("blueprint_decision_keep_both", "Keep both")
+                                .label_size(LabelSize::XSmall)
+                                .tooltip(Tooltip::text("They don't conflict: pin the new one next to the old"))
+                                .on_click(cx.listener(|panel, _, _, cx| panel.resolve_decision_check(None, cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_decisions(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.decisions.is_empty() {
             return None;
@@ -13271,17 +13688,32 @@ impl BlueprintPanel {
                 .child(Label::new("Other agent steps").color(Color::Muted).size(LabelSize::Small))
                 .children(loose.into_iter().enumerate().map(|(index, step)| {
                     let place = step.path.as_deref().map(|path| format!(" · {path}")).unwrap_or_default();
-                    h_flex()
-                        .id(SharedString::from(format!("blueprint_step_{index}")))
+                    let flag_key = self.step_flag_key(step);
+                    v_flex()
                         .w_full()
-                        .gap_1p5()
-                        .child(Icon::new(step_icon(&step.agent, &step.kind)).size(IconSize::XSmall).color(Color::Muted))
-                        .child(Indicator::dot().color(Color::Custom(self.person_color(&step.user_id, cx))))
+                        .gap_0p5()
                         .child(
-                            Label::new(format!("{} · {}{place}: {}", self.display_name(&step.user_id), step.agent, truncate_for_prompt(&step.text, 120)))
-                                .size(LabelSize::XSmall)
-                                .truncate(),
+                            h_flex()
+                                .id(SharedString::from(format!("blueprint_step_{index}")))
+                                .w_full()
+                                .gap_1p5()
+                                .child(Icon::new(step_icon(&step.agent, &step.kind)).size(IconSize::XSmall).color(Color::Muted))
+                                .child(Indicator::dot().color(Color::Custom(self.person_color(&step.user_id, cx))))
+                                .child(
+                                    div().flex_1().min_w(gpui::px(0.)).child(
+                                        Label::new(format!(
+                                            "{} · {}{place}: {}",
+                                            self.display_name(&step.user_id),
+                                            step.agent,
+                                            truncate_for_prompt(&step.text, 120)
+                                        ))
+                                        .size(LabelSize::XSmall)
+                                        .truncate(),
+                                    ),
+                                )
+                                .children(self.flag_button(&flag_key, cx)),
                         )
+                        .children(self.flag_status(&flag_key, cx))
                 }))
                 .into_any_element(),
         )
@@ -13338,7 +13770,20 @@ impl BlueprintPanel {
                         .p_2()
                         .border_b_1()
                         .border_color(cx.theme().colors().border)
-                        .child(Label::new("Discussion summary").size(LabelSize::Small).color(Color::Muted))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Label::new("Discussion summary").size(LabelSize::Small).color(Color::Muted))
+                                .child(
+                                    div().id("blueprint_digest_source").child(Label::new("· written by AI").size(LabelSize::XSmall).color(Color::Muted)).tooltip(
+                                        Tooltip::text("An AI wrote this from the team chat. Agents are told it can be wrong: pinned decisions and the code win."),
+                                    ),
+                                )
+                                .child(div().flex_1())
+                                .children(self.flag_button("digest", cx)),
+                        )
+                        .children(self.flag_status("digest", cx))
                         .children(self.digest_markdown.clone().map(|markdown| {
                             div()
                                 .text_xs()
@@ -14813,6 +15258,7 @@ impl BlueprintPanel {
                         ),
                 )
             })
+            .children(self.render_decision_check(cx))
             // Solo or in a session: what the other half of the pair is doing.
             .children(self.render_partner_status())
             .child(self.render_composer_utility_row(cx))
@@ -17191,6 +17637,56 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_keys_match_the_servers() {
+        // The same FNV-1a vectors the server's memory tests check, so a step
+        // flagged in the app is the step team memory withholds.
+        assert_eq!(text_key(""), "cbf29ce484222325");
+        assert_eq!(text_key("a"), "af63dc4c8601ec8c");
+        assert_eq!(text_key("  a \n"), text_key("a"));
+        assert_ne!(text_key("refunds round down"), text_key("refunds round up"));
+    }
+
+    #[test]
+    fn every_context_section_says_where_it_came_from() {
+        assert_eq!(sourced(Source::Code, "Tests after changes:\n- passed".into()), "[from code] Tests after changes:\n- passed");
+        assert_eq!(sourced(Source::Agent, String::new()), "", "an empty section stays empty");
+        // The legend explains every label an agent can meet.
+        for source in [Source::Code, Source::People, Source::Chat, Source::Agent, Source::Summary] {
+            assert!(SOURCE_LEGEND.contains(source.tag()), "{} is missing from the legend", source.tag());
+        }
+        let hit = |source: &str| MemoryHit { kind: "step".into(), source: source.into(), text: "ids start at ORD".into() };
+        assert_eq!(hit("an agent said, unchecked").prompt_line(), "- [an agent said, unchecked] (step) ids start at ORD");
+        assert_eq!(hit("").prompt_line(), "- [step] ids start at ORD", "an older server sends no source");
+    }
+
+    #[test]
+    fn safeguard_messages_match_the_server() {
+        let json = |message: &BlueprintMessage| serde_json::to_value(message).unwrap();
+        assert_eq!(
+            json(&BlueprintMessage::PinDecision { text: "Fees are 50c".into(), replaces: None, check: true }),
+            serde_json::json!({"type": "pin_decision", "text": "Fees are 50c", "check": true})
+        );
+        assert_eq!(
+            json(&BlueprintMessage::PinDecision { text: "Fees are 50c".into(), replaces: Some(4), check: false }),
+            serde_json::json!({"type": "pin_decision", "text": "Fees are 50c", "replaces": 4})
+        );
+        assert_eq!(
+            json(&BlueprintMessage::FlagContext { key: "run:u1:r1".into(), note: Some("wrong rounding".into()) }),
+            serde_json::json!({"type": "flag_context", "key": "run:u1:r1", "note": "wrong rounding"})
+        );
+        assert_eq!(json(&BlueprintMessage::UnflagContext { key: "digest".into() }), serde_json::json!({"type": "unflag_context", "key": "digest"}));
+
+        let check: ServerNotice = serde_json::from_str(
+            r#"{"type":"decision_check","text":"Fees are 50c","related":[{"id":4,"text":"Fees are 25c","pinned_by":"u1","created_at":"x"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(check, ServerNotice::DecisionCheck { ref text, ref related } if text == "Fees are 50c" && related[0].id == 4));
+        let flags: ServerNotice =
+            serde_json::from_str(r#"{"type":"context_flags","flags":[{"key":"digest","flagged_by":"u2","note":null,"at":"x"}]}"#).unwrap();
+        assert!(matches!(flags, ServerNotice::ContextFlags { ref flags } if flags[0].key == "digest" && flags[0].note.is_none()));
+    }
 
     #[test]
     fn a_terminal_run_reads_as_command_outcome_and_output() {
