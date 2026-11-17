@@ -35,6 +35,9 @@ markdown.workspace = true
 menu.workspace = true
 project.workspace = true
 prompt_store.workspace = true
+sandbox.workspace = true
+agent_settings.workspace = true
+feature_flags.workspace = true
 terminal.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 rpc.workspace = true

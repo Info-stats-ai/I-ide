@@ -2365,6 +2365,10 @@ pub struct BlueprintPanel {
     // What this person shares of their agents' work; see `SharingLevel`.
     sharing_level: SharingLevel,
     sharing_paused: bool,
+    /// Held while in a team session: macOS slows apps it thinks are idle in
+    /// the background ("App Nap"), and a slowed app misses the server's ping
+    /// and gets dropped from the session.
+    stay_awake: Option<gpui::ActivityGuard>,
     // Whether shared steps are kept for team memory, or only shown live.
     remember_shared_steps: bool,
     private_paths: Vec<String>,
@@ -2826,6 +2830,7 @@ impl BlueprintPanel {
                 peer_agent_activity: HashMap::default(),
                 sharing_level: SharingLevel::default(),
                 sharing_paused: false,
+                stay_awake: None,
                 remember_shared_steps: false,
                 private_paths: Vec::new(),
                 private_paths_editor,
@@ -4489,7 +4494,7 @@ impl BlueprintPanel {
             return String::new();
         }
         let describe = |run: &AgentRunRecord| {
-            let who = if run.user_id == LOCAL_SENDER_ID { "this person's agent".to_string() } else { format!("{}'s agent", self.display_name(&run.user_id)) };
+            let who = run_owner_label(run.user_id == LOCAL_SENDER_ID, &run.agent, asking_agent, &self.display_name(&run.user_id));
             let files = if run.files.is_empty() { String::new() } else { format!(" (files: {})", run.files.join(", ")) };
             format!("{who}: \"{}\"{files}", run.goal)
         };
@@ -4791,6 +4796,7 @@ impl BlueprintPanel {
     fn reset_session_state(&mut self, cx: &mut Context<Self>) {
         self.outgoing = None;
         self.connection = ConnectionState::Disconnected;
+        self.stay_awake = None;
         collab_sync_indicator::set_session_active(cx, false);
         self.current_session_id = None;
         self.current_session_name = None;
@@ -5992,6 +5998,8 @@ impl BlueprintPanel {
             })
             .ok()
             .flatten();
+        // The AI's commands follow the same sandbox rules as the Agent panel's.
+        let sandbox_rules = command_sandbox_rules(cx);
         // The system message is what the provider caches across steps and
         // requests, so it holds only what changes slowly: the rules, what the
         // team has settled, and the shared reference. Everything live goes
@@ -6283,8 +6291,9 @@ impl BlueprintPanel {
                             cx.background_spawn({
                                 let name = tool_use.name.to_string();
                                 let workspace_root = workspace_root.clone();
+                                let sandbox_rules = sandbox_rules.clone();
                                 async move {
-                                    execute_agent_tool(&name, &input, workspace_root.as_deref(), &executor).await
+                                    execute_agent_tool(&name, &input, workspace_root.as_deref(), sandbox_rules.as_ref(), &executor).await
                                 }
                             })
                             .await
@@ -9205,9 +9214,11 @@ impl BlueprintPanel {
                 id
             })?;
             let executor = cx.background_executor().clone();
+            let sandbox_rules = this.update(cx, |_, cx| command_sandbox_rules(cx))?;
             let task = cx.background_spawn(async move {
                 let started = std::time::Instant::now();
-                let result = run_shell_command(&command, &root, &executor).await;
+                let rules = sandbox_rules.as_ref().map(|rules| (rules, root.as_path()));
+                let result = run_shell_command(&command, &root, rules, &executor).await;
                 (result, started.elapsed().as_secs_f32())
             });
             this.update(cx, |panel, cx| {
@@ -16677,6 +16688,7 @@ async fn execute_agent_tool(
     name: &str,
     input: &serde_json::Value,
     workspace_root: Option<&std::path::Path>,
+    sandbox_rules: Option<&CommandSandboxRules>,
     executor: &gpui::BackgroundExecutor,
 ) -> AgentToolResult {
     let Some(root) = workspace_root else {
@@ -16813,7 +16825,7 @@ async fn execute_agent_tool(
                     Err(error) => return AgentToolResult::failure(format!("Error: {error}"), error.to_string()),
                 },
             };
-            run_shell_command(command, &cwd, executor).await
+            run_shell_command(command, &cwd, sandbox_rules.map(|rules| (rules, root)), executor).await
         }
         // Answered by the panel, which holds the code index and the editor.
         "find_code" | "find_references" | "go_to_definition" | "rename_symbol" | "get_diagnostics" | "show_code" => AgentToolResult::failure(
@@ -16994,6 +17006,66 @@ fn is_read_only_command(command: &str) -> bool {
     shell_parts(command).is_some_and(|parts| parts.iter().all(|(_, part)| is_read_only_segment(part)))
 }
 
+/// How the AIs' terminal commands are sandboxed: the same settings as the
+/// Agent panel's terminal (Settings → AI → sandbox), so both AIs live by one
+/// set of rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommandSandboxRules {
+    /// Write anywhere (the "allow all writes" setting); otherwise only inside
+    /// the project.
+    write_anywhere: bool,
+    network: sandbox::SandboxNetPolicy,
+}
+
+/// The sandbox rules for AI commands, or `None` where there's no sandbox:
+/// a platform without one, or someone turned it off in settings.
+fn command_sandbox_rules(cx: &App) -> Option<CommandSandboxRules> {
+    use feature_flags::FeatureFlagAppExt as _;
+    if !cfg!(any(target_os = "macos", target_os = "linux")) || !cx.has_flag::<feature_flags::SandboxingFeatureFlag>() {
+        return None;
+    }
+    let permissions = &agent_settings::AgentSettings::get_global(cx).sandbox_permissions;
+    sandbox_rules_from(permissions.allow_unsandboxed, permissions.allow_fs_write_all, permissions.allow_all_hosts, &permissions.network_hosts)
+}
+
+fn sandbox_rules_from(allow_unsandboxed: bool, allow_fs_write_all: bool, allow_all_hosts: bool, network_hosts: &[String]) -> Option<CommandSandboxRules> {
+    if allow_unsandboxed {
+        return None;
+    }
+    let network = if allow_all_hosts {
+        sandbox::SandboxNetPolicy::Unrestricted
+    } else if network_hosts.is_empty() {
+        sandbox::SandboxNetPolicy::Blocked
+    } else {
+        sandbox::SandboxNetPolicy::Restricted { allowed_domains: network_hosts.to_vec() }
+    };
+    Some(CommandSandboxRules { write_anywhere: allow_fs_write_all, network })
+}
+
+/// The sandbox for one command: writes only inside the project (unless the
+/// rules allow more), and the project's `.git` readable but never writable.
+fn sandbox_policy(rules: &CommandSandboxRules, root: &std::path::Path) -> Result<sandbox::SandboxPolicy, String> {
+    let capture = |path: &std::path::Path| sandbox::HostFilesystemLocation::capture(path).map_err(|error| format!("{}: {error}", path.display()));
+    let git = root.join(".git");
+    let protected_paths = if git.exists() { vec![capture(&git)?] } else { Vec::new() };
+    let fs = if rules.write_anywhere {
+        sandbox::SandboxFsPolicy::Unrestricted { protected_paths }
+    } else {
+        sandbox::SandboxFsPolicy::Restricted { writable_paths: vec![capture(root)?], protected_paths }
+    };
+    Ok(sandbox::SandboxPolicy { fs, network: rules.network.clone() })
+}
+
+/// Who did a run, as the AI reading the context should understand it: its own
+/// earlier work, this person's other AI (the pair), or a teammate's AI.
+fn run_owner_label(by_this_person: bool, run_agent: &str, asking_agent: &str, teammate: &str) -> String {
+    match (by_this_person, run_agent == asking_agent) {
+        (true, true) => "you (this AI), earlier".to_string(),
+        (true, false) => format!("this person's {run_agent}"),
+        (false, _) => format!("{teammate}'s {run_agent}"),
+    }
+}
+
 /// What catching up does with one team file.
 #[derive(Debug, PartialEq, Eq)]
 enum CatchUp {
@@ -17137,14 +17209,51 @@ fn calls_for(change: &breaking_changes::SignatureChange, calls: &[breaking_chang
 async fn run_shell_command(
     command: &str,
     cwd: &std::path::Path,
+    sandbox: Option<(&CommandSandboxRules, &std::path::Path)>,
     executor: &gpui::BackgroundExecutor,
 ) -> AgentToolResult {
     let short_command: String = command.chars().take(60).collect();
-    let mut child = util::command::new_command("sh");
+    let plain = sandbox::CommandAndArgs {
+        program: "sh".to_string(),
+        args: vec!["-c".to_string(), command.to_string()],
+        env: std::env::vars().collect(),
+        cwd: Some(cwd.to_path_buf()),
+    };
+    // Inside the sandbox when the rules say so. If it can't be set up, the
+    // command doesn't run: it never quietly runs without one.
+    let (wrapped, sandbox_guard) = match sandbox {
+        None => (plain, None),
+        Some((rules, root)) => {
+            let started = sandbox_policy(rules, root)
+                .and_then(|policy| sandbox::Sandbox::new(policy).map_err(|error| format!("{error:?}")));
+            match started {
+                Ok(mut guard) => match guard.wrap(&plain).await {
+                    Ok(wrapped) => (
+                        sandbox::CommandAndArgs { program: wrapped.program, args: wrapped.args, env: wrapped.env, cwd: wrapped.cwd },
+                        Some(guard),
+                    ),
+                    Err(error) => {
+                        return AgentToolResult::failure(
+                            format!("The command wasn't run: the sandbox couldn't wrap it ({error:?})."),
+                            format!("`{short_command}` not run: sandbox error"),
+                        );
+                    }
+                },
+                Err(error) => {
+                    return AgentToolResult::failure(
+                        format!("The command wasn't run: the sandbox couldn't start ({error})."),
+                        format!("`{short_command}` not run: sandbox error"),
+                    );
+                }
+            }
+        }
+    };
+    let mut child = util::command::new_command(&wrapped.program);
     child
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
+        .args(&wrapped.args)
+        .env_clear()
+        .envs(&wrapped.env)
+        .current_dir(wrapped.cwd.as_deref().unwrap_or(cwd))
         .stdin(util::command::Stdio::null())
         .stdout(util::command::Stdio::piped())
         .stderr(util::command::Stdio::piped())
@@ -17164,6 +17273,11 @@ async fn run_shell_command(
             );
         }
     };
+    // The sandbox's own files must outlive the command; drop it off this
+    // thread, since dropping can wait on its helper.
+    if let Some(guard) = sandbox_guard {
+        std::thread::spawn(move || drop(guard));
+    }
     let output = match output {
         Ok(output) => output,
         Err(error) => {
@@ -17771,6 +17885,7 @@ async fn run_blueprint_connection(
 
     this.update_in(cx, |panel, _window, cx| {
         panel.connection = ConnectionState::Connected;
+        panel.stay_awake = Some(cx.background_executor().prevent_app_nap("In a team session"));
         panel.reconnect_attempts = 0;
         collab_sync_indicator::set_session_active(cx, true);
         panel.outgoing = Some(outgoing_tx);
@@ -18308,6 +18423,65 @@ mod tests {
     }
 
     #[test]
+    fn each_ai_knows_which_runs_were_its_own() {
+        // The I-mode AI once described its own run as the Agent panel's,
+        // because both were labelled "this person's agent".
+        assert_eq!(run_owner_label(true, I_MODE_AGENT, I_MODE_AGENT, "Alice"), "you (this AI), earlier");
+        assert_eq!(run_owner_label(true, AGENT_PANEL_AGENT, I_MODE_AGENT, "Alice"), "this person's Agent panel");
+        assert_eq!(run_owner_label(true, I_MODE_AGENT, AGENT_PANEL_AGENT, "Alice"), "this person's I-mode agent");
+        assert_eq!(run_owner_label(false, I_MODE_AGENT, I_MODE_AGENT, "Carol"), "Carol's I-mode agent");
+    }
+
+    #[test]
+    fn the_ai_sandbox_follows_the_agent_panels_settings() {
+        assert_eq!(sandbox_rules_from(true, false, false, &[]), None, "turned off in settings");
+        let default = sandbox_rules_from(false, false, false, &[]).unwrap();
+        assert!(!default.write_anywhere);
+        assert_eq!(default.network, sandbox::SandboxNetPolicy::Blocked);
+        let hosts = vec!["pypi.org".to_string()];
+        assert_eq!(
+            sandbox_rules_from(false, false, false, &hosts).unwrap().network,
+            sandbox::SandboxNetPolicy::Restricted { allowed_domains: hosts.clone() }
+        );
+        assert_eq!(sandbox_rules_from(false, true, true, &[]).unwrap(), CommandSandboxRules { write_anywhere: true, network: sandbox::SandboxNetPolicy::Unrestricted });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn sandboxed_commands_write_inside_the_project_and_nowhere_else(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join(".git")).unwrap();
+        let root = project.path();
+        let rules = sandbox_rules_from(false, false, false, &[]).unwrap();
+        let executor = cx.executor();
+        let run = |command: String| {
+            let executor = executor.clone();
+            let root = root.to_path_buf();
+            let rules = rules.clone();
+            async move { run_shell_command(&command, &root, Some((&rules, &root)), &executor).await }
+        };
+
+        let inside = run("echo made > made.txt && cat made.txt".to_string()).await;
+        assert!(!inside.is_error, "{}", inside.output);
+        assert_eq!(std::fs::read_to_string(root.join("made.txt")).unwrap(), "made\n");
+
+        let outside_file = elsewhere.path().join("escaped.txt");
+        let outside = run(format!("echo escaped > '{}'", outside_file.display())).await;
+        assert!(outside.is_error, "writing outside the project is refused: {}", outside.output);
+        assert!(!outside_file.exists(), "nothing was written outside the project");
+
+        let git = run("echo x > .git/HEAD".to_string()).await;
+        assert!(git.is_error, ".git stays read-only: {}", git.output);
+        assert!(!root.join(".git/HEAD").exists());
+
+        // Reading anywhere still works.
+        let read = run("ls /".to_string()).await;
+        assert!(!read.is_error, "{}", read.output);
+    }
+
+    #[test]
     fn read_only_commands_run_without_asking_and_nothing_else_does() {
         // The commands the AIs really ran in the three-person test.
         for command in [
@@ -18453,7 +18627,7 @@ mod tests {
         let root_path = Some(root.path());
         let run = |name: &'static str, input: serde_json::Value| {
             let executor = executor.clone();
-            async move { execute_agent_tool(name, &input, root_path, &executor).await }
+            async move { execute_agent_tool(name, &input, root_path, None, &executor).await }
         };
 
         let created = run(
@@ -18506,7 +18680,7 @@ mod tests {
         assert!(command.output.starts_with("exit 3\n"), "{}", command.output);
         assert!(command.output.contains("three"), "{}", command.output);
 
-        let no_project = execute_agent_tool("read_file", &serde_json::json!({"path": "a"}), None, &executor).await;
+        let no_project = execute_agent_tool("read_file", &serde_json::json!({"path": "a"}), None, None, &executor).await;
         assert!(no_project.is_error);
     }
 
