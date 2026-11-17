@@ -5,7 +5,7 @@ mod mcp_server;
 mod page_check;
 mod team_code;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -415,6 +415,17 @@ impl Source {
             Source::Summary => "[AI summary]",
         }
     }
+}
+
+/// What goes to the AI once every clarifying question has a picked answer:
+/// one line per question, in order. `None` while any is still open.
+fn plan_answers_text(questions: &[String], chosen: &BTreeMap<usize, String>) -> Option<String> {
+    let lines: Option<Vec<String>> = questions
+        .iter()
+        .enumerate()
+        .map(|(index, question)| chosen.get(&index).map(|answer| format!("{question} {answer}")))
+        .collect();
+    lines.map(|lines| lines.join("\n"))
 }
 
 /// The team chat as context for an AI. People in it talk to each other and
@@ -2396,6 +2407,10 @@ pub struct BlueprintPanel {
     agent_written_paths: HashSet<String>,
     // Files whose last commit was looked up for their first share.
     first_shares_checked: HashSet<String>,
+    // Answers picked so far to a plan's clarifying questions, by the
+    // message's text (older messages loading above shift positions) and
+    // question; they go out together once every question has one.
+    plan_answers: HashMap<SharedString, BTreeMap<usize, String>>,
     // Files this panel's agent edited in an open editor and hasn't saved yet.
     // They're saved before its next read or command, and when its run ends.
     agent_edits_to_save: HashSet<String>,
@@ -2869,6 +2884,7 @@ impl BlueprintPanel {
                 branch_activity: VecDeque::new(),
                 agent_written_paths: HashSet::default(),
                 first_shares_checked: HashSet::default(),
+                plan_answers: HashMap::default(),
                 agent_edits_to_save: HashSet::default(),
                 team_changes: Vec::new(),
                 reviews: HashMap::default(),
@@ -3935,11 +3951,27 @@ impl BlueprintPanel {
         let _ = window;
     }
 
-    /// A clarifying question answered by clicking one of its answers.
-    fn answer_plan_question(&mut self, question: String, answer: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// One of a plan's clarifying questions answered by a click. The answers
+    /// go to the AI together, once each question has one.
+    fn answer_plan_question(
+        &mut self,
+        message: SharedString,
+        questions: Vec<String>,
+        question: usize,
+        answer: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = self.plan_answers.entry(message.clone()).or_default();
+        chosen.insert(question, answer);
+        let Some(text) = plan_answers_text(&questions, chosen) else {
+            cx.notify();
+            return;
+        };
+        self.plan_answers.remove(&message);
         self.set_compose_mode(Some(ChatMode::Plan), window, cx);
         self.chat_input_editor.update(cx, |editor, cx| {
-            editor.set_text(format!("{question} {answer}"), window, cx);
+            editor.set_text(text, window, cx);
         });
         self.send_chat(window, cx);
     }
@@ -4929,6 +4961,7 @@ impl BlueprintPanel {
         file_claims::clear_claims(cx);
         self.session_changes.clear();
         self.first_shares_checked.clear();
+        self.plan_answers.clear();
         self.peer_agent_activity.clear();
         self.team_agent_steps.clear();
         // Teammates' runs belong to the session; this person's stay with them.
@@ -15276,17 +15309,28 @@ impl BlueprintPanel {
         let reply = parse_plan_reply(text);
         if !reply.questions.is_empty() {
             let colors = cx.theme().colors();
-            let (border, hover) = (colors.border, colors.ghost_element_hover);
+            let (border, hover, picked_border) = (colors.border, colors.ghost_element_hover, colors.border_focused);
+            let questions: Vec<String> = reply.questions.iter().map(|(question, _)| question.clone()).collect();
+            let several = questions.len() > 1;
+            let chosen = self.plan_answers.get(text).cloned().unwrap_or_default();
+            let hint = if several {
+                "Pick an answer for each question; they're sent together. Or type your own answer below."
+            } else {
+                "Or type your own answer below."
+            };
             return v_flex()
                 .pt_1()
                 .gap_2()
                 .children(reply.questions.into_iter().enumerate().map(|(q, (question, options))| {
+                    let picked = chosen.get(&q).cloned();
                     v_flex()
                         .gap_1()
                         .child(Label::new(question.clone()).size(LabelSize::Small).weight(gpui::FontWeight::MEDIUM))
                         .children(options.into_iter().enumerate().map(|(o, option)| {
-                            let question = question.clone();
+                            let questions = questions.clone();
+                            let message = text.clone();
                             let answer = option.clone();
+                            let is_picked = picked.as_deref() == Some(option.as_str());
                             h_flex()
                                 .id(SharedString::from(format!("blueprint_plan_answer_{index}_{q}_{o}")))
                                 .w_full()
@@ -15295,18 +15339,22 @@ impl BlueprintPanel {
                                 .py_1()
                                 .rounded_md()
                                 .border_1()
-                                .border_color(border)
+                                .border_color(if is_picked { picked_border } else { border })
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(hover))
-                                .child(Icon::new(IconName::ArrowRight).size(IconSize::XSmall).color(Color::Accent))
+                                .child(
+                                    Icon::new(if is_picked { IconName::Check } else { IconName::ArrowRight })
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Accent),
+                                )
                                 .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(option).size(LabelSize::Small)))
-                                .tooltip(Tooltip::text("Answer with this"))
+                                .tooltip(Tooltip::text(if several { "Pick this answer" } else { "Answer with this" }))
                                 .on_click(cx.listener(move |panel, _, window, cx| {
-                                    panel.answer_plan_question(question.clone(), answer.clone(), window, cx);
+                                    panel.answer_plan_question(message.clone(), questions.clone(), q, answer.clone(), window, cx);
                                 }))
                         }))
                 }))
-                .child(Label::new("Or type your own answer below.").size(LabelSize::XSmall).color(Color::Muted))
+                .child(Label::new(hint).size(LabelSize::XSmall).color(Color::Muted))
                 .into_any_element();
         }
         if !reply.is_plan {
@@ -18601,6 +18649,28 @@ mod tests {
         assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest > out.txt | tail"), None);
         assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest & rm -rf /"), None);
         assert_eq!(BlueprintPanel::command_prefix("echo $(rm -rf ~)"), None);
+    }
+
+    #[test]
+    fn plan_answers_go_together_once_every_question_has_one() {
+        // In the three-person test, picking the first of three answers sent
+        // it alone and left the other two questions unanswered.
+        let questions = vec!["Free shipping from?".to_string(), "Abroad too?".to_string(), "Cart page shows?".to_string()];
+        let mut chosen = BTreeMap::new();
+        chosen.insert(0, "$50".to_string());
+        assert_eq!(plan_answers_text(&questions, &chosen), None, "two still open");
+        chosen.insert(2, "A hint".to_string());
+        assert_eq!(plan_answers_text(&questions, &chosen), None, "one still open");
+        chosen.insert(1, "No".to_string());
+        assert_eq!(
+            plan_answers_text(&questions, &chosen).as_deref(),
+            Some("Free shipping from? $50\nAbroad too? No\nCart page shows? A hint"),
+            "all three, in the questions' order"
+        );
+        chosen.insert(0, "$40".to_string());
+        assert!(plan_answers_text(&questions, &chosen).unwrap().starts_with("Free shipping from? $40"), "a changed pick replaces the first");
+        let one = vec!["Which file?".to_string()];
+        assert_eq!(plan_answers_text(&one, &BTreeMap::from([(0, "cart.py".to_string())])).as_deref(), Some("Which file? cart.py"));
     }
 
     #[test]
