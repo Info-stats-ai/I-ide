@@ -753,6 +753,20 @@ fn private_paths_key(user_id: &str) -> String {
 
 /// Whether `path` is inside one of the folders or files a person marked
 /// private; their agents' steps there are never shared.
+/// What the team may see of an AI's (or an AI request's) words. If they
+/// mention a private path, or come from a run that touched a private file,
+/// the wording stays on this computer; teammates still see which shared
+/// files changed.
+fn team_safe_text(text: &str, private_paths: &[String], run_touched_private: bool) -> String {
+    if run_touched_private || mask_private_mentions(text, private_paths) != text {
+        PRIVATE_WORK_NOTE.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+const PRIVATE_WORK_NOTE: &str = "(This involves private files, so the wording isn't shared.)";
+
 fn path_is_private(path: &str, private_paths: &[String]) -> bool {
     private_paths.iter().any(|private| {
         let private = private.trim().trim_matches('/');
@@ -2378,6 +2392,9 @@ pub struct BlueprintPanel {
     // Whether shared steps are kept for team memory, or only shown live.
     remember_shared_steps: bool,
     private_paths: Vec<String>,
+    /// AI runs that read or wrote a private file: nothing they say is shared,
+    /// since a reply can quote private content without naming its path.
+    private_runs: HashSet<String>,
     private_paths_editor: Entity<Editor>,
     // Whether finished terminal tasks are shared too; off unless turned on.
     share_terminal_runs: bool,
@@ -2839,6 +2856,7 @@ impl BlueprintPanel {
                 stay_awake: None,
                 remember_shared_steps: false,
                 private_paths: Vec::new(),
+                private_runs: HashSet::new(),
                 private_paths_editor,
                 send_back_editor,
                 sending_back: None,
@@ -4407,7 +4425,7 @@ impl BlueprintPanel {
         let summary = run
             .summary
             .filter(|_| self.sharing_level.allows(StepKind::Result))
-            .map(|summary| mask_private_mentions(&summary, &self.private_paths));
+            .map(|summary| self.team_safe(&summary, Some(run_id)));
         if let Some(own) = self
             .agent_runs
             .iter_mut()
@@ -4419,7 +4437,7 @@ impl BlueprintPanel {
             BlueprintMessage::AgentRun {
                 run_id: run.run_id,
                 agent: run.agent,
-                goal: mask_private_mentions(&run.goal, &self.private_paths),
+                goal: self.team_safe(&run.goal, Some(run_id)),
                 status: run.status,
                 files,
                 summary,
@@ -4541,6 +4559,12 @@ impl BlueprintPanel {
         )
     }
 
+    /// `team_safe_text` with this person's private paths and runs.
+    fn team_safe(&self, text: &str, run_id: Option<&str>) -> String {
+        let touched = run_id.is_some_and(|run_id| self.private_runs.contains(run_id));
+        team_safe_text(text, &self.private_paths, touched)
+    }
+
     fn record_agent_step(
         &mut self,
         agent: &str,
@@ -4559,6 +4583,9 @@ impl BlueprintPanel {
             .as_deref()
             .is_some_and(|path| is_sensitive_path(path) || path_is_private(path, &self.private_paths))
         {
+            if let Some(run_id) = run_id {
+                self.private_runs.insert(run_id.to_string());
+            }
             return;
         }
         self.own_agent_steps.push_back(AgentStep {
@@ -4579,7 +4606,7 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected || self.sharing_paused || !share {
             return;
         }
-        let text = mask_private_mentions(&text, &self.private_paths);
+        let text = self.team_safe(&text, run_id);
         self.send_wire_message(
             BlueprintMessage::AgentStep {
                 agent: agent.to_string(),
@@ -5485,7 +5512,7 @@ impl BlueprintPanel {
         match (&self.auth, self.connection) {
             (AuthState::LoggedIn { user_id, .. }, ConnectionState::Connected) if !keep_private => {
                 let sender = user_id.clone();
-                let shared_text = if wants_ai { mask_private_mentions(&text, &self.private_paths) } else { text.clone() };
+                let shared_text = if wants_ai { self.team_safe(&text, None) } else { text.clone() };
                 self.send_wire_message(
                     BlueprintMessage::Chat {
                         sender,
@@ -6436,7 +6463,7 @@ impl BlueprintPanel {
                             panel.send_wire_message(
                                 BlueprintMessage::AiReply {
                                     label: label.clone(),
-                                    text: mask_private_mentions(&reply, &panel.private_paths),
+                                    text: panel.team_safe(&reply, run_id.as_deref()),
                                 },
                                 cx,
                             );
@@ -6575,7 +6602,7 @@ impl BlueprintPanel {
         let (status, detail) = if status.is_some() && !self.may_share_agent_work() {
             (None, None)
         } else {
-            (status, detail.map(|detail| mask_private_mentions(&detail, &self.private_paths)))
+            (status, detail.map(|detail| self.team_safe(&detail, None)))
         };
         self.send_wire_message(
             BlueprintMessage::AgentActivity {
@@ -9421,6 +9448,15 @@ impl BlueprintPanel {
         }
     }
 
+    /// Reloads a file's version list if it's open, so a version saved while
+    /// someone is looking at the list shows up in it.
+    fn refresh_open_history(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.history_open.as_deref() == Some(path) {
+            self.history_open = None;
+            self.toggle_file_history(path, cx);
+        }
+    }
+
     /// Shows (or hides) the kept versions of a file under its row.
     fn toggle_file_history(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.history_open.as_deref() == Some(path) {
@@ -11335,6 +11371,8 @@ impl BlueprintPanel {
                     origin,
                     content,
                 } => {
+                    // A new version exists: an open version list shows it.
+                    self.refresh_open_history(&path, cx);
                     if !self.is_own_sender(&sender) {
                         self.receive_team_file(sender, origin, path, content, cx);
                     }
@@ -11347,6 +11385,7 @@ impl BlueprintPanel {
                     hash,
                     patch,
                 } => {
+                    self.refresh_open_history(&path, cx);
                     if !self.is_own_sender(&sender) {
                         // Applied only to the exact version it was made from;
                         // otherwise the whole file is fetched instead.
@@ -18501,6 +18540,21 @@ mod tests {
         assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest > out.txt | tail"), None);
         assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest & rm -rf /"), None);
         assert_eq!(BlueprintPanel::command_prefix("echo $(rm -rf ~)"), None);
+    }
+
+    #[test]
+    fn private_work_is_never_described_to_the_team() {
+        let private = vec!["drafts".to_string()];
+        // The real request from the three-person test: the path was masked
+        // but the quoted private text still went to the team.
+        let request = "Create two files: drafts/pricing_ideas.txt saying 'Raise express shipping to 12 dollars next quarter', and shop/express_rate.py";
+        assert_eq!(team_safe_text(request, &private, false), PRIVATE_WORK_NOTE);
+        // A run that read a private file: even text that names no path stays here.
+        assert_eq!(team_safe_text("Express goes to 12 dollars next quarter.", &private, true), PRIVATE_WORK_NOTE);
+        // Everything else is shared as written.
+        assert_eq!(team_safe_text("Created shop/express_rate.py", &private, false), "Created shop/express_rate.py");
+        assert_eq!(team_safe_text("Created drafts.py", &private, false), "Created drafts.py", "a file merely named like the folder isn't private");
+        assert_eq!(team_safe_text("anything", &[], false), "anything");
     }
 
     #[test]
