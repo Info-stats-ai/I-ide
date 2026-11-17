@@ -2382,6 +2382,8 @@ pub struct BlueprintPanel {
     // Files this user's agent wrote since they were last synced, so a sync
     // is attributed to the agent and the user is reminded to share them.
     agent_written_paths: HashSet<String>,
+    // Files whose last commit was looked up for their first share.
+    first_shares_checked: HashSet<String>,
     // Files this panel's agent edited in an open editor and hasn't saved yet.
     // They're saved before its next read or command, and when its run ends.
     agent_edits_to_save: HashSet<String>,
@@ -2854,6 +2856,7 @@ impl BlueprintPanel {
                 next_branch_note_id: 0,
                 branch_activity: VecDeque::new(),
                 agent_written_paths: HashSet::default(),
+                first_shares_checked: HashSet::default(),
                 agent_edits_to_save: HashSet::default(),
                 team_changes: Vec::new(),
                 reviews: HashMap::default(),
@@ -4913,6 +4916,7 @@ impl BlueprintPanel {
         self.team_claims.clear();
         file_claims::clear_claims(cx);
         self.session_changes.clear();
+        self.first_shares_checked.clear();
         self.peer_agent_activity.clear();
         self.team_agent_steps.clear();
         // Teammates' runs belong to the session; this person's stay with them.
@@ -6870,6 +6874,38 @@ impl BlueprintPanel {
             self.set_file_sync(&path, FileSyncState::NotSent, None, cx);
             return;
         }
+        // The team never had this file. If it was committed, that version is
+        // where the team starts, not an empty file: it goes first, as a
+        // starting point rather than a change, so this change and every count
+        // after it are measured from there. Asked once per file.
+        if !self.team_versions.contains_key(&path)
+            && self.first_shares_checked.insert(path.clone())
+            && let Some((_, root)) = self.project_root(cx)
+        {
+            cx.spawn(async move |this, cx| {
+                let committed = committed_content(&root, &path, cx).await;
+                this.update(cx, |panel, cx| {
+                    if let Some(committed) = committed
+                        && !panel.team_versions.contains_key(&path)
+                        && panel.sharing_refusal(&path, Some(&committed)).is_none()
+                    {
+                        panel.team_versions.insert(path.clone(), committed.as_str().into());
+                        panel.send_wire_message(
+                            BlueprintMessage::FileSave {
+                                path: path.clone(),
+                                content: committed,
+                                origin: Some(ORIGIN_SHARE.to_string()),
+                                base_hash: None,
+                            },
+                            cx,
+                        );
+                    }
+                    panel.share_file(path, content, automatic, cx);
+                })
+            })
+            .detach_and_log_err(cx);
+            return;
+        }
         self.agent_held_paths.remove(&path);
         self.held_back.remove(&path);
         self.clear_unsynced_prompt(&path, cx);
@@ -6936,20 +6972,6 @@ impl BlueprintPanel {
         };
         self.send_wire_message(message, cx);
         collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Synced);
-        // The team never had it, but it may not be new: the card then
-        // compares with the last commit once git answers.
-        if previous.is_none()
-            && let Some((_, root)) = self.project_root(cx)
-        {
-            let (path, sent) = (path.clone(), content.clone());
-            cx.spawn(async move |this, cx| {
-                if let Some(committed) = committed_content(&root, &path, cx).await {
-                    this.update(cx, |panel, cx| panel.compare_first_share_with(&path, &sent, committed.into(), cx))?;
-                }
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
-        }
         self.push_conversation(
             ConversationEntry::FileSync {
                 sender: self.local_sender_id(),
@@ -6965,25 +6987,6 @@ impl BlueprintPanel {
             },
             cx,
         );
-    }
-
-    /// This person's card for the first share of `path` showed every line as
-    /// added. The file was committed before, so it shows the real change.
-    fn compare_first_share_with(&mut self, path: &str, sent: &Arc<str>, committed: Arc<str>, cx: &mut Context<Self>) {
-        let me = self.local_sender_id();
-        let card = self.conversation.iter_mut().rev().find_map(|entry| match entry {
-            ConversationEntry::FileSync { sender, path: card_path, content, added, removed, created, previous: before, .. }
-                if before.is_none() && *sender == me && card_path == path && content == sent =>
-            {
-                Some((added, removed, created, before))
-            }
-            _ => None,
-        });
-        let Some((added, removed, created, before)) = card else { return };
-        (*added, *removed) = line_change_counts(&committed, sent);
-        *created = false;
-        *before = Some(committed);
-        cx.notify();
     }
 
     /// A teammate synced a file. It lands here unless that would lose work:
@@ -19441,6 +19444,9 @@ mod tests {
                 serde_json::json!({ "shop": { "cart.py": "class Cart:\n    pass\n" }, "README.md": "# Shopfront\n" }),
             )
             .await;
+        for folder in folders.iter().filter(|folder| **folder != "/shopfront") {
+            fake_fs.insert_tree(folder, serde_json::json!({})).await;
+        }
         let roots: Vec<&std::path::Path> = folders.iter().map(std::path::Path::new).collect();
         let project = project::Project::test(app_state.fs.clone(), roots, cx).await;
         let (workspace, cx) = cx.add_window_view({
@@ -19613,52 +19619,56 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn a_first_share_of_a_committed_file_shows_the_real_change(cx: &mut gpui::TestAppContext) {
-        // In the three-person test a one-line fix to web/app.js was shown as
-        // "new file +7 −0", because the session had never shared it.
-        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+    async fn a_first_share_of_a_committed_file_starts_from_the_commit(cx: &mut gpui::TestAppContext) {
+        // In the three-person test a one-line fix to web/app.js showed as
+        // "new file +7 −0", everywhere, because the session never had it.
+        let repo = tempfile::tempdir().expect("temp folder");
+        let committed = "let items = 0;\nfunction add() {\n  items = 1;\n}\n";
+        let fixed = "let items = 0;\nfunction add() {\n  items += 1;\n}\n";
+        std::fs::create_dir_all(repo.path().join("web")).unwrap();
+        std::fs::write(repo.path().join("web/app.js"), committed).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git").arg("-C").arg(repo.path()).args(args).status().expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "web/app.js"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "start"]);
+
+        let root = repo.path().to_str().unwrap().to_string();
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&[&root], cx).await;
         let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
-        let committed: Arc<str> = "let items = 0;\nfunction add() {\n  items = 1;\n}\n".into();
-        let sent: Arc<str> = "let items = 0;\nfunction add() {\n  items += 1;\n}\n".into();
-        let card = |panel: &BlueprintPanel| {
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded();
+        panel.update(cx, |panel, _| {
+            panel.connection = ConnectionState::Connected;
+            panel.outgoing = Some(outgoing_tx);
+        });
+        let card = |panel: &BlueprintPanel, wanted: &str| {
             panel.conversation.iter().rev().find_map(|entry| match entry {
-                ConversationEntry::FileSync { path, added, removed, created, previous, .. } if path == "web/app.js" => {
-                    Some((*added, *removed, *created, previous.clone()))
-                }
+                ConversationEntry::FileSync { path, added, removed, created, .. } if path == wanted => Some((*added, *removed, *created)),
                 _ => None,
             })
         };
-        panel.update(cx, |panel, cx| {
-            let me = panel.local_sender_id();
-            let (added, removed) = line_change_counts("", &sent);
-            panel.push_conversation(
-                ConversationEntry::FileSync {
-                    sender: me,
-                    origin: Some(ORIGIN_AGENT.to_string()),
-                    path: "web/app.js".into(),
-                    added,
-                    removed,
-                    created: true,
-                    applied: true,
-                    review: false,
-                    previous: None,
-                    content: sent.clone(),
-                },
-                cx,
-            );
-        });
-        assert_eq!(panel.read_with(cx, |panel, _| card(panel)), Some((4, 0, true, None)), "what the card showed before git answered");
 
-        // A later version of the same file was sent meanwhile: that card isn't touched.
-        panel.update(cx, |panel, cx| panel.compare_first_share_with("web/app.js", &"other".into(), committed.clone(), cx));
-        assert_eq!(panel.read_with(cx, |panel, _| card(panel)).map(|card| card.2), Some(true));
-
-        panel.update(cx, |panel, cx| panel.compare_first_share_with("web/app.js", &sent, committed.clone(), cx));
+        panel.update(cx, |panel, cx| panel.share_file("web/app.js".into(), fixed.into(), true, cx));
+        cx.run_until_parked();
+        let sent: Vec<serde_json::Value> = std::iter::from_fn(|| outgoing_rx.try_recv().ok())
+            .map(|text: String| serde_json::from_str::<serde_json::Value>(&text).expect("json"))
+            .filter(|message: &serde_json::Value| message["path"] == "web/app.js")
+            .collect();
+        assert_eq!(sent.len(), 2, "the commit, then the change: {sent:?}");
         assert_eq!(
-            panel.read_with(cx, |panel, _| card(panel)),
-            Some((1, 1, false, Some(committed))),
-            "one line changed in a file that already existed"
+            (sent[0]["origin"].as_str(), sent[0]["content"].as_str()),
+            (Some(ORIGIN_SHARE), Some(committed)),
+            "a starting point, not a change"
         );
+        assert_ne!(sent[1]["origin"].as_str(), Some(ORIGIN_SHARE), "then the change itself");
+        assert_eq!(panel.read_with(cx, |panel, _| card(panel, "web/app.js")), Some((1, 1, false)), "one line changed in a file that existed");
+
+        // A file git never had really is new.
+        panel.update(cx, |panel, cx| panel.share_file("web/new.js".into(), "fresh\n".into(), true, cx));
+        cx.run_until_parked();
+        assert_eq!(panel.read_with(cx, |panel, _| card(panel, "web/new.js")), Some((1, 0, true)));
     }
 
     #[gpui::test]
