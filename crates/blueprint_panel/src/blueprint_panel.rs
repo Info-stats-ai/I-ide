@@ -6861,11 +6861,11 @@ impl BlueprintPanel {
                 continue;
             };
             let content: Arc<str> = file.content.into();
-            self.team_versions.insert(file.path.clone(), content.clone());
+            let last_team_version = self.team_versions.insert(file.path.clone(), content.clone());
             let open_text = self
                 .open_editor_for(&file.path, cx)
                 .map(|editor| editor.read(cx).text(cx));
-            targets.push((file.path, abs_path, content, open_text));
+            targets.push((file.path, abs_path, content, open_text, last_team_version));
         }
         if targets.is_empty() && !truncated {
             return;
@@ -6873,21 +6873,28 @@ impl BlueprintPanel {
         cx.spawn(async move |this, cx| {
             let mut received = Vec::new();
             let mut kept = Vec::new();
-            for (path, abs_path, content, open_text) in targets {
+            for (path, abs_path, content, open_text, last_team_version) in targets {
                 let local = match open_text {
                     Some(text) => Some(text),
                     None if fs.is_file(&abs_path).await => Some(fs.load(&abs_path).await?),
                     None => None,
                 };
-                match local {
-                    None => {
+                // Where this person's copy started from: the last version the
+                // team had, or else the project's last commit. A copy still
+                // equal to that holds no work of theirs; it's only behind.
+                let started_from = match (&local, last_team_version) {
+                    (Some(local), None) if local.as_str() != content.as_ref() => committed_content(&root, &path, cx).await,
+                    (_, last_team_version) => last_team_version.map(|version| version.to_string()),
+                };
+                match catch_up_action(local.as_deref(), &content, started_from.as_deref()) {
+                    CatchUp::Write => {
                         let parent = abs_path.parent().context("file path has no parent")?;
                         fs.create_dir(parent).await?;
                         fs.write(&abs_path, content.as_bytes()).await?;
                         received.push(path);
                     }
-                    Some(local) if local != *content => kept.push((path, local, content)),
-                    Some(_) => {}
+                    CatchUp::Keep => kept.push((path, local.unwrap_or_default(), content)),
+                    CatchUp::Nothing => {}
                 }
             }
             this.update(cx, |panel, cx| {
@@ -9098,7 +9105,9 @@ impl BlueprintPanel {
             pending.paths.push(path.clone());
         }
         if is_test {
-            pending.test_files.push(path.clone());
+            if !pending.test_files.contains(&path) {
+                pending.test_files.push(path.clone());
+            }
         } else {
             pending.names.extend(names);
             pending.modules.extend(breaking_changes::module_name(&path));
@@ -9192,6 +9201,13 @@ impl BlueprintPanel {
     }
 
     fn finish_test_run(&mut self, id: u64, passed: bool, output: &str, seconds: f32, cx: &mut Context<Self>) {
+        // The changed file held helpers, not tests: nothing ran, so there's
+        // nothing to report, least of all a failure.
+        if !passed && team_code::ran_no_tests(output) {
+            self.test_runs.retain(|run| run.id != id);
+            cx.notify();
+            return;
+        }
         let Some(run) = self.test_runs.iter_mut().find(|run| run.id == id) else {
             return;
         };
@@ -13567,10 +13583,14 @@ impl BlueprintPanel {
                                         .on_click(cx.listener(move |panel, _, _, cx| panel.dismiss_intent(id, cx))),
                                 ),
                         )
-                        .child(div().w_full().font_buffer(cx).text_xs().text_color(colors.text_muted).child(lines.join("\n")))
+                        // The old and new form only matter to someone whose
+                        // code calls it; for everyone else it's noise.
+                        .when(!intent.calls.is_empty(), |this| {
+                            this.child(div().w_full().font_buffer(cx).text_xs().text_color(colors.text_muted).child(lines.join("\n")))
+                        })
                         .child(
                             Label::new(if intent.calls.is_empty() {
-                                "Not synced yet. Your AI already knows to use the new version.".to_string()
+                                "Nothing of yours uses it. Your AI already knows about the change.".to_string()
                             } else {
                                 format!("Your code calls it: {}", breaking_changes::describe_calls(&intent.calls, 3))
                             })
@@ -16762,6 +16782,45 @@ fn merge_would_conflict(base: &str, mine: &str, theirs: &str) -> bool {
     mine != theirs && base != mine && base != theirs && merge_versions(Some(base), mine, theirs).is_none()
 }
 
+/// What catching up does with one team file.
+#[derive(Debug, PartialEq, Eq)]
+enum CatchUp {
+    /// Take the team's version: the file is missing here, or this person's
+    /// copy is only behind.
+    Write,
+    /// Leave this person's copy: it holds work of their own.
+    Keep,
+    /// Already the same.
+    Nothing,
+}
+
+/// Catching up after joining or reconnecting must never leave a project half
+/// updated: a copy this person hasn't changed since `started_from` is simply
+/// behind and takes the team's version, like a file they don't have at all.
+/// Only a copy with their own work in it is kept for them to look at.
+fn catch_up_action(local: Option<&str>, incoming: &str, started_from: Option<&str>) -> CatchUp {
+    match local {
+        None => CatchUp::Write,
+        Some(local) if local == incoming => CatchUp::Nothing,
+        Some(local) if started_from == Some(local) => CatchUp::Write,
+        Some(_) => CatchUp::Keep,
+    }
+}
+
+/// The file at `path` (inside the project folder) as of the project's last
+/// commit. `None` without git, or when the file isn't committed.
+async fn committed_content(root: &std::path::Path, path: &str, cx: &mut gpui::AsyncApp) -> Option<String> {
+    let root = root.to_path_buf();
+    // `./` keeps the path relative to the project folder even when that
+    // folder sits inside a larger repository.
+    let spec = format!("HEAD:./{path}");
+    cx.background_spawn(async move {
+        let output = util::command::new_std_command("git").arg("-C").arg(&root).args(["show", &spec]).output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
+    })
+    .await
+}
+
 /// The file at `path` where this branch and `other_branch` split, from git:
 /// their merge base if git knows `other_branch`, else this branch's last
 /// commit. `None` without git or when the file isn't there.
@@ -18582,6 +18641,55 @@ mod tests {
 
 
     #[test]
+    fn catching_up_updates_untouched_files_and_keeps_only_real_work() {
+        // Missing here, or already the same.
+        assert_eq!(catch_up_action(None, "team v2", None), CatchUp::Write);
+        assert_eq!(catch_up_action(Some("team v2"), "team v2", Some("v1")), CatchUp::Nothing);
+        // Untouched since the last team version or the last commit: only behind.
+        assert_eq!(catch_up_action(Some("v1"), "team v2", Some("v1")), CatchUp::Write);
+        // This person changed it: kept for them to look at.
+        assert_eq!(catch_up_action(Some("mine"), "team v2", Some("v1")), CatchUp::Keep);
+        // Nothing to compare against (no git, never synced): don't guess.
+        assert_eq!(catch_up_action(Some("v1"), "team v2", None), CatchUp::Keep);
+    }
+
+    #[gpui::test]
+    async fn the_last_commit_tells_an_untouched_file_from_an_edited_one(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        // The project folder sits inside a larger repository.
+        let root = dir.path().join("apps").join("shop");
+        std::fs::create_dir_all(root.join("shop")).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&status.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("shop/catalog.py"), "committed\n").unwrap();
+        std::fs::write(root.join("shop/pricing.py"), "committed\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "start"]);
+        std::fs::write(root.join("shop/pricing.py"), "my own change\n").unwrap();
+
+        let mut async_cx = cx.to_async();
+        let catalog = committed_content(&root, "shop/catalog.py", &mut async_cx).await;
+        assert_eq!(catalog.as_deref(), Some("committed\n"));
+        assert_eq!(catch_up_action(Some("committed\n"), "from Carol\n", catalog.as_deref()), CatchUp::Write);
+
+        let pricing = committed_content(&root, "shop/pricing.py", &mut async_cx).await;
+        assert_eq!(catch_up_action(Some("my own change\n"), "from Carol\n", pricing.as_deref()), CatchUp::Keep);
+
+        assert_eq!(committed_content(&root, "shop/new_file.py", &mut async_cx).await, None, "not committed");
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(committed_content(outside.path(), "a.py", &mut async_cx).await, None, "no git here");
+    }
+
+    #[test]
     fn a_newer_run_of_the_same_tests_replaces_the_older_card() {
         let run = |id: u64, state: TestRunState, files: &[&str]| TestRun {
             id,
@@ -18625,7 +18733,18 @@ mod tests {
     async fn window_with_panel<'a>(
         folders: &[&str],
         cx: &'a mut gpui::TestAppContext,
-    ) -> (Entity<Workspace>, Entity<project::Project>, Arc<fs::FakeFs>, &'a mut gpui::VisualTestContext) {
+    ) -> (
+        Entity<Workspace>,
+        Entity<project::Project>,
+        Arc<fs::FakeFs>,
+        &'a mut gpui::VisualTestContext,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        // Every test in this process shares the app's small key-value store,
+        // which remembers whether the panel was ever shown. These tests take
+        // turns, so each one really is the first window ever opened.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         cx.executor().allow_parking();
         let app_state = cx.update(|cx| {
             let app_state = workspace::AppState::test(cx);
@@ -18655,6 +18774,10 @@ mod tests {
             let project = project.clone();
             |window, cx| Workspace::test_new(project, window, cx)
         });
+        cx.update(|_, cx| db::kvp::KeyValueStore::global(cx))
+            .delete_kvp(FIRST_RUN_SHOWN_KEY.to_string())
+            .await
+            .expect("key-value store");
         let adding = cx.update(|window, cx| {
             let weak = workspace.downgrade();
             let async_cx = window.to_async(cx);
@@ -18662,7 +18785,7 @@ mod tests {
         });
         adding.await.expect("the panel is built without reading the window it's being built in");
         cx.run_until_parked();
-        (workspace, project, fake_fs, cx)
+        (workspace, project, fake_fs, cx, one_at_a_time)
     }
 
     fn panel_is_open(workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> bool {
@@ -18695,14 +18818,14 @@ mod tests {
 
     #[gpui::test]
     async fn the_home_screen_window_gets_the_panel_but_keeps_it_closed(cx: &mut gpui::TestAppContext) {
-        let (workspace, _project, _fs, cx) = window_with_panel(&[], cx).await;
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
         assert!(!panel_is_open(&workspace, cx), "nothing was chosen yet, so the home screen stands alone");
         assert!(!cx.has_pending_prompt(), "no question without a project");
     }
 
     #[gpui::test]
     async fn a_window_opened_on_a_project_in_i_mode_shows_the_panel(cx: &mut gpui::TestAppContext) {
-        let (workspace, _project, _fs, cx) = window_with_panel(&["/shopfront"], cx).await;
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
         assert!(cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "I-mode is the default");
         assert!(panel_is_open(&workspace, cx));
         assert!(!cx.has_pending_prompt(), "a project opened directly never asks");
@@ -18710,7 +18833,7 @@ mod tests {
 
     #[gpui::test]
     async fn solo_picked_on_the_home_screen_opens_the_project_solo_without_asking(cx: &mut gpui::TestAppContext) {
-        let (workspace, project, fs, cx) = window_with_panel(&[], cx).await;
+        let (workspace, project, fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
         cx.update(|_, cx| workspace::welcome::open_next_project_solo(cx));
         open_folder(&project, "/shopfront", cx).await;
 
@@ -18723,7 +18846,7 @@ mod tests {
 
     #[gpui::test]
     async fn a_recent_project_asks_and_i_mode_opens_the_panel(cx: &mut gpui::TestAppContext) {
-        let (workspace, project, fs, cx) = window_with_panel(&[], cx).await;
+        let (workspace, project, fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
         cx.update(|_, cx| workspace::welcome::ask_how_to_work_on_next_project(cx));
         open_folder(&project, "/shopfront", cx).await;
 
@@ -18743,7 +18866,7 @@ mod tests {
 
     #[gpui::test]
     async fn a_recent_project_asks_and_solo_turns_i_mode_off(cx: &mut gpui::TestAppContext) {
-        let (workspace, project, fs, cx) = window_with_panel(&[], cx).await;
+        let (workspace, project, fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
         cx.update(|_, cx| workspace::welcome::ask_how_to_work_on_next_project(cx));
         open_folder(&project, "/shopfront", cx).await;
 
@@ -18758,7 +18881,7 @@ mod tests {
 
     #[gpui::test]
     async fn the_switch_puts_the_team_panel_away_in_solo_and_brings_it_back(cx: &mut gpui::TestAppContext) {
-        let (workspace, _project, _fs, cx) = window_with_panel(&["/shopfront"], cx).await;
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
         assert!(panel_is_open(&workspace, cx), "I-mode starts with the panel open");
         let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
 
@@ -18775,7 +18898,7 @@ mod tests {
 
     #[gpui::test]
     async fn a_first_folder_opened_some_other_way_in_i_mode_opens_the_panel_without_asking(cx: &mut gpui::TestAppContext) {
-        let (workspace, project, fs, cx) = window_with_panel(&[], cx).await;
+        let (workspace, project, fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
         open_folder(&project, "/shopfront", cx).await;
 
         assert!(!cx.has_pending_prompt(), "only the home screen asks");

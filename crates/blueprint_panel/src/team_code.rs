@@ -197,6 +197,18 @@ pub fn is_test_path(path: &str) -> bool {
             || (in_tests_folder && file.ends_with(".rs")))
 }
 
+/// Whether a test command ended without running any test: the files it was
+/// given hold helpers, not tests. That isn't a failure, whatever the exit code.
+pub fn ran_no_tests(output: &str) -> bool {
+    let lowered = output.to_lowercase();
+    // Python's unittest, then pytest, then Jest and Vitest.
+    lowered.contains("no tests ran")
+        || lowered.lines().any(|line| line.trim() == "ran 0 tests in 0.000s" || line.trim().starts_with("ran 0 tests in "))
+        || lowered.contains("collected 0 items")
+        || lowered.contains("no tests found")
+        || lowered.contains("no test files found")
+}
+
 /// Functions whose signature or body differ between `old` and `new`, or that
 /// `new` removed: what a test might now see behave differently.
 pub fn changed_functions(old: &str, new: &str) -> Vec<String> {
@@ -322,6 +334,19 @@ mod tests {
 
     const CART: &str = "class Cart:\n    def __init__(self):\n        self.items = {}\n\n    def add_item(self, item, price):\n        self.items[item] = price\n\n    def total(self) -> int:\n        return sum(self.items.values())\n";
     const MONEY: &str = "def format_price(cents: int) -> str:\n    return f\"${cents / 100:.2f}\"\n\ndef apply_discount(cents, percent):\n    return cents * (100 - percent) // 100\n";
+
+    #[test]
+    fn a_run_that_found_no_tests_is_not_a_failure() {
+        // What `python3 -m unittest tests/helpers.py` really prints (exit 5).
+        let unittest = "\n----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n";
+        assert!(ran_no_tests(unittest));
+        assert!(ran_no_tests("collected 0 items\n\n===== no tests ran in 0.01s ====="));
+        assert!(ran_no_tests("No tests found, exiting with code 1"));
+        // Real results are left alone.
+        assert!(!ran_no_tests("Ran 50 tests in 0.012s\n\nOK"));
+        assert!(!ran_no_tests("Ran 3 tests in 0.004s\n\nFAILED (errors=1)"));
+        assert!(!ran_no_tests("AttributeError: 'PaymentGateway' object has no attribute 'refund_split'"));
+    }
 
     #[test]
     fn finds_existing_code_by_meaningful_words() {
