@@ -48,7 +48,7 @@ pub(crate) fn render_external_agents_page(
         .pb_16()
         .track_scroll(scroll_handle)
         .overflow_y_scroll()
-        .child(Label::new("External Agents"))
+        .child(Label::new("Other AI assistants"))
         .child(
             Label::new("Agents connected through the Agent Client Protocol.")
                 .size(LabelSize::Small)

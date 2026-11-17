@@ -572,7 +572,7 @@ pub trait LanguageModelProvider: LanguageModelClient {
     fn authentication_error_message(&self) -> SharedString {
         format!(
             "The API key for {} is invalid or has expired. \
-            Update your key in Settings > AI > LLM Providers to continue.",
+            Update your key in Settings > AI > AI keys and models to continue.",
             self.name().0
         )
         .into()
@@ -585,7 +585,7 @@ pub trait LanguageModelProvider: LanguageModelClient {
     fn missing_credentials_error_message(&self) -> SharedString {
         format!(
             "No API key is configured for {}. \
-            Add your key in Settings > AI > LLM Providers to continue.",
+            Add your key in Settings > AI > AI keys and models to continue.",
             self.name().0
         )
         .into()

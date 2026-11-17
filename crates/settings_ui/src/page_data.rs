@@ -8836,10 +8836,10 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "LLM Providers".into(),
+                title: "AI keys and models".into(),
                 r#type: Default::default(),
                 json_path: Some("llm_providers"),
-                description: Some("Configure natively-included model providers.".into()),
+                description: Some("Add your Claude or OpenAI key. Your AI uses it to read, write and run your code.".into()),
                 search_aliases: &[
                     "ai",
                     "amazon",
@@ -8855,11 +8855,9 @@ fn ai_page(cx: &App) -> SettingsPage {
                     "google",
                     "gpt",
                     "grok",
-                    "llama",
                     "llm",
-                    "lm studio",
+                    "llm providers",
                     "mistral",
-                    "ollama",
                     "openai",
                     "opencode",
                     "provider",
@@ -8871,12 +8869,11 @@ fn ai_page(cx: &App) -> SettingsPage {
                 render: render_llm_providers_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "External Agents".into(),
+                title: "Other AI assistants".into(),
                 r#type: Default::default(),
                 json_path: Some("agent_servers"),
                 description: Some(
-                    "View, add, and remove agents connected through the Agent Client Protocol."
-                        .into(),
+                    "Advanced: run another company's coding assistant inside I.".into(),
                 ),
                 search_aliases: &[
                     "acp",
@@ -8899,13 +8896,13 @@ fn ai_page(cx: &App) -> SettingsPage {
                 render: render_external_agents_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "MCP Servers".into(),
+                title: "AI tools (MCP)".into(),
                 r#type: Default::default(),
                 json_path: Some("context_servers"),
                 description: Some(
-                    "View, add, configure, and remove Model Context Protocol servers.".into(),
+                    "Advanced: extra tools your AI can use, such as a database or a browser.".into(),
                 ),
-                search_aliases: &["context server", "mcp", "model context protocol"],
+                search_aliases: &["context server", "mcp", "mcp servers", "model context protocol"],
                 in_json: false,
                 files: USER,
                 render: render_mcp_servers_page,

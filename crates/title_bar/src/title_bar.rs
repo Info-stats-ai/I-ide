@@ -380,10 +380,7 @@ impl Render for TitleBar {
                             window.dispatch_action(Box::new(zed_actions::CustomizeLayout), cx);
                         }),
                 )
-                .when(
-                    !blueprint_signed_in && TitleBarSettings::get_global(cx).show_sign_in,
-                    |this| this.child(self.render_sign_in_button(cx)),
-                )
+                .child(self.render_work_mode_switch(cx))
                 .when(
                     blueprint_signed_in && TitleBarSettings::get_global(cx).show_user_menu,
                     |this| this.child(self.render_user_menu_button(cx)),
@@ -458,6 +455,8 @@ impl TitleBar {
         };
 
         let mut subscriptions = Vec::new();
+        // The Solo / I-mode switch follows the setting.
+        subscriptions.push(cx.observe_global::<SettingsStore>(|_, cx| cx.notify()));
         subscriptions.push(
             cx.observe(&workspace.weak_handle().upgrade().unwrap(), |_, _, cx| {
                 cx.notify()
@@ -1175,6 +1174,31 @@ impl TitleBar {
             }
             _ => None,
         }
+    }
+
+    /// Always in the title bar, signed in or not: which way this window is
+    /// working, and one click to change it. In Solo it turns I-mode on (the
+    /// team panel opens ready to start or join); in I-mode it shows or hides
+    /// the team panel.
+    fn render_work_mode_switch(&mut self, cx: &mut Context<Self>) -> Button {
+        let i_mode = blueprint_panel::CollabModeSetting::is_multi_user(cx);
+        let (label, icon, tooltip) = if i_mode {
+            ("I-mode", IconName::UserGroup, "Show or hide the team panel")
+        } else {
+            ("Solo", IconName::Person, "You're working Solo. Click to turn on I-mode and work with your team.")
+        };
+        Button::new("work_mode", label)
+            .label_size(LabelSize::Small)
+            .start_icon(Icon::new(icon).size(IconSize::XSmall).color(if i_mode { Color::Accent } else { Color::Muted }))
+            .tab_index(0isize)
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(move |_, window, cx| {
+                if i_mode {
+                    window.dispatch_action(workspace::ToggleCollabSession.boxed_clone(), cx);
+                } else {
+                    window.dispatch_action(blueprint_panel::ToggleCollabMode.boxed_clone(), cx);
+                }
+            })
     }
 
     pub fn render_sign_in_button(&mut self, _: &mut Context<Self>) -> Button {

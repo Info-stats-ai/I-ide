@@ -150,13 +150,13 @@ impl LanguageModelProvider for XAiSubscribedProvider {
 
     fn authentication_error_message(&self) -> SharedString {
         "Your SuperGrok session is invalid or has expired. \
-        Sign in again via Settings > AI > LLM Providers to continue."
+        Sign in again via Settings > AI > AI keys and models to continue."
             .into()
     }
 
     fn missing_credentials_error_message(&self) -> SharedString {
         "You are not signed in to SuperGrok. \
-        Sign in via Settings > AI > LLM Providers to continue."
+        Sign in via Settings > AI > AI keys and models to continue."
             .into()
     }
 }

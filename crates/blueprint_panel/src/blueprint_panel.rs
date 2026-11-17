@@ -875,11 +875,11 @@ pub fn hide_when_solo(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     }
 }
 
-/// Opens Settings on the AI page, where the Claude key goes.
+/// Opens Settings on the page where the Claude key goes.
 fn open_ai_settings(window: &mut Window, cx: &mut App) {
     window.dispatch_action(
-        Box::new(zed_actions::OpenSettingsPage {
-            page: "AI".to_string(),
+        Box::new(zed_actions::OpenSettingsAt {
+            path: "llm_providers".to_string(),
             target: None,
         }),
         cx,
@@ -1009,9 +1009,9 @@ pub fn init(cx: &mut App) {
                 });
             }
             let message = if currently_multi_user {
-                "I-mode is now off — back to solo editing."
+                "Solo: nothing is shared. Turn I-mode on any time from the title bar."
             } else {
-                "I-mode is now on — open the I-Mode panel to create or join a session."
+                "I-mode is on. Start or join a team session in the team panel."
             };
             workspace.show_toast(
                 workspace::Toast::new(
@@ -5912,7 +5912,7 @@ impl BlueprintPanel {
         let registry = LanguageModelRegistry::read_global(cx);
         let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
             self.push_system_message(
-                "Your AI needs a Claude key. Settings is open on the AI page: add it there, then ask again.".into(),
+                "Your AI needs a Claude key. Settings is open where it goes: paste it under Anthropic, then ask again.".into(),
                 cx,
             );
             open_ai_settings(window, cx);
@@ -9619,6 +9619,14 @@ impl BlueprintPanel {
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Takes every teammate's file that is waiting for review, as if "Use
+    /// theirs" were clicked on each card.
+    fn take_all_waiting(&mut self, cx: &mut Context<Self>) {
+        for index in indices_waiting_for_review(&self.conversation) {
+            self.switch_synced_version(index, true, cx);
+        }
     }
 
     /// Writes one side of a synced file's card to disk — "Use theirs" or
@@ -15484,6 +15492,31 @@ impl BlueprintPanel {
                         ),
                 )
             })
+            .when(in_session && indices_waiting_for_review(&self.conversation).len() > 1, |this| {
+                let count = indices_waiting_for_review(&self.conversation).len();
+                this.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .bg(cx.theme().colors().editor_background)
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border)
+                        .child(
+                            Label::new(format!("{count} files from your team are waiting for you"))
+                                .size(LabelSize::Small)
+                                .into_any_element(),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("blueprint_take_all_waiting", "Take all")
+                                .style(ButtonStyle::Filled)
+                                .label_size(LabelSize::Small)
+                                .tooltip(Tooltip::text("Add every waiting file. Files with your own changes aren't touched."))
+                                .on_click(cx.listener(|panel, _, _window, cx| panel.take_all_waiting(cx))),
+                        ),
+                )
+            })
             .children(self.render_decision_check(cx))
             // Solo or in a session: what the other half of the pair is doing.
             .children(self.render_partner_status())
@@ -16793,6 +16826,20 @@ fn superseded_by(older: &TestRun, newer: &TestRun) -> bool {
 /// person: both sides changed the same lines differently.
 fn merge_would_conflict(base: &str, mine: &str, theirs: &str) -> bool {
     mine != theirs && base != mine && base != theirs && merge_versions(Some(base), mine, theirs).is_none()
+}
+
+/// The cards for teammates' files that are waiting for this person to take
+/// them. Files kept because this person has edits of their own aren't
+/// counted: taking those would write over their work.
+fn indices_waiting_for_review(conversation: &[ConversationEntry]) -> Vec<usize> {
+    conversation
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            ConversationEntry::FileSync { review: true, applied: false, .. } => Some(index),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What catching up does with one team file.
@@ -18652,6 +18699,30 @@ mod tests {
         assert_eq!(refused.as_deref(), Some("v2 on main\n"), "a name git would read as an option isn't passed to it");
     }
 
+
+    #[test]
+    fn take_all_takes_only_files_waiting_for_review() {
+        let card = |path: &str, applied: bool, review: bool| ConversationEntry::FileSync {
+            sender: "u-carol".to_string(),
+            origin: None,
+            path: path.to_string(),
+            added: 1,
+            removed: 0,
+            created: false,
+            applied,
+            review,
+            previous: Some("mine\n".into()),
+            content: "theirs\n".into(),
+        };
+        let conversation = vec![
+            card("shop/giftcards.py", false, true),
+            ConversationEntry::Notice { tone: NoticeTone::Info, text: "hello".into() },
+            card("shop/pricing.py", false, false), // kept: this person has edits of their own
+            card("shop/catalog.py", true, true),   // already taken
+            card("shop/payments.py", false, true),
+        ];
+        assert_eq!(indices_waiting_for_review(&conversation), vec![0, 4]);
+    }
 
     #[test]
     fn files_move_on_their_own_unless_someone_chose_otherwise() {
