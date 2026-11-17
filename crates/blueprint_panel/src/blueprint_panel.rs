@@ -684,6 +684,18 @@ impl AcceptMode {
     }
 }
 
+/// How files move for someone who hasn't chosen: sent as they save, added
+/// as they arrive (Auto). A copy holding their own work is never written
+/// over either way, and a team where nothing moves until each person finds a
+/// setting leaves everyone's AI waiting for files that never come.
+const DEFAULT_SHARE_MODE: ShareMode = ShareMode::EverySave;
+const DEFAULT_ACCEPT_MODE: AcceptMode = AcceptMode::Automatic;
+
+/// A saved choice if there is one this app understands, else the default.
+fn stored_or_default<T>(stored: Option<&str>, from_key: impl Fn(&str) -> Option<T>, default: T) -> T {
+    stored.and_then(from_key).unwrap_or(default)
+}
+
 fn share_mode_key(user_id: &str) -> String {
     format!("blueprint_share_mode:{user_id}")
 }
@@ -2818,8 +2830,8 @@ impl BlueprintPanel {
                 decision_check: None,
                 server_has_safeguards: false,
                 share_terminal_runs: false,
-                share_mode: None,
-                accept_mode: None,
+                share_mode: Some(DEFAULT_SHARE_MODE),
+                accept_mode: Some(DEFAULT_ACCEPT_MODE),
                 show_brief_preview: false,
                 composer_expanded: false,
                 saved_since_share: HashSet::default(),
@@ -3215,8 +3227,9 @@ impl BlueprintPanel {
         self.live_typing = read(live_typing_key(user_id)).as_deref() == Some("true");
         self.auto_tests = read(auto_tests_key(user_id)).as_deref() != Some("false");
         self.share_across_branches = read(share_across_branches_key(user_id)).as_deref() != Some("false");
-        self.share_mode = read(share_mode_key(user_id)).as_deref().and_then(ShareMode::from_key);
-        self.accept_mode = read(accept_mode_key(user_id)).as_deref().and_then(AcceptMode::from_key);
+        // Someone who never chose gets Auto, not a session where nothing moves.
+        self.share_mode = Some(stored_or_default(read(share_mode_key(user_id)).as_deref(), ShareMode::from_key, DEFAULT_SHARE_MODE));
+        self.accept_mode = Some(stored_or_default(read(accept_mode_key(user_id)).as_deref(), AcceptMode::from_key, DEFAULT_ACCEPT_MODE));
         self.watch_for_saves(cx);
         self.brief_sections_off = read(brief_sections_key(user_id))
             .map(|keys| keys.split(',').filter(|key| !key.is_empty()).map(str::to_string).collect())
@@ -18639,6 +18652,17 @@ mod tests {
         assert_eq!(refused.as_deref(), Some("v2 on main\n"), "a name git would read as an option isn't passed to it");
     }
 
+
+    #[test]
+    fn files_move_on_their_own_unless_someone_chose_otherwise() {
+        // Never chosen, or a value from some other version of the app: Auto.
+        assert_eq!(stored_or_default(None, ShareMode::from_key, DEFAULT_SHARE_MODE), ShareMode::EverySave);
+        assert_eq!(stored_or_default(None, AcceptMode::from_key, DEFAULT_ACCEPT_MODE), AcceptMode::Automatic);
+        assert_eq!(stored_or_default(Some("not a mode"), AcceptMode::from_key, DEFAULT_ACCEPT_MODE), AcceptMode::Automatic);
+        // A choice the person made is kept, in both directions.
+        assert_eq!(stored_or_default(Some(ShareMode::Manual.key()), ShareMode::from_key, DEFAULT_SHARE_MODE), ShareMode::Manual);
+        assert_eq!(stored_or_default(Some(AcceptMode::Review.key()), AcceptMode::from_key, DEFAULT_ACCEPT_MODE), AcceptMode::Review);
+    }
 
     #[test]
     fn catching_up_updates_untouched_files_and_keeps_only_real_work() {
