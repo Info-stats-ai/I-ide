@@ -5813,18 +5813,27 @@ impl BlueprintPanel {
     }
 
     /// The start of a command that "Always run" remembers: its first three
-    /// words, e.g. "python3 -m unittest". Commands chaining others (&&, ;, |)
-    /// are never remembered, so one approval can't cover something else.
+    /// words, e.g. "python3 -m unittest". A command may pipe its output into
+    /// readers (`2>&1 | tail -30`), but anything that chains another command
+    /// (&&, ;, a pipe into something that isn't a reader) is never
+    /// remembered, so one approval can't cover something else.
     fn command_prefix(command: &str) -> Option<String> {
-        if ["&&", ";", "|", "`", "$("].iter().any(|chain| command.contains(chain)) {
+        let parts = shell_parts(command)?;
+        let ((ShellJoin::Then, first), rest) = parts.split_first()? else {
+            return None;
+        };
+        if !rest.iter().all(|(join, part)| *join == ShellJoin::Pipe && is_read_only_segment(part)) {
             return None;
         }
-        let words: Vec<&str> = command.split_whitespace().take(3).collect();
+        let words: Vec<&str> = first.split_whitespace().take(3).collect();
         (!words.is_empty()).then(|| words.join(" "))
     }
 
+    /// Commands the AI may run without asking: ones that only read, alone or
+    /// chained, plus any start this person chose "Always run" for.
     fn always_runs(&self, command: &str) -> bool {
-        Self::command_prefix(command).is_some_and(|prefix| self.always_run_commands.contains(&prefix))
+        is_read_only_command(command)
+            || Self::command_prefix(command).is_some_and(|prefix| self.always_run_commands.contains(&prefix))
     }
 
     fn always_run(&mut self, id: usize, command: &str, cx: &mut Context<Self>) {
@@ -16879,6 +16888,112 @@ fn indices_waiting_for_review(conversation: &[ConversationEntry]) -> Vec<usize> 
         .collect()
 }
 
+/// Programs that only read files or print, with no way to change anything in
+/// the forms checked below.
+const READ_ONLY_PROGRAMS: &[&str] = &[
+    "cat", "cd", "cut", "diff", "echo", "file", "grep", "head", "ls", "pwd", "rg", "sort", "stat", "tail", "tree",
+    "uniq", "wc", "which",
+];
+/// git commands that only look.
+const READ_ONLY_GIT: &[&str] = &["blame", "diff", "log", "ls-files", "rev-parse", "show", "status"];
+
+/// How the parts of a shell command are joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellJoin {
+    /// The first part, or after `;`, `&&` or `||`: a separate command.
+    Then,
+    /// After `|`: reads the previous part's output.
+    Pipe,
+}
+
+/// Splits a shell command into its parts, honouring quotes and backslashes.
+/// `None` when it does something these rules don't allow without asking:
+/// runs another command inside it (`` ` ``, `$(…)`, `<(…)`), redirects into
+/// or out of a file (other than `2>&1` and `2>/dev/null`), or sends work to
+/// the background (`&`).
+fn shell_parts(command: &str) -> Option<Vec<(ShellJoin, String)>> {
+    let command = command.replace("2>&1", " ").replace("2>/dev/null", " ");
+    let chars: Vec<char> = command.chars().collect();
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut join = ShellJoin::Then;
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if single {
+            if c == '\'' {
+                single = false;
+            }
+            current.push(c);
+        } else if c == '\\' {
+            current.push(c);
+            if let Some(next) = next {
+                current.push(next);
+                i += 1;
+            }
+        } else if c == '`' || (c == '$' && next == Some('(')) {
+            return None; // runs another command, even inside double quotes
+        } else if double {
+            if c == '"' {
+                double = false;
+            }
+            current.push(c);
+        } else if c == '\'' {
+            single = true;
+            current.push(c);
+        } else if c == '"' {
+            double = true;
+            current.push(c);
+        } else if c == '>' || c == '<' {
+            return None;
+        } else if c == '&' && next == Some('&') || c == '|' && next == Some('|') {
+            parts.push((join, std::mem::take(&mut current)));
+            join = ShellJoin::Then;
+            i += 1;
+        } else if c == '&' {
+            return None;
+        } else if c == ';' {
+            parts.push((join, std::mem::take(&mut current)));
+            join = ShellJoin::Then;
+        } else if c == '|' {
+            parts.push((join, std::mem::take(&mut current)));
+            join = ShellJoin::Pipe;
+        } else {
+            current.push(c);
+        }
+        i += 1;
+    }
+    if single || double {
+        return None;
+    }
+    parts.push((join, current));
+    let parts: Vec<_> = parts.into_iter().map(|(join, part)| (join, part.trim().to_string())).collect();
+    parts.iter().all(|(_, part)| !part.is_empty()).then_some(parts)
+}
+
+/// One command (no chaining) that only reads.
+fn is_read_only_segment(segment: &str) -> bool {
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    let Some(program) = words.first() else {
+        return false;
+    };
+    match *program {
+        "git" => words.get(1).is_some_and(|sub| READ_ONLY_GIT.contains(sub))
+            && !words.iter().any(|word| word.starts_with("--output") || *word == "-o"),
+        "find" => !words.iter().any(|word| matches!(*word, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprintf" | "-fls")),
+        "sort" => !words.iter().any(|word| *word == "-o" || word.starts_with("--output")),
+        program => READ_ONLY_PROGRAMS.contains(&program),
+    }
+}
+
+/// A command the AI may run without asking: every part of it only reads.
+/// Anything that writes, deletes, installs or runs project code still asks.
+fn is_read_only_command(command: &str) -> bool {
+    shell_parts(command).is_some_and(|parts| parts.iter().all(|(_, part)| is_read_only_segment(part)))
+}
+
 /// What catching up does with one team file.
 #[derive(Debug, PartialEq, Eq)]
 enum CatchUp {
@@ -18183,6 +18298,53 @@ mod tests {
         assert_eq!(BlueprintPanel::command_prefix("ls"), Some("ls".to_string()));
         assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest && rm -rf build"), None);
         assert_eq!(BlueprintPanel::command_prefix("cat x | sh"), None);
+        // Piping a test run into a reader is still the same test run.
+        assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest 2>&1 | tail -30").as_deref(), Some("python3 -m unittest"));
+        assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest 2>&1 | grep -E '^(ERROR|FAIL)'").as_deref(), Some("python3 -m unittest"));
+        assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest | tee log.txt"), None);
+        assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest > out.txt | tail"), None);
+        assert_eq!(BlueprintPanel::command_prefix("python3 -m unittest & rm -rf /"), None);
+        assert_eq!(BlueprintPanel::command_prefix("echo $(rm -rf ~)"), None);
+    }
+
+    #[test]
+    fn read_only_commands_run_without_asking_and_nothing_else_does() {
+        // The commands the AIs really ran in the three-person test.
+        for command in [
+            "ls shop; grep -rn \"gift\" shop tests | head -20",
+            "grep -rn \"TypeError\\|KeyError\\|StopIteration\" tests shop",
+            "ls shop/giftcards.py 2>&1; grep -rn \"is_gift_card\\|GIFT_CARD_PREFIX\" shop tests 2>/dev/null | head",
+            "cat shop/catalog.py",
+            "find . -name '*.py' | wc -l",
+            "git status && git diff --stat",
+            "git log --oneline -5",
+            "cd shop && ls",
+        ] {
+            assert!(is_read_only_command(command), "should run without asking: {command}");
+        }
+        for command in [
+            "python3 -m unittest",                     // runs project code
+            "cat shop/catalog.py shop/store.py; grep -rn x tests/*.py; python3 -m unittest 2>&1 | tail -5",
+            "rm -rf build",
+            "echo hi > shop/money.py",                 // writes a file
+            "cat a >> b",
+            "find . -name '*.pyc' -delete",
+            "find . -exec rm {} \\;",
+            "git checkout main",
+            "git push",
+            "git diff --output=patch.txt",
+            "sort -o shop/money.py shop/money.py",
+            "grep x $(cat list)",
+            "ls `rm -rf ~`",
+            "cat x | sh",
+            "ls & rm -rf build",
+            "sed -i s/a/b/ shop/money.py",
+            "awk '{print}' shop/money.py",
+            "pip install requests",
+            "",
+        ] {
+            assert!(!is_read_only_command(command), "should ask first: {command}");
+        }
     }
 
     #[test]
