@@ -2344,6 +2344,7 @@ name = "blueprint_panel"
 version = "0.1.0"
 dependencies = [
  "action_log",
+ "agent_settings",
  "anyhow",
  "async-tungstenite",
  "base64 0.22.1",
@@ -2352,6 +2353,7 @@ dependencies = [
  "clock",
  "db",
  "editor",
+ "feature_flags",
  "fs",
  "futures 0.3.34",
  "gpui",
@@ -2364,7 +2366,9 @@ dependencies = [
  "menu",
  "paths",
  "project",
+ "prompt_store",
  "rpc",
+ "sandbox",
  "serde",
  "serde_json",
  "settings",

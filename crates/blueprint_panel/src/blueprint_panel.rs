@@ -932,12 +932,24 @@ fn switch_work_mode(workspace: &mut Workspace, window: &mut Window, cx: &mut Con
 /// back at startup. Called once the window's panels are restored.
 pub fn hide_when_solo(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     if !CollabModeSetting::is_multi_user(cx) {
-        if workspace.panel::<BlueprintPanel>(cx).is_some() {
-            workspace.close_panel::<BlueprintPanel>(window, cx);
-        }
-        if workspace.panel::<TeamActivityPanel>(cx).is_some() {
-            workspace.close_panel::<TeamActivityPanel>(window, cx);
-        }
+        put_panel_away::<BlueprintPanel>(workspace, window, cx);
+        put_panel_away::<TeamActivityPanel>(workspace, window, cx);
+    }
+}
+
+/// Takes one panel out of view. One shown beside or above another in the
+/// same dock goes alone, so in Solo the file tree and the Agent panel stay.
+fn put_panel_away<T: Panel>(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let docks: Vec<Entity<workspace::dock::Dock>> = workspace.all_docks().iter().map(|dock| (*dock).clone()).collect();
+    for dock in docks {
+        dock.update(cx, |dock, cx| {
+            let (Some(index), Some(panel)) = (dock.panel_index_for_type::<T>(), dock.panel::<T>()) else {
+                return;
+            };
+            if dock.is_panel_visible(panel.entity_id()) && !dock.hide_stacked_panel(index, window, cx) {
+                dock.set_open(false, window, cx);
+            }
+        });
     }
 }
 
@@ -3094,9 +3106,9 @@ impl BlueprintPanel {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| {
-                    workspace.close_panel::<BlueprintPanel>(window, cx);
+                    put_panel_away::<BlueprintPanel>(workspace, window, cx);
                     // Team activity is the team's too.
-                    workspace.close_panel::<TeamActivityPanel>(window, cx);
+                    put_panel_away::<TeamActivityPanel>(workspace, window, cx);
                 })
                 .ok();
         });
@@ -19669,6 +19681,49 @@ mod tests {
         panel.update(cx, |panel, cx| panel.share_file("web/new.js".into(), "fresh\n".into(), true, cx));
         cx.run_until_parked();
         assert_eq!(panel.read_with(cx, |panel, _| card(panel, "web/new.js")), Some((1, 0, true)));
+    }
+
+    #[gpui::test]
+    async fn solo_keeps_the_file_tree_and_the_agent_panel_open(cx: &mut gpui::TestAppContext) {
+        // In the three-person test, switching Carol to Solo also closed her
+        // file tree: it shares the left dock with Team activity.
+        use workspace::dock::{DockPosition, test::TestPanel};
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let (files, beside_chat) = workspace.update_in(cx, |workspace, window, cx| {
+            let files = cx.new(|cx| TestPanel::new(DockPosition::Left, 1, cx));
+            let beside_chat = cx.new(|cx| TestPanel::new(DockPosition::Right, 1, cx));
+            workspace.add_panel(files.clone(), window, cx);
+            workspace.add_panel(beside_chat.clone(), window, cx);
+            for dock in [workspace.left_dock().clone(), workspace.right_dock().clone()] {
+                dock.update(cx, |dock, cx| {
+                    let first_ix = dock.panel_index_for_type::<TestPanel>().expect("added");
+                    dock.activate_panel(first_ix, window, cx);
+                    dock.set_open(true, window, cx);
+                });
+            }
+            (files, beside_chat)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_panel::<TeamActivityPanel>(window, cx);
+            workspace.open_panel::<BlueprintPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        let visible = |workspace: &Entity<Workspace>, id: gpui::EntityId, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, cx| workspace.all_docks().iter().any(|dock| dock.read(cx).is_panel_visible(id)))
+        };
+        let activity = workspace.update(cx, |workspace, cx| workspace.panel::<TeamActivityPanel>(cx).expect("activity").entity_id());
+        let chat = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel").entity_id());
+        for (id, what) in [(files.entity_id(), "file tree"), (activity, "Team activity"), (beside_chat.entity_id(), "Agent panel"), (chat, "team chat")] {
+            assert!(visible(&workspace, id, cx), "{what} is open in I-mode");
+        }
+
+        workspace.update_in(cx, |workspace, window, cx| switch_work_mode(workspace, window, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "Solo now");
+        assert!(!visible(&workspace, activity, cx), "Team activity is put away");
+        assert!(!visible(&workspace, chat, cx), "and the team chat");
+        assert!(visible(&workspace, files.entity_id(), cx), "the file tree stays");
+        assert!(visible(&workspace, beside_chat.entity_id(), cx), "the Agent panel stays");
     }
 
     #[gpui::test]
