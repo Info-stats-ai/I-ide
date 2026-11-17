@@ -867,6 +867,39 @@ const FIRST_RUN_SHOWN_KEY: &str = "i_mode_panel_shown_once";
 /// The very first time (with I-mode on) it also opens, so a new user sees
 /// I-mode instead of a plain editor; after that the window keeps whatever the
 /// user left open.
+/// The Solo / I-mode switch (the title bar's button). Runs while the
+/// workspace is being updated, so anything that reaches back into it waits
+/// until that's done.
+fn switch_work_mode(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let currently_multi_user = CollabModeSetting::is_multi_user(cx);
+    // The panel also leaves or rejoins the session; flipping only the
+    // setting would leave "Solo" still connected to the team.
+    if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+        let panel = panel.downgrade();
+        window.defer(cx, move |window, cx| {
+            panel.update(cx, |panel, cx| panel.toggle_i_mode(window, cx)).ok();
+        });
+    } else {
+        let fs = workspace.app_state().fs.clone();
+        settings::update_settings_file(fs, cx, move |settings, _| {
+            settings.collab_mode = Some(if currently_multi_user {
+                settings::CollabMode::Single
+            } else {
+                settings::CollabMode::Multi
+            });
+        });
+    }
+    let message = if currently_multi_user {
+        "Solo: nothing is shared. Turn I-mode on any time from the title bar."
+    } else {
+        "I-mode is on. Start or join a team session in the team panel."
+    };
+    workspace.show_toast(
+        workspace::Toast::new(workspace::notifications::NotificationId::unique::<CollabModeToggled>(), message),
+        cx,
+    );
+}
+
 /// Solo has no team panel, so a layout saved with it open doesn't bring it
 /// back at startup. Called once the window's panels are restored.
 pub fn hide_when_solo(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -993,33 +1026,7 @@ pub fn init(cx: &mut App) {
             .detach_and_log_err(cx);
         });
         workspace.register_action(|workspace, _: &ToggleCollabMode, window, cx| {
-            let currently_multi_user = CollabModeSetting::is_multi_user(cx);
-            // The panel also leaves or rejoins the session; flipping only the
-            // setting would leave "Solo" still connected to the team.
-            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
-                panel.update(cx, |panel, cx| panel.toggle_i_mode(window, cx));
-            } else {
-                let fs = workspace.app_state().fs.clone();
-                settings::update_settings_file(fs, cx, move |settings, _| {
-                    settings.collab_mode = Some(if currently_multi_user {
-                        settings::CollabMode::Single
-                    } else {
-                        settings::CollabMode::Multi
-                    });
-                });
-            }
-            let message = if currently_multi_user {
-                "Solo: nothing is shared. Turn I-mode on any time from the title bar."
-            } else {
-                "I-mode is on. Start or join a team session in the team panel."
-            };
-            workspace.show_toast(
-                workspace::Toast::new(
-                    workspace::notifications::NotificationId::unique::<CollabModeToggled>(),
-                    message,
-                ),
-                cx,
-            );
+            switch_work_mode(workspace, window, cx);
         });
         workspace.register_action(|workspace, _: &workspace::SyncFileToTeam, window, cx| {
             let Some(panel) = workspace.panel::<BlueprintPanel>(cx) else {
@@ -18898,6 +18905,8 @@ mod tests {
             language_model::LanguageModelRegistry::test(cx);
             editor::init(cx);
             gpui_tokio::init(cx);
+            // What the app runs at start: the panel's actions on every window.
+            init(cx);
             app_state
         });
         let fake_fs = app_state.fs.as_fake();
@@ -19024,6 +19033,27 @@ mod tests {
         assert_eq!(saved_work_mode(&fs).await.as_deref(), Some("single"));
         assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)));
         assert!(!panel_is_open(&workspace, cx), "Solo is a normal editor: the team panel is put away");
+    }
+
+    #[gpui::test]
+    async fn the_title_bar_switch_action_changes_the_mode_without_crashing(cx: &mut gpui::TestAppContext) {
+        // The title bar's Solo / I-mode button dispatches this action, which
+        // the workspace handles while it is being updated.
+        let (workspace, _project, fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        assert!(cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)));
+
+        // As when the title bar's button is pressed: inside a workspace update.
+        workspace.update_in(cx, |workspace, window, cx| switch_work_mode(workspace, window, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "Solo now");
+        assert_eq!(saved_work_mode(&fs).await.as_deref(), Some("single"));
+        assert!(!panel_is_open(&workspace, cx), "Solo has no team panel");
+
+        // As when the title bar's button is pressed: inside a workspace update.
+        workspace.update_in(cx, |workspace, window, cx| switch_work_mode(workspace, window, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "I-mode again");
+        assert!(panel_is_open(&workspace, cx), "with the team panel");
     }
 
     #[gpui::test]
