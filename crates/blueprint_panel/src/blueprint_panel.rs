@@ -6006,6 +6006,15 @@ impl BlueprintPanel {
                 _ => format!("{}{}", mode.system_prompt(), ChatMode::SAFETY_RULES),
             },
         };
+        // The project's own rules (AGENTS.md, CLAUDE.md, .cursorrules…), the
+        // same file the Agent panel follows, so both AIs work by one set.
+        let system_prompt = match workspace_root.as_deref().and_then(project_rules) {
+            Some((file, rules)) => format!(
+                "{system_prompt}\n\n<project_rules file=\"{file}\">\nWritten by the people on this project. Follow them unless they'd break \
+                 the safety rules above.\n\n{rules}\n</project_rules>"
+            ),
+            None => system_prompt,
+        };
         let reports_activity = in_session && mode == ChatMode::Agent;
         if reports_activity {
             let detail: String = prompt.chars().take(120).collect();
@@ -16828,6 +16837,27 @@ fn merge_would_conflict(base: &str, mine: &str, theirs: &str) -> bool {
     mine != theirs && base != mine && base != theirs && merge_versions(Some(base), mine, theirs).is_none()
 }
 
+/// The most of a project's rules file that goes to the AI.
+const PROJECT_RULES_LIMIT: usize = 20_000;
+
+/// The project's rules file and its text: the first non-empty one of the
+/// names the Agent panel also reads (`.rules`, `.cursorrules`, …, `AGENTS.md`,
+/// `CLAUDE.md`), in the same order, so both follow the same file.
+fn project_rules(root: &std::path::Path) -> Option<(&'static str, String)> {
+    prompt_store::RULES_FILE_NAMES.iter().find_map(|name| {
+        let text = std::fs::read_to_string(root.join(name)).ok()?;
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let mut rules: String = text.chars().take(PROJECT_RULES_LIMIT).collect();
+        if rules.len() < text.len() {
+            rules.push_str("\n… (the rest of the file was left out)");
+        }
+        Some((*name, rules))
+    })
+}
+
 /// The cards for teammates' files that are waiting for this person to take
 /// them. Files kept because this person has edits of their own aren't
 /// counted: taking those would write over their work.
@@ -18699,6 +18729,28 @@ mod tests {
         assert_eq!(refused.as_deref(), Some("v2 on main\n"), "a name git would read as an option isn't passed to it");
     }
 
+
+    #[test]
+    fn the_ai_follows_the_projects_rules_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(project_rules(root), None, "no rules file");
+
+        std::fs::write(root.join("AGENTS.md"), "   \n").unwrap();
+        assert_eq!(project_rules(root), None, "an empty file says nothing");
+
+        std::fs::write(root.join("AGENTS.md"), "Money is whole cents.\n").unwrap();
+        assert_eq!(project_rules(root), Some(("AGENTS.md", "Money is whole cents.".to_string())));
+
+        // The same order as the Agent panel: .rules comes before AGENTS.md.
+        std::fs::write(root.join(".rules"), "Use tabs.").unwrap();
+        assert_eq!(project_rules(root).map(|(file, _)| file), Some(".rules"));
+
+        std::fs::write(root.join(".rules"), "x".repeat(PROJECT_RULES_LIMIT + 50)).unwrap();
+        let (_, long) = project_rules(root).unwrap();
+        assert!(long.ends_with("(the rest of the file was left out)"));
+        assert!(long.chars().count() < PROJECT_RULES_LIMIT + 60);
+    }
 
     #[test]
     fn take_all_takes_only_files_waiting_for_review() {

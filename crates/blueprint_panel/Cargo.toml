@@ -34,6 +34,7 @@ log.workspace = true
 markdown.workspace = true
 menu.workspace = true
 project.workspace = true
+prompt_store.workspace = true
 terminal.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 rpc.workspace = true
