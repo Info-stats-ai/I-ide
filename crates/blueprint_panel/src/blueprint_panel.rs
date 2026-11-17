@@ -1968,7 +1968,10 @@ enum ConversationEntry {
     Tool { summary: SharedString, is_error: bool },
     // A running tally of files a peer shared, updated in place instead of
     // adding one feed line per file.
-    SharedFiles { sender: String, created: usize, kept_local: usize },
+    // Files a teammate shared that this person didn't have. A copy that
+    // differs is never touched, and isn't news: a real change arrives as its
+    // own card.
+    SharedFiles { sender: String, created: usize },
     // A file someone pushed to the team with Sync — shown like a chat
     // message, with what changed and a way to see it.
     FileSync {
@@ -11111,20 +11114,19 @@ impl BlueprintPanel {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
+                    // This person's own copy is never replaced by a share.
                     if fs.is_file(&abs_path).await {
-                        let existing = fs.load(&abs_path).await?;
-                        return anyhow::Ok(Some(existing == content));
+                        return anyhow::Ok(false);
                     }
                     let parent = abs_path.parent().context("file path has no parent")?;
                     fs.create_dir(parent).await?;
                     fs.write(&abs_path, content.as_bytes()).await?;
-                    anyhow::Ok(None)
+                    anyhow::Ok(true)
                 })
                 .await;
             this.update(cx, |panel, cx| match outcome {
-                Ok(None) => panel.note_shared_file(sender, true, cx),
-                Ok(Some(false)) => panel.note_shared_file(sender, false, cx),
-                Ok(Some(true)) => {}
+                Ok(true) => panel.note_shared_file(sender, cx),
+                Ok(false) => {}
                 Err(error) => panel.push_system_message(
                     format!("Couldn't save {path} shared by {}: {error}", panel.display_name(&sender)).into(),
                     cx,
@@ -11134,29 +11136,17 @@ impl BlueprintPanel {
         .detach_and_log_err(cx);
     }
 
-    fn note_shared_file(&mut self, sender: String, created: bool, cx: &mut Context<Self>) {
-        if let Some(ConversationEntry::SharedFiles {
-            sender: last_sender,
-            created: created_count,
-            kept_local,
-        }) = self.conversation.last_mut()
+    fn note_shared_file(&mut self, sender: String, cx: &mut Context<Self>) {
+        if let Some(ConversationEntry::SharedFiles { sender: last_sender, created }) = self.conversation.last_mut()
             && *last_sender == sender
         {
-            if created {
-                *created_count += 1;
-            } else {
-                *kept_local += 1;
-            }
+            *created += 1;
             let index = self.conversation.len() - 1;
             self.conversation_entry_changed(index, cx);
             return;
         }
         self.push_conversation(
-            ConversationEntry::SharedFiles {
-                sender,
-                created: usize::from(created),
-                kept_local: usize::from(!created),
-            },
+            ConversationEntry::SharedFiles { sender, created: 1 },
             cx,
         );
     }
@@ -11963,19 +11953,12 @@ impl BlueprintPanel {
                 };
                 status_line(icon, color, summary.clone())
             }
-            ConversationEntry::SharedFiles {
-                sender,
-                created,
-                kept_local,
-            } => {
-                let mut text = format!(
+            ConversationEntry::SharedFiles { sender, created } => {
+                let text = format!(
                     "{} shared {created} new file{}",
                     self.display_name(sender),
                     if *created == 1 { "" } else { "s" }
                 );
-                if *kept_local > 0 {
-                    text.push_str(&format!(" · kept your own copy of {kept_local} that differ"));
-                }
                 status_line(IconName::FileTree, Color::Accent, text.into())
             }
             ConversationEntry::FileSync {
@@ -19794,6 +19777,40 @@ mod tests {
         assert!(!visible(&workspace, chat, cx), "and the team chat");
         assert!(visible(&workspace, files.entity_id(), cx), "the file tree stays");
         assert!(visible(&workspace, beside_chat.entity_id(), cx), "the Agent panel stays");
+    }
+
+    #[gpui::test]
+    async fn a_shared_file_you_already_have_is_left_alone_quietly(cx: &mut gpui::TestAppContext) {
+        // A teammate's first share now sends the committed version first. In
+        // the three-person test that showed "Bob shared 0 new files · kept
+        // your own copy of 1 that differ" before his real change arrived.
+        use fs::Fs as _;
+        let (workspace, _project, fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
+        let notes = |panel: &BlueprintPanel| {
+            panel
+                .conversation
+                .iter()
+                .filter_map(|entry| match entry {
+                    ConversationEntry::SharedFiles { created, .. } => Some(*created),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        panel.update(cx, |panel, cx| {
+            panel.receive_team_file("u-bob".into(), Some(ORIGIN_SHARE.into()), "README.md".into(), "# Bob's start\n".into(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(fs.load(std::path::Path::new("/shopfront/README.md")).await.unwrap(), "# Shopfront\n", "your copy stays");
+        assert!(panel.read_with(cx, |panel, _| notes(panel)).is_empty(), "and nothing to read about");
+
+        panel.update(cx, |panel, cx| {
+            panel.receive_team_file("u-bob".into(), Some(ORIGIN_SHARE.into()), "docs/new.md".into(), "new\n".into(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(fs.load(std::path::Path::new("/shopfront/docs/new.md")).await.unwrap(), "new\n", "a file you didn't have is added");
+        assert_eq!(panel.read_with(cx, |panel, _| notes(panel)), vec![1]);
     }
 
     #[gpui::test]
