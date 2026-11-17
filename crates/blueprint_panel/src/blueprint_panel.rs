@@ -11136,6 +11136,15 @@ impl BlueprintPanel {
         .detach_and_log_err(cx);
     }
 
+    /// How many files show `state` in Files. A file in conflict shows as a
+    /// conflict only, so it isn't counted again under its other state.
+    fn files_in_state(&self, state: FileSyncState) -> usize {
+        self.file_sync
+            .iter()
+            .filter(|(path, status)| status.state == state && !self.conflicts.contains_key(*path))
+            .count()
+    }
+
     fn note_shared_file(&mut self, sender: String, cx: &mut Context<Self>) {
         if let Some(ConversationEntry::SharedFiles { sender: last_sender, created }) = self.conversation.last_mut()
             && *last_sender == sender
@@ -14303,7 +14312,7 @@ impl BlueprintPanel {
         let automatic = self.sync_is_automatic();
         // Manual (or not chosen yet): each file carries its own sync button.
         let per_file_sync = self.share_mode != Some(ShareMode::EverySave) || self.sharing_paused;
-        let count = |state: FileSyncState| self.file_sync.values().filter(|status| status.state == state).count();
+        let count = |state: FileSyncState| self.files_in_state(state);
         let (to_review, not_sent, held) =
             (count(FileSyncState::ToReview), count(FileSyncState::NotSent), count(FileSyncState::HeldBack));
         let hidden = rows.len().saturating_sub(MAX_ROWS);
@@ -19811,6 +19820,24 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(fs.load(std::path::Path::new("/shopfront/docs/new.md")).await.unwrap(), "new\n", "a file you didn't have is added");
         assert_eq!(panel.read_with(cx, |panel, _| notes(panel)), vec![1]);
+    }
+
+    #[gpui::test]
+    async fn a_file_in_conflict_is_counted_once(cx: &mut gpui::TestAppContext) {
+        // In the three-person test Files said "1 conflict, 2 to review" over
+        // one conflict row and one to-review row.
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
+        panel.update(cx, |panel, cx| {
+            panel.set_file_sync("SPEC.md", FileSyncState::ToReview, Some("u-bob".into()), cx);
+            panel.set_file_sync("SCENARIOS.md", FileSyncState::ToReview, Some("u-bob".into()), cx);
+            panel.set_file_sync("README.md", FileSyncState::NotSent, None, cx);
+            panel.conflicts.insert("SPEC.md".into(), ("u-alice".into(), Some("u-bob".into())));
+        });
+        let counts = panel.read_with(cx, |panel, _| {
+            (panel.conflicts.len(), panel.files_in_state(FileSyncState::ToReview), panel.files_in_state(FileSyncState::NotSent))
+        });
+        assert_eq!(counts, (1, 1, 1));
     }
 
     #[gpui::test]
