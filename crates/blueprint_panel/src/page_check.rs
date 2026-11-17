@@ -1,0 +1,361 @@
+//! Computer use for the app being built: the AI opens a page the project
+//! serves on this machine in a headless browser, clicks and types on it, and
+//! gets back a screenshot and the page's visible text, so it can check that a
+//! change works the way a person would see it.
+//!
+//! Only local addresses (localhost, 127.0.0.1, [::1]) are allowed: this is for
+//! the project's own preview, not for browsing the web. Each check runs in a
+//! fresh browser profile that is thrown away afterwards, with a time limit.
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use async_tungstenite::tungstenite::{self, Message};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// The most steps one check may take.
+pub const MAX_STEPS: usize = 20;
+/// The most a whole check may take, browser start to screenshot.
+pub const TIME_LIMIT: Duration = Duration::from_secs(45);
+/// How much of the page's visible text goes back to the AI.
+const TEXT_LIMIT: usize = 6_000;
+
+/// One thing to do on the page, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Click the first element matching a CSS selector.
+    Click(String),
+    /// Put text into the first element matching a CSS selector, as typing would.
+    Type { selector: String, text: String },
+    /// Wait, in milliseconds (up to 5 seconds), for the page to react.
+    Wait(u64),
+}
+
+/// What a check found.
+#[derive(Debug)]
+pub struct PageCheck {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+    /// One line per step: what happened.
+    pub steps: Vec<String>,
+    /// A PNG screenshot, base64-encoded.
+    pub screenshot: String,
+}
+
+/// Accepts only pages this machine serves, over http or https.
+pub fn local_url(raw: &str) -> Result<url::Url> {
+    let url = url::Url::parse(raw.trim()).with_context(|| format!("{raw:?} isn't a web address"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("only http and https pages can be checked, not {}", url.scheme());
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => Ok(url),
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => Ok(url),
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => Ok(url),
+        _ => bail!("only pages on this machine (localhost) can be checked, not {raw}"),
+    }
+}
+
+/// Reads the steps the AI asked for, refusing anything malformed rather than
+/// guessing.
+pub fn parse_steps(value: &Value) -> Result<Vec<Step>> {
+    let Some(items) = value.as_array() else {
+        return if value.is_null() { Ok(Vec::new()) } else { Err(anyhow!("steps must be a list")) };
+    };
+    if items.len() > MAX_STEPS {
+        bail!("at most {MAX_STEPS} steps per check, not {}", items.len());
+    }
+    items
+        .iter()
+        .map(|item| {
+            let text = |key: &str| item[key].as_str().map(str::to_string);
+            if let Some(selector) = text("click") {
+                Ok(Step::Click(selector))
+            } else if let (Some(selector), Some(typed)) = (text("type_into"), text("text")) {
+                Ok(Step::Type { selector, text: typed })
+            } else if let Some(ms) = item["wait_ms"].as_u64() {
+                Ok(Step::Wait(ms.min(5_000)))
+            } else {
+                Err(anyhow!("each step is {{\"click\": selector}}, {{\"type_into\": selector, \"text\": ...}} or {{\"wait_ms\": n}}; got {item}"))
+            }
+        })
+        .collect()
+}
+
+/// A Chromium-based browser on this machine, if there is one.
+pub fn find_browser() -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ]
+    } else {
+        &["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge"]
+    };
+    candidates.iter().map(PathBuf::from).find(|path| path.exists())
+}
+
+/// Opens `url`, runs `steps`, and returns what the page shows. Blocking: call
+/// it off the main thread.
+pub fn check_page(url: &url::Url, steps: &[Step]) -> Result<PageCheck> {
+    let browser = find_browser().context("no Chrome, Chromium, Edge or Brave on this machine to open the page with")?;
+    let profile = tempfile::tempdir().context("couldn't make a browser profile")?;
+    let started = Instant::now();
+    let mut child = util::command::new_std_command(&browser)
+        .args([
+            "--headless=new",
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--window-size=1280,860",
+        ])
+        .arg(format!("--user-data-dir={}", profile.path().display()))
+        .arg("about:blank")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("couldn't start the browser")?;
+    let result = (|| {
+        let stderr = child.stderr.take().context("no browser output")?;
+        let endpoint = devtools_endpoint(BufReader::new(stderr), started)?;
+        let mut session = Devtools::connect(&endpoint, started)?;
+        session.run(url, steps)
+    })();
+    child.kill().ok();
+    child.wait().ok();
+    result
+}
+
+/// The browser prints where to reach it once it's up.
+fn devtools_endpoint(stderr: impl BufRead, started: Instant) -> Result<String> {
+    for line in stderr.lines() {
+        let line = line.context("couldn't read the browser's output")?;
+        if let Some(endpoint) = line.trim().strip_prefix("DevTools listening on ") {
+            return Ok(endpoint.to_string());
+        }
+        if started.elapsed() > TIME_LIMIT {
+            break;
+        }
+    }
+    bail!("the browser didn't start")
+}
+
+/// A connection to the headless browser, driving one tab.
+struct Devtools {
+    socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    next_id: u64,
+    session: Option<String>,
+    started: Instant,
+}
+
+impl Devtools {
+    fn connect(endpoint: &str, started: Instant) -> Result<Self> {
+        let (socket, _) = tungstenite::connect(endpoint).context("couldn't reach the browser")?;
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_ref() {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        }
+        Ok(Self { socket, next_id: 0, session: None, started })
+    }
+
+    /// Sends one command and waits for its answer, setting aside events.
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut message = json!({"id": id, "method": method, "params": params});
+        if let Some(session) = &self.session {
+            message["sessionId"] = json!(session);
+        }
+        self.socket.send(Message::Text(message.to_string().into()))?;
+        loop {
+            if self.started.elapsed() > TIME_LIMIT {
+                bail!("the page check took longer than {} seconds", TIME_LIMIT.as_secs());
+            }
+            let reply = match self.socket.read() {
+                Ok(Message::Text(text)) => serde_json::from_str::<Value>(&text)?,
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if reply["id"].as_u64() == Some(id) {
+                if let Some(error) = reply.get("error") {
+                    bail!("{method}: {}", error["message"].as_str().unwrap_or("failed"));
+                }
+                return Ok(reply["result"].clone());
+            }
+        }
+    }
+
+    /// Runs JavaScript in the page and returns its value.
+    fn evaluate(&mut self, expression: &str) -> Result<Value> {
+        let result = self.call("Runtime.evaluate", json!({"expression": expression, "returnByValue": true, "awaitPromise": true}))?;
+        if let Some(exception) = result.get("exceptionDetails") {
+            bail!("{}", exception["exception"]["description"].as_str().or(exception["text"].as_str()).unwrap_or("script error"));
+        }
+        Ok(result["result"]["value"].clone())
+    }
+
+    /// Waits until the page has finished loading (or the time runs out).
+    fn wait_for_load(&mut self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if self.evaluate("document.readyState")?.as_str() == Some("complete") {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, url: &url::Url, steps: &[Step]) -> Result<PageCheck> {
+        let target = self.call("Target.createTarget", json!({"url": "about:blank"}))?;
+        let target_id = target["targetId"].as_str().context("no tab")?.to_string();
+        let attached = self.call("Target.attachToTarget", json!({"targetId": target_id, "flatten": true}))?;
+        self.session = Some(attached["sessionId"].as_str().context("no tab session")?.to_string());
+        self.call("Page.enable", json!({}))?;
+        let navigation = self.call("Page.navigate", json!({"url": url.as_str()}))?;
+        if let Some(error) = navigation["errorText"].as_str().filter(|error| !error.is_empty()) {
+            bail!("couldn't open {url}: {error} (is the app running?)");
+        }
+        self.wait_for_load()?;
+
+        let mut done = Vec::new();
+        for step in steps {
+            let line = match step {
+                Step::Click(selector) => {
+                    let outcome = self.evaluate(&format!(
+                        "(() => {{ const e = document.querySelector({sel}); if (!e) return 'not found'; e.scrollIntoView({{block: 'center'}}); e.click(); return 'clicked'; }})()",
+                        sel = json!(selector)
+                    ))?;
+                    format!("click {selector}: {}", outcome.as_str().unwrap_or("?"))
+                }
+                Step::Type { selector, text } => {
+                    let outcome = self.evaluate(&format!(
+                        "(() => {{ const e = document.querySelector({sel}); if (!e) return 'not found'; e.focus(); \
+                         const proto = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; \
+                         const setter = Object.getOwnPropertyDescriptor(proto, 'value'); \
+                         if (setter && setter.set && (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement)) setter.set.call(e, {text}); else e.textContent = {text}; \
+                         e.dispatchEvent(new Event('input', {{bubbles: true}})); e.dispatchEvent(new Event('change', {{bubbles: true}})); return 'typed'; }})()",
+                        sel = json!(selector),
+                        text = json!(text)
+                    ))?;
+                    format!("type into {selector}: {}", outcome.as_str().unwrap_or("?"))
+                }
+                Step::Wait(ms) => {
+                    std::thread::sleep(Duration::from_millis(*ms));
+                    format!("wait {ms} ms")
+                }
+            };
+            done.push(line);
+            // Give the page a moment to react before the next step.
+            std::thread::sleep(Duration::from_millis(150));
+            self.wait_for_load()?;
+        }
+
+        let title = self.evaluate("document.title")?.as_str().unwrap_or_default().to_string();
+        let mut text = self.evaluate("document.body ? document.body.innerText : ''")?.as_str().unwrap_or_default().to_string();
+        if text.chars().count() > TEXT_LIMIT {
+            text = text.chars().take(TEXT_LIMIT).collect::<String>() + "\n… (the rest of the page was left out)";
+        }
+        let shot = self.call("Page.captureScreenshot", json!({"format": "png"}))?;
+        let screenshot = shot["data"].as_str().context("no screenshot")?.to_string();
+        self.call("Target.closeTarget", json!({"targetId": target_id})).ok();
+        Ok(PageCheck { url: url.to_string(), title, text, steps: done, screenshot })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_pages_on_this_machine_can_be_checked() {
+        for ok in ["http://localhost:8000/", "http://127.0.0.1:5173/cart", "https://localhost/", "http://[::1]:3000"] {
+            assert!(local_url(ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "https://example.com",
+            "http://192.168.1.10:8000",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://localhost.evil.com",
+            "not a url",
+        ] {
+            assert!(local_url(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn steps_are_read_exactly_or_refused() {
+        let steps = parse_steps(&json!([
+            {"click": "#add"},
+            {"type_into": "input[name=q]", "text": "socks"},
+            {"wait_ms": 99999}
+        ]))
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![Step::Click("#add".into()), Step::Type { selector: "input[name=q]".into(), text: "socks".into() }, Step::Wait(5_000)]
+        );
+        assert_eq!(parse_steps(&Value::Null).unwrap(), vec![]);
+        assert!(parse_steps(&json!([{"hover": "#x"}])).is_err());
+        assert!(parse_steps(&json!("click #x")).is_err());
+        let too_many: Vec<Value> = (0..=MAX_STEPS).map(|_| json!({"wait_ms": 1})).collect();
+        assert!(parse_steps(&Value::Array(too_many)).is_err());
+    }
+
+    /// A real browser on a real local page: click a button, type into a box,
+    /// and see the result in the text and the screenshot.
+    #[test]
+    fn checks_a_real_page_in_a_real_browser() {
+        let Some(_) = find_browser() else {
+            panic!("this test needs Chrome, Chromium, Edge or Brave installed");
+        };
+        let site = tempfile::tempdir().unwrap();
+        std::fs::write(
+            site.path().join("index.html"),
+            r#"<!doctype html><title>Shop</title>
+<p id="count">Cart: 0</p><button id="add" onclick="n++; document.getElementById('count').textContent = 'Cart: ' + n">Add</button>
+<input id="q"><p id="echo"></p>
+<script>let n = 0; document.getElementById('q').addEventListener('input', e => document.getElementById('echo').textContent = 'Searching ' + e.target.value);</script>"#,
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = site.path().to_path_buf();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                use std::io::{Read as _, Write as _};
+                let mut stream = stream;
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let body = std::fs::read(root.join("index.html")).unwrap();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let url = local_url(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let steps = parse_steps(&json!([{"click": "#add"}, {"click": "#add"}, {"type_into": "#q", "text": "socks"}, {"click": "#missing"}])).unwrap();
+        let checked = check_page(&url, &steps).expect("the page check runs");
+        assert_eq!(checked.title, "Shop");
+        assert!(checked.text.contains("Cart: 2"), "clicks happened: {}", checked.text);
+        assert!(checked.text.contains("Searching socks"), "typing happened: {}", checked.text);
+        assert_eq!(checked.steps.last().map(String::as_str), Some("click #missing: not found"));
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.decode(&checked.screenshot).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "a real PNG screenshot");
+        assert!(png.len() > 2_000);
+
+        // Nothing listening: a clear message, not a hang.
+        let closed = local_url("http://127.0.0.1:9/").unwrap();
+        let error = check_page(&closed, &[]).unwrap_err().to_string();
+        assert!(error.contains("is the app running") || error.contains("couldn't open"), "{error}");
+    }
+}

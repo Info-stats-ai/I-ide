@@ -2,6 +2,7 @@ mod breaking_changes;
 mod crdt_wire;
 mod file_patch;
 mod mcp_server;
+mod page_check;
 mod team_code;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -6341,14 +6342,23 @@ impl BlueprintPanel {
                             // An empty result would drop the whole message and
                             // the provider would reject the next request, e.g.
                             // after reading an empty file.
-                            content: vec![LanguageModelToolResultContent::Text(
-                                if result.output.trim().is_empty() {
-                                    "(no output)".to_string()
-                                } else {
-                                    result.output
+                            content: {
+                                let mut content = vec![LanguageModelToolResultContent::Text(
+                                    if result.output.trim().is_empty() {
+                                        "(no output)".to_string()
+                                    } else {
+                                        result.output.clone()
+                                    }
+                                    .into(),
+                                )];
+                                // A page check's screenshot goes to the AI as an image.
+                                if let Some(image) = result.image.clone() {
+                                    content.push(LanguageModelToolResultContent::Image(language_model::LanguageModelImage {
+                                        source: image.into(),
+                                    }));
                                 }
-                                .into(),
-                            )],
+                                content
+                            },
                             output: None,
                         }));
                     }
@@ -12120,7 +12130,14 @@ impl BlueprintPanel {
                                     .child(
                                         h_flex()
                                             .gap_0p5()
-                                            .visible_on_hover(group.clone())
+                                            .child(
+                                                div().visible_on_hover(group.clone()).child(CopyButton::new(
+                                                    SharedString::from(format!("blueprint_copy_conv_{index}")),
+                                                    text.clone(),
+                                                )),
+                                            )
+                                            // Always shown: pinning a decision is how a team
+                                            // steers every AI at once, so it mustn't hide.
                                             .when(self.connection == ConnectionState::Connected, |this| {
                                                 let pin_text = text.to_string();
                                                 this.child(
@@ -12130,11 +12147,7 @@ impl BlueprintPanel {
                                                         .tooltip(Tooltip::text("Pin as decision: every agent in the session will follow it"))
                                                         .on_click(cx.listener(move |panel, _, _, cx| panel.pin_decision(pin_text.clone(), cx))),
                                                 )
-                                            })
-                                            .child(CopyButton::new(
-                                                SharedString::from(format!("blueprint_copy_conv_{index}")),
-                                                text.clone(),
-                                            )),
+                                            }),
                                     ),
                             )
                             .map(|this| {
@@ -15738,6 +15751,23 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
             false,
         ),
         LanguageModelRequestTool::function(
+            "check_page".into(),
+            "Opens a page of the app you are building, served on this machine (http://localhost:PORT/...), in a headless browser; optionally clicks and types on it; and returns a screenshot plus the page's visible text. Use it after changing UI code to check the change works the way a person would see it. Start the app's dev server first with run_command if it isn't running.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "A localhost address, e.g. http://localhost:5173/cart"},
+                    "steps": {
+                        "type": "array",
+                        "description": "Optional, in order: {\"click\": \"css selector\"}, {\"type_into\": \"css selector\", \"text\": \"...\"}, {\"wait_ms\": 500}. At most 20.",
+                        "items": {"type": "object"}
+                    }
+                },
+                "required": ["url"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
             "run_command".into(),
             "Runs a shell command (sh -c) in the project and returns its exit code, stdout and stderr. Times out after 120 seconds. Use for builds, tests, installs and inspection.".into(),
             serde_json::json!({
@@ -15765,6 +15795,8 @@ struct AgentToolResult {
     output: String,
     summary: String,
     is_error: bool,
+    /// A screenshot (base64 PNG) the AI should see with the result.
+    image: Option<String>,
     // Set when the tool wrote a file, so the caller can share the new
     // content with the session — the write itself only touches local disk.
     written_file: Option<(String, String)>,
@@ -15776,6 +15808,7 @@ impl AgentToolResult {
             output,
             summary,
             is_error: false,
+            image: None,
             written_file: None,
         }
     }
@@ -15785,6 +15818,7 @@ impl AgentToolResult {
             output,
             summary,
             is_error: true,
+            image: None,
             written_file: None,
         }
     }
@@ -16811,6 +16845,38 @@ async fn execute_agent_tool(
                     format!("Error listing {display}: {error}"),
                     format!("could not list {display}"),
                 ),
+            }
+        }
+        "check_page" => {
+            let url = match page_check::local_url(string_arg("url")) {
+                Ok(url) => url,
+                Err(error) => return AgentToolResult::failure(format!("Error: {error}"), "page not checked".into()),
+            };
+            let steps = match page_check::parse_steps(&input["steps"]) {
+                Ok(steps) => steps,
+                Err(error) => return AgentToolResult::failure(format!("Error: {error}"), "page not checked".into()),
+            };
+            // A headless browser blocks while it works: give it its own thread.
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let page = url.clone();
+            std::thread::spawn(move || {
+                sender.send(page_check::check_page(&page, &steps)).ok();
+            });
+            match receiver.await {
+                Ok(Ok(checked)) => {
+                    let steps = if checked.steps.is_empty() { "(none)".to_string() } else { checked.steps.join("\n") };
+                    let mut result = AgentToolResult::success(
+                        format!(
+                            "Checked {} — title: {:?}\nSteps:\n{steps}\n\nVisible text:\n{}\n\nThe screenshot is attached.",
+                            checked.url, checked.title, checked.text
+                        ),
+                        format!("checked {} ({} step{})", checked.url, checked.steps.len(), if checked.steps.len() == 1 { "" } else { "s" }),
+                    );
+                    result.image = Some(checked.screenshot);
+                    result
+                }
+                Ok(Err(error)) => AgentToolResult::failure(format!("Error: {error:#}"), format!("couldn't check {url}")),
+                Err(_) => AgentToolResult::failure("Error: the page check stopped".into(), format!("couldn't check {url}")),
             }
         }
         "run_command" => {

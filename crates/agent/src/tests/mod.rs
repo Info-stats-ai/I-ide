@@ -4390,6 +4390,48 @@ async fn test_title_generation_failure_allows_retry(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_live_team_updates_never_change_what_the_model_already_saw(cx: &mut TestAppContext) {
+    // The model's thinking is bound to everything before it. A team update
+    // that was in one request and gone from the next made the provider refuse
+    // the request ("the block is bound to a different conversation").
+    let ThreadTest { thread, .. } = setup(cx, TestModel::Fake).await;
+    let live = std::rc::Rc::new(std::cell::RefCell::new(Some("Bob is editing cart.py".to_string())));
+    cx.update({
+        let live = live.clone();
+        |cx| action_log::team_context::set_live_brief_provider(cx, move |_| live.borrow().clone())
+    });
+    let _events = thread
+        .update(cx, |thread, cx| thread.send(ClientUserMessageId::new(), ["Add a coupon field"], cx))
+        .unwrap();
+    cx.run_until_parked();
+    let build = |cx: &mut TestAppContext| {
+        thread.read_with(cx, |thread, cx| thread.build_completion_request(CompletionIntent::UserPrompt, cx).unwrap().messages)
+    };
+    let text_of = |message: &LanguageModelRequestMessage| match &message.content[..] {
+        [MessageContent::Text(text)] => text.to_string(),
+        _ => String::new(),
+    };
+
+    let first = build(cx);
+    assert!(text_of(first.last().unwrap()).contains("Bob is editing cart.py"));
+
+    *live.borrow_mut() = Some("Bob is editing cart.py; Carol pinned a decision".to_string());
+    let second = build(cx);
+    assert_eq!(&second[..first.len()], &first[..], "everything the model saw before stays the same");
+    assert_eq!(second.len(), first.len() + 1);
+    assert!(text_of(second.last().unwrap()).contains("Carol pinned a decision"));
+
+    // Nothing new: nothing added, nothing taken away.
+    let third = build(cx);
+    assert_eq!(third, second);
+
+    // The team goes quiet: earlier updates still stay where they were.
+    *live.borrow_mut() = None;
+    let fourth = build(cx);
+    assert_eq!(fourth, second);
+}
+
+#[gpui::test]
 async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
     let ThreadTest {
         model,

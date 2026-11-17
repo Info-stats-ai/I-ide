@@ -35,6 +35,7 @@ markdown.workspace = true
 menu.workspace = true
 project.workspace = true
 prompt_store.workspace = true
+tempfile.workspace = true
 sandbox.workspace = true
 agent_settings.workspace = true
 feature_flags.workspace = true
