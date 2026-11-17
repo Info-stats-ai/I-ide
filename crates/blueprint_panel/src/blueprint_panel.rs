@@ -920,7 +920,7 @@ fn switch_work_mode(workspace: &mut Workspace, window: &mut Window, cx: &mut Con
     let message = if currently_multi_user {
         "Solo: nothing is shared. Turn I-mode on any time from the title bar."
     } else {
-        "I-mode is on. Start or join a team session in the team panel."
+        "I-mode is on. The team panel is open."
     };
     workspace.show_toast(
         workspace::Toast::new(workspace::notifications::NotificationId::unique::<CollabModeToggled>(), message),
