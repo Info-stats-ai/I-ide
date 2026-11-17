@@ -904,8 +904,13 @@ fn switch_work_mode(workspace: &mut Workspace, window: &mut Window, cx: &mut Con
 /// Solo has no team panel, so a layout saved with it open doesn't bring it
 /// back at startup. Called once the window's panels are restored.
 pub fn hide_when_solo(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    if !CollabModeSetting::is_multi_user(cx) && workspace.panel::<BlueprintPanel>(cx).is_some() {
-        workspace.close_panel::<BlueprintPanel>(window, cx);
+    if !CollabModeSetting::is_multi_user(cx) {
+        if workspace.panel::<BlueprintPanel>(cx).is_some() {
+            workspace.close_panel::<BlueprintPanel>(window, cx);
+        }
+        if workspace.panel::<TeamActivityPanel>(cx).is_some() {
+            workspace.close_panel::<TeamActivityPanel>(window, cx);
+        }
     }
 }
 
@@ -3054,7 +3059,11 @@ impl BlueprintPanel {
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {
             workspace
-                .update(cx, |workspace, cx| workspace.close_panel::<BlueprintPanel>(window, cx))
+                .update(cx, |workspace, cx| {
+                    workspace.close_panel::<BlueprintPanel>(window, cx);
+                    // Team activity is the team's too.
+                    workspace.close_panel::<TeamActivityPanel>(window, cx);
+                })
                 .ok();
         });
     }
@@ -3397,47 +3406,53 @@ impl BlueprintPanel {
         let last_seen = self.brief_seen.borrow().get(asking_agent).copied().unwrap_or(0);
         let new_mark = |seq: u64| if seq > last_seen { "NEW " } else { "" };
         let mut sections: Vec<String> = Vec::new();
-        // Always first: what people flagged as wrong, whatever is switched off.
-        let flagged = self.flagged_context();
-        if !flagged.is_empty() {
-            sections.push(flagged);
-        }
-        if self.brief_on("decisions") {
-            let decisions = self.decisions_context();
-            if !decisions.is_empty() {
-                sections.push(decisions);
+        // The team's side of the update only while in a team session: Solo
+        // shares nothing in either direction, so nothing left over from a
+        // session it was in reaches the AI.
+        let in_session = self.connection == ConnectionState::Connected;
+        if in_session {
+            // Always first: what people flagged as wrong, whatever is switched off.
+            let flagged = self.flagged_context();
+            if !flagged.is_empty() {
+                sections.push(flagged);
             }
-        }
-        if self.brief_on("breaking") {
-            let breaking = self.breaking_changes_context();
-            if !breaking.is_empty() {
-                sections.push(sourced(Source::Code, breaking));
+            if self.brief_on("decisions") {
+                let decisions = self.decisions_context();
+                if !decisions.is_empty() {
+                    sections.push(decisions);
+                }
             }
-            let impact = self.outgoing_impact_context();
-            if !impact.is_empty() {
-                sections.push(sourced(Source::Code, impact));
+            if self.brief_on("breaking") {
+                let breaking = self.breaking_changes_context();
+                if !breaking.is_empty() {
+                    sections.push(sourced(Source::Code, breaking));
+                }
+                let impact = self.outgoing_impact_context();
+                if !impact.is_empty() {
+                    sections.push(sourced(Source::Code, impact));
+                }
             }
-        }
-        let holds = self.intent_holds_context();
-        if !holds.is_empty() {
-            sections.push(sourced(Source::People, holds));
-        }
-        if self.brief_on("intents") {
-            let intents = self.team_intents_context(&new_mark);
-            if !intents.is_empty() {
-                sections.push(sourced(Source::Code, intents));
+            let holds = self.intent_holds_context();
+            if !holds.is_empty() {
+                sections.push(sourced(Source::People, holds));
             }
-        }
-        if self.brief_on("tests") {
-            let tests = self.test_runs_context();
-            if !tests.is_empty() {
-                sections.push(sourced(Source::Code, tests));
+            if self.brief_on("intents") {
+                let intents = self.team_intents_context(&new_mark);
+                if !intents.is_empty() {
+                    sections.push(sourced(Source::Code, intents));
+                }
             }
-        }
-        if self.brief_on("branches") {
-            let branches = self.branches_context(&new_mark);
-            if !branches.is_empty() {
-                sections.push(sourced(Source::Code, branches));
+            if self.brief_on("tests") {
+                let tests = self.test_runs_context();
+                if !tests.is_empty() {
+                    sections.push(sourced(Source::Code, tests));
+                }
+            }
+            if self.brief_on("branches") {
+                let branches = self.branches_context(&new_mark);
+                if !branches.is_empty() {
+                    sections.push(sourced(Source::Code, branches));
+                }
             }
         }
         // The other AI on this machine.
@@ -19450,6 +19465,25 @@ mod tests {
         assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "Solo now");
         assert_eq!(saved_work_mode(&fs).await.as_deref(), Some("single"));
         assert!(!panel_is_open(&workspace, cx), "Solo has no team panel");
+        let team_activity_open = workspace.update(cx, |workspace, cx| {
+            let Some(activity) = workspace.panel::<TeamActivityPanel>(cx) else { return false };
+            workspace.all_docks().iter().any(|dock| {
+                let dock = dock.read(cx);
+                dock.is_open() && dock.active_panel().is_some_and(|active| active.panel_id() == activity.entity_id())
+            })
+        });
+        assert!(!team_activity_open, "nor Team activity");
+
+        // And nothing from the team reaches the Agent panel in Solo.
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
+        panel.update(cx, |panel, _| {
+            panel.decisions = vec![DecisionRecord { id: 1, text: "Returns within 30 days".into(), pinned_by: "u-alice".into() }];
+        });
+        let brief = panel.read_with(cx, |panel, _| panel.live_brief(AGENT_PANEL_AGENT, false));
+        assert!(
+            brief.as_deref().is_none_or(|brief| !brief.contains("Returns within 30 days")),
+            "a decision left over from a session isn't sent in Solo: {brief:?}"
+        );
 
         // As when the title bar's button is pressed: inside a workspace update.
         workspace.update_in(cx, |workspace, window, cx| switch_work_mode(workspace, window, cx));
