@@ -2454,6 +2454,9 @@ pub struct BlueprintPanel {
     // compressed frames.
     server_catches_up: bool,
     server_compresses: bool,
+    // The team versions of the session this person was last in, for when
+    // they rejoin it.
+    remembered_versions: Option<(String, HashMap<String, Arc<str>>)>,
     // Each file asked for in a catch-up, with the copy of it its chunk list
     // was made from (`None`: not on this machine); a file whose rebuild
     // didn't check out is asked for once more, whole.
@@ -2966,6 +2969,7 @@ impl BlueprintPanel {
                 server_catches_up: false,
                 server_compresses: false,
                 catch_up_asked: HashMap::default(),
+                remembered_versions: None,
                 catch_up_retried: HashSet::default(),
                 patch_origins: HashMap::default(),
                 unconfirmed_saves: HashMap::default(),
@@ -5017,6 +5021,15 @@ impl BlueprintPanel {
     /// Drops everything scoped to the session that just ended, so nothing
     /// stale (sync dots, cursors, review diffs, tasks) outlives it.
     fn reset_session_state(&mut self, cx: &mut Context<Self>) {
+        // What this person already had of the session's files is kept for a
+        // rejoin of the same session (a dropped connection, or Solo and
+        // back): a copy that's only behind then updates, rather than being
+        // taken for this person's own edits.
+        if let Some(session_id) = self.current_session_id.clone()
+            && !self.team_versions.is_empty()
+        {
+            self.remembered_versions = Some((session_id.to_string(), std::mem::take(&mut self.team_versions)));
+        }
         self.outgoing = None;
         self.connection = ConnectionState::Disconnected;
         self.stay_awake = None;
@@ -7223,6 +7236,18 @@ impl BlueprintPanel {
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Back in the session this person was last in: what they already had of
+    /// its files counts again. Another session's are dropped.
+    fn restore_remembered_versions(&mut self) {
+        if let Some((session_id, versions)) = self.remembered_versions.take()
+            && self.current_session_id.as_deref() == Some(session_id.as_str())
+        {
+            for (path, version) in versions {
+                self.team_versions.entry(path).or_insert(version);
+            }
+        }
     }
 
     /// Asks the server what changed for this person. With the versions this
@@ -11717,6 +11742,7 @@ impl BlueprintPanel {
                         format!("You joined {session_name}")
                     };
                     self.show_toast(NoticeTone::Info, message.into(), cx);
+                    self.restore_remembered_versions();
                     if self.server_catches_up {
                         self.start_catch_up(cx);
                     } else {
@@ -20250,6 +20276,29 @@ mod tests {
             let mut declined = panel.request_command_approval(ApprovalAsk::Site("other.com".into()), cx);
             panel.resolve_command_approval(panel.next_command_approval_id - 1, false, cx);
             assert_eq!(declined.try_recv(), Ok(Some(false)));
+        });
+    }
+
+    #[gpui::test]
+    async fn a_rejoin_remembers_what_this_person_already_had(cx: &mut gpui::TestAppContext) {
+        // Bob went Solo and came back: his cart.py was only behind, but it was
+        // taken for his own edits because the panel had forgotten it.
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.current_session_id = Some("s1".into());
+            panel.team_versions.insert("shop/cart.py".into(), "v1\n".into());
+            panel.reset_session_state(cx);
+            assert!(panel.team_versions.is_empty(), "nothing counts while out of the session");
+
+            panel.current_session_id = Some("s1".into());
+            panel.restore_remembered_versions();
+            assert_eq!(panel.team_versions.get("shop/cart.py").map(|v| &**v), Some("v1\n"), "back in the same session");
+
+            panel.reset_session_state(cx);
+            panel.current_session_id = Some("other".into());
+            panel.restore_remembered_versions();
+            assert!(panel.team_versions.is_empty(), "another session starts from nothing");
         });
     }
 
