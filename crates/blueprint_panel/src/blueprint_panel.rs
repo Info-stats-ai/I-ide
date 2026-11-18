@@ -964,6 +964,11 @@ fn put_panel_away<T: Panel>(workspace: &mut Workspace, window: &mut Window, cx: 
     }
 }
 
+/// Whether this build offers GitHub Copilot: only with I's own GitHub app.
+fn copilot_offered() -> bool {
+    copilot_chat::copilot_oauth::GITHUB_COPILOT_CLIENT_ID.is_some()
+}
+
 /// Opens Settings on the page where a Claude key or a Copilot sign-in goes.
 fn open_ai_settings(window: &mut Window, cx: &mut App) {
     window.dispatch_action(
@@ -6063,10 +6068,12 @@ impl BlueprintPanel {
     fn ask_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
         let registry = LanguageModelRegistry::read_global(cx);
         let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
-            self.push_system_message(
-                "Your AI needs a model. Settings is open: paste a Claude key under Anthropic, or sign in under GitHub Copilot (free with a GitHub account), then ask again.".into(),
-                cx,
-            );
+            let message = if copilot_offered() {
+                "Your AI needs a model. Settings is open: paste a Claude key under Anthropic, or sign in under GitHub Copilot (free with a GitHub account), then ask again."
+            } else {
+                "Your AI needs a Claude key. Settings is open where it goes: paste it under Anthropic, then ask again."
+            };
+            self.push_system_message(message.into(), cx);
             open_ai_settings(window, cx);
             return;
         };
@@ -15630,7 +15637,7 @@ impl BlueprintPanel {
             .as_ref()
             .map(|model| model.name.0.to_string())
             .or_else(|| registry.default_model().map(|model| model.name.0.to_string()))
-            .unwrap_or_else(|| "Choose an AI".to_string());
+            .unwrap_or_else(|| if copilot_offered() { "Choose an AI" } else { "Add a Claude key" }.to_string());
         let provider_icon = self
             .selected_model
             .as_ref()
@@ -15667,7 +15674,12 @@ impl BlueprintPanel {
                         LanguageModelRegistry::read_global(cx).available_models(cx).collect();
                     if models.is_empty() {
                         // No model yet: one click takes the person to where a key or sign-in goes.
-                        menu = menu.entry("Add a Claude key, or sign in with GitHub Copilot (free)…", None, |window, cx| {
+                        let label = if copilot_offered() {
+                            "Add a Claude key, or sign in with GitHub Copilot (free)…"
+                        } else {
+                            "Add your Claude key in Settings…"
+                        };
+                        menu = menu.entry(label, None, |window, cx| {
                             open_ai_settings(window, cx);
                         });
                     }

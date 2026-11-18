@@ -19,7 +19,6 @@ use crate::provider::copilot_chat::CopilotChatLanguageModelProvider;
 pub use crate::provider::mistral::MistralLanguageModelProvider;
 use crate::provider::open_ai::OpenAiLanguageModelProvider;
 use crate::provider::open_ai_compatible::OpenAiCompatibleLanguageModelProvider;
-use crate::provider::openai_subscribed::OpenAiSubscribedProvider;
 pub use crate::settings::*;
 
 pub fn init(_user_store: Entity<UserStore>, client: Arc<Client>, cx: &mut App) {
@@ -207,11 +206,15 @@ fn register_language_model_providers(
     credentials_provider: Arc<dyn CredentialsProvider>,
     cx: &mut Context<LanguageModelRegistry>,
 ) {
-    // I offers Claude (the default) and OpenAI with the person's own key, and
-    // GitHub Copilot as the free option. Zed's hosted models aren't offered
+    // I offers Claude (the default) and OpenAI with the person's own key.
+    // GitHub Copilot is offered only when this build has I's own GitHub app;
+    // sign-ins registered to another company (Zed's Copilot app, the Codex
+    // CLI's ChatGPT app) are never used. Zed's hosted models aren't offered
     // (there is no I service behind them), and neither are local models: a
     // small local model picked up by accident does the team's work badly.
-    registry.register_provider(Arc::new(CopilotChatLanguageModelProvider::new(cx)), cx);
+    if copilot_chat::copilot_oauth::GITHUB_COPILOT_CLIENT_ID.is_some() {
+        registry.register_provider(Arc::new(CopilotChatLanguageModelProvider::new(cx)), cx);
+    }
     registry.register_provider(
         Arc::new(AnthropicLanguageModelProvider::new(
             client.http_client(),
@@ -222,14 +225,6 @@ fn register_language_model_providers(
     );
     registry.register_provider(
         Arc::new(OpenAiLanguageModelProvider::new(
-            client.http_client(),
-            credentials_provider.clone(),
-            cx,
-        )),
-        cx,
-    );
-    registry.register_provider(
-        Arc::new(OpenAiSubscribedProvider::new(
             client.http_client(),
             credentials_provider,
             cx,

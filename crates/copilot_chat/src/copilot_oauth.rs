@@ -17,8 +17,14 @@ use serde::Deserialize;
 
 use crate::CopilotChatConfiguration;
 
-/// The public OAuth application client ID of Zed
-pub const GITHUB_COPILOT_CLIENT_ID: &str = "6e3a0413e62d19d75ff1";
+/// I's own GitHub OAuth app, given when the app is built (`I_GITHUB_CLIENT_ID`).
+/// Without one Copilot isn't offered: people must see I on GitHub's sign-in
+/// page, never another company's app.
+pub const GITHUB_COPILOT_CLIENT_ID: Option<&str> = option_env!("I_GITHUB_CLIENT_ID");
+
+fn client_id() -> Result<&'static str> {
+    GITHUB_COPILOT_CLIENT_ID.context("GitHub Copilot sign-in isn't set up in this build of I")
+}
 
 const DEVICE_CODE_SCOPE: &str = "read:user";
 const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -57,10 +63,7 @@ pub async fn request_device_code(
     client: &Arc<dyn HttpClient>,
     configuration: &CopilotChatConfiguration,
 ) -> Result<DeviceFlow> {
-    let body = form_encode(&[
-        ("client_id", GITHUB_COPILOT_CLIENT_ID),
-        ("scope", DEVICE_CODE_SCOPE),
-    ]);
+    let body = form_encode(&[("client_id", client_id()?), ("scope", DEVICE_CODE_SCOPE)]);
 
     let request = HttpRequest::builder()
         .method(Method::POST)
@@ -99,7 +102,7 @@ pub async fn poll_for_access_token(
 ) -> Result<String> {
     let mut interval = device_flow.interval;
     let body = form_encode(&[
-        ("client_id", GITHUB_COPILOT_CLIENT_ID),
+        ("client_id", client_id()?),
         ("device_code", device_flow.device_code.as_str()),
         ("grant_type", DEVICE_CODE_GRANT_TYPE),
     ]);
@@ -156,4 +159,19 @@ fn url_encode(value: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copilot_never_signs_in_as_another_companys_app() {
+        // Zed's GitHub app; I used it by mistake once and GitHub showed
+        // "Zed Industries wants to access your account".
+        assert_ne!(GITHUB_COPILOT_CLIENT_ID, Some("6e3a0413e62d19d75ff1"));
+        if GITHUB_COPILOT_CLIENT_ID.is_none() {
+            assert!(client_id().is_err(), "no app of its own: no sign-in at all");
+        }
+    }
 }
