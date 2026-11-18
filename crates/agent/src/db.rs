@@ -365,6 +365,73 @@ pub enum DataType {
     Json,
     #[serde(rename = "zstd")]
     Zstd,
+    /// Compressed, then encrypted with this Mac's conversation key.
+    #[serde(rename = "sealed-zstd")]
+    SealedZstd,
+}
+
+/// Conversations on disk are encrypted (XChaCha20-Poly1305) with a key unique
+/// to this Mac, kept in the Keychain. Without the key (the Keychain refused),
+/// new conversations are kept compressed only and encrypted ones stay locked.
+static CONVERSATION_KEY: std::sync::OnceLock<chacha20poly1305::XChaCha20Poly1305> = std::sync::OnceLock::new();
+const CONVERSATION_KEY_URL: &str = "i-ide://local-conversation-key";
+const SEAL_FORMAT: u8 = 1;
+const NONCE_LEN: usize = 24;
+
+fn set_conversation_key(key: &[u8; 32]) {
+    use chacha20poly1305::KeyInit as _;
+    CONVERSATION_KEY.set(chacha20poly1305::XChaCha20Poly1305::new(key.into())).ok();
+}
+
+/// `data` encrypted with the conversation key, or `None` without a key.
+fn seal(data: &[u8]) -> Option<Vec<u8>> {
+    seal_with(CONVERSATION_KEY.get()?, data)
+}
+
+fn seal_with(cipher: &chacha20poly1305::XChaCha20Poly1305, data: &[u8]) -> Option<Vec<u8>> {
+    use chacha20poly1305::aead::{Aead as _, AeadCore as _, OsRng};
+    let nonce = chacha20poly1305::XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let sealed = cipher.encrypt(&nonce, data).ok()?;
+    Some([&[SEAL_FORMAT][..], nonce.as_slice(), &sealed].concat())
+}
+
+fn unseal(data: &[u8]) -> Result<Vec<u8>> {
+    let cipher = CONVERSATION_KEY.get().ok_or_else(|| {
+        anyhow::anyhow!("This conversation is encrypted and its key couldn't be read from the Keychain. Allow I to use it, then reopen the conversation.")
+    })?;
+    unseal_with(cipher, data)
+}
+
+fn unseal_with(cipher: &chacha20poly1305::XChaCha20Poly1305, data: &[u8]) -> Result<Vec<u8>> {
+    use chacha20poly1305::aead::Aead as _;
+    anyhow::ensure!(data.len() > 1 + NONCE_LEN && data[0] == SEAL_FORMAT, "unknown encrypted conversation format");
+    let nonce = chacha20poly1305::XNonce::from_slice(&data[1..1 + NONCE_LEN]);
+    cipher
+        .decrypt(nonce, &data[1 + NONCE_LEN..])
+        .map_err(|_| anyhow::anyhow!("an encrypted conversation failed its integrity check"))
+}
+
+/// This Mac's conversation key from the Keychain, made the first time. A
+/// Keychain that refuses gives `None`; an existing key is never replaced.
+fn conversation_key(cx: &mut App) -> Task<Option<[u8; 32]>> {
+    let provider = zed_credentials_provider::global(cx);
+    cx.spawn(async move |cx| match provider.read_credentials(CONVERSATION_KEY_URL, cx).await {
+        Ok(Some((_, bytes))) => <[u8; 32]>::try_from(bytes.as_slice()).ok(),
+        Ok(None) => {
+            let key: [u8; 32] = rand::random();
+            match provider.write_credentials(CONVERSATION_KEY_URL, "conversations", &key, cx).await {
+                Ok(()) => Some(key),
+                Err(error) => {
+                    log::warn!("couldn't keep a conversation key in the Keychain: {error:#}");
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            log::warn!("couldn't read the conversation key from the Keychain: {error:#}");
+            None
+        }
+    })
 }
 
 impl Bind for DataType {
@@ -372,6 +439,7 @@ impl Bind for DataType {
         let value = match self {
             DataType::Json => "json",
             DataType::Zstd => "zstd",
+            DataType::SealedZstd => "sealed-zstd",
         };
         value.bind(statement, start_index)
     }
@@ -383,6 +451,7 @@ impl Column for DataType {
         let data_type = match value.as_str() {
             "json" => DataType::Json,
             "zstd" => DataType::Zstd,
+            "sealed-zstd" => DataType::SealedZstd,
             _ => anyhow::bail!("Unknown data type: {}", value),
         };
         Ok((data_type, next_index))
@@ -412,10 +481,19 @@ impl ThreadsDatabase {
             return cx.global::<GlobalThreadsDatabase>().0.clone();
         }
         let executor = cx.background_executor().clone();
+        // Kept in memory only, or a test: nothing on disk to encrypt.
+        let key = if *ZED_STATELESS || cfg!(any(feature = "test-support", test)) {
+            Task::ready(None)
+        } else {
+            conversation_key(cx)
+        };
         let task = executor
             .spawn({
                 let executor = executor.clone();
                 async move {
+                    if let Some(key) = key.await {
+                        set_conversation_key(&key);
+                    }
                     match ThreadsDatabase::new(executor) {
                         Ok(db) => Ok(Arc::new(db)),
                         Err(err) => Err(Arc::new(err)),
@@ -486,6 +564,12 @@ impl ThreadsDatabase {
             }
         }
 
+        if let Some(cipher) = CONVERSATION_KEY.get()
+            && let Err(error) = Self::seal_existing(&connection, cipher)
+        {
+            log::warn!("couldn't encrypt older conversations: {error:#}");
+        }
+
         let db = Self {
             executor,
             connection: Arc::new(Mutex::new(connection)),
@@ -496,6 +580,30 @@ impl ThreadsDatabase {
         };
 
         Ok(db)
+    }
+
+    /// Encrypts conversations saved before they were encrypted.
+    fn seal_existing(connection: &Connection, cipher: &chacha20poly1305::XChaCha20Poly1305) -> Result<usize> {
+        let rows = connection.select::<(Arc<str>, DataType, Vec<u8>)>(indoc! {"
+            SELECT id, data_type, data FROM threads WHERE data_type != 'sealed-zstd'
+        "})?()?;
+        let mut update = connection.exec_bound::<(DataType, Vec<u8>, Arc<str>)>(indoc! {"
+            UPDATE threads SET data_type = ?, data = ? WHERE id = ?
+        "})?;
+        let mut sealed_count = 0;
+        for (id, data_type, data) in rows {
+            let compressed = match data_type {
+                DataType::Zstd => data,
+                DataType::Json => zstd::encode_all(data.as_slice(), 3)?,
+                DataType::SealedZstd => continue,
+            };
+            let Some(sealed) = seal_with(cipher, &compressed) else {
+                break;
+            };
+            update((DataType::SealedZstd, sealed, id))?;
+            sealed_count += 1;
+        }
+        Ok(sealed_count)
     }
 
     fn save_thread_sync(
@@ -537,8 +645,10 @@ impl ThreadsDatabase {
         let connection = connection.lock();
 
         let compressed = zstd::encode_all(json_data.as_bytes(), COMPRESSION_LEVEL)?;
-        let data_type = DataType::Zstd;
-        let data = compressed;
+        let (data_type, data) = match seal(&compressed) {
+            Some(sealed) => (DataType::SealedZstd, sealed),
+            None => (DataType::Zstd, compressed),
+        };
 
         // Use the thread's updated_at as created_at for new threads.
         // This ensures the creation time reflects when the thread was conceptually
@@ -672,6 +782,10 @@ impl ThreadsDatabase {
                 let decompressed = zstd::decode_all(&data[..])?;
                 String::from_utf8(decompressed)?
             }
+            DataType::SealedZstd => {
+                let decompressed = zstd::decode_all(&unseal(&data)?[..])?;
+                String::from_utf8(decompressed)?
+            }
             DataType::Json => String::from_utf8(data)?,
         };
         DbThread::from_json(json_data.as_bytes())
@@ -797,6 +911,44 @@ mod tests {
     use collections::HashMap;
     use gpui::TestAppContext;
     use std::sync::Arc;
+
+    #[test]
+    fn conversations_are_sealed_on_disk_and_tampering_is_caught() {
+        use chacha20poly1305::KeyInit as _;
+        // A key of its own: the process-wide one stays unset for other tests.
+        let cipher = chacha20poly1305::XChaCha20Poly1305::new((&[9u8; 32]).into());
+        let other = chacha20poly1305::XChaCha20Poly1305::new((&[8u8; 32]).into());
+        let text = br#"{"title":"Fix the cart","messages":["def total(cart): ..."]}"#;
+        let sealed = seal_with(&cipher, text).expect("sealed");
+        assert!(!sealed.windows(9).any(|window| window == b"Fix the c"), "no plain text on disk");
+        assert_eq!(unseal_with(&cipher, &sealed).unwrap(), text);
+        assert!(unseal_with(&other, &sealed).is_err(), "another Mac's key can't open it");
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(unseal_with(&cipher, &tampered).is_err());
+
+        // Older conversations are encrypted in place, and still read back.
+        let connection = Connection::open_memory(Some("seal_existing_test"));
+        connection
+            .exec("CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT, updated_at TEXT, data_type TEXT, data BLOB)")
+            .unwrap()()
+            .unwrap();
+        let compressed = zstd::encode_all(&text[..], 3).unwrap();
+        connection
+            .exec_bound::<(&str, DataType, Vec<u8>)>("INSERT INTO threads (id, summary, updated_at, data_type, data) VALUES (?, 't', 'now', ?, ?)")
+            .unwrap()(("old", DataType::Zstd, compressed))
+            .unwrap();
+        assert_eq!(ThreadsDatabase::seal_existing(&connection, &cipher).unwrap(), 1);
+        let (data_type, data) = connection
+            .select_row::<(DataType, Vec<u8>)>("SELECT data_type, data FROM threads WHERE id = 'old'")
+            .unwrap()()
+            .unwrap()
+            .unwrap();
+        assert_eq!(data_type, DataType::SealedZstd);
+        assert_eq!(zstd::decode_all(&unseal_with(&cipher, &data).unwrap()[..]).unwrap(), text);
+        assert_eq!(ThreadsDatabase::seal_existing(&connection, &cipher).unwrap(), 0, "nothing left to encrypt");
+    }
 
     #[test]
     fn test_shared_thread_roundtrip() {

@@ -1,4 +1,5 @@
 mod breaking_changes;
+mod chunks;
 mod crdt_wire;
 mod file_patch;
 mod mcp_server;
@@ -731,6 +732,8 @@ fn accept_mode_key(user_id: &str) -> String {
 
 /// Saved files larger than this aren't sent on their own; Sync still can.
 const AUTO_SHARE_MAX_BYTES: usize = 512 * 1024;
+/// How long saves settle before they're sent together.
+const SAVE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The names a file defines (functions, classes, types), so an AI told that a
 /// teammate's file arrived knows what it can now call. A line-based guess
@@ -900,6 +903,12 @@ fn open_panel_at_form(workspace: &mut Workspace, form: SessionForm, window: &mut
 }
 
 const FIRST_RUN_SHOWN_KEY: &str = "i_mode_panel_shown_once";
+const DISK_ENCRYPTION_NOTICE_KEY: &str = "i_disk_encryption_notice_shown";
+
+/// Whether `fdesetup status` says the Mac's disk isn't encrypted.
+fn filevault_is_off(status: &str) -> bool {
+    status.contains("FileVault is Off")
+}
 
 /// Adds the I-mode panel when a window opens, so its button is always in the
 /// dock: in solo mode too, where the panel offers to turn I-mode back on.
@@ -1367,6 +1376,15 @@ enum BlueprintMessage {
     // The session's files, answered with `session_files`, to catch up on
     // what the team synced while this user wasn't connected.
     FilesRequest,
+    // The same, sending only what differs: `root` fingerprints the files this
+    // client knows, answered with `catch_up_manifest`.
+    CatchUpRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<String>,
+    },
+    // The files that differ, each with the chunks this machine already has
+    // of it, answered with `catch_up_files`.
+    CatchUpFetch { files: Vec<CatchUpWant> },
     TaskUpdate { id: String, status: String },
     // What this user's AI agent is doing; no status means it's idle.
     AgentActivity {
@@ -1552,6 +1570,61 @@ struct SessionFile {
     content: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CatchUpWant {
+    path: String,
+    // This machine's chunks of its copy, in order, by `chunks::chunk_name`.
+    have: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestEntry {
+    path: String,
+    hash: String,
+    size: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CatchUpPart {
+    // This machine's own chunk at this index.
+    Have { c: usize },
+    Text { t: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct CatchUpFile {
+    path: String,
+    hash: String,
+    parts: Vec<CatchUpPart>,
+}
+
+/// `parts` built back into a file from `have`, this machine's chunks; `None`
+/// when a part points at a chunk that isn't there.
+fn rebuild_from_parts(parts: &[CatchUpPart], have: &[&str]) -> Option<String> {
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            CatchUpPart::Have { c } => text.push_str(have.get(*c)?),
+            CatchUpPart::Text { t } => text.push_str(t),
+        }
+    }
+    Some(text)
+}
+
+/// Messages longer than this go compressed to a server that takes it.
+const COMPRESS_OVER: usize = 16 * 1024;
+/// The most a compressed frame from the server may expand to.
+const MAX_EXPANDED: usize = 64 * 1024 * 1024;
+
+fn unframe(bytes: &[u8]) -> Option<String> {
+    use std::io::Read as _;
+    let mut text = Vec::new();
+    zstd::stream::read::Decoder::new(bytes).ok()?.take(MAX_EXPANDED as u64 + 1).read_to_end(&mut text).ok()?;
+    (text.len() <= MAX_EXPANDED).then_some(())?;
+    String::from_utf8(text).ok()
+}
+
 /// Server-originated messages the client never sends itself, so they aren't
 /// part of `BlueprintMessage`. `Snapshot` only names the fields this panel
 /// cares about; serde ignores the rest (contracts/intents/files — files
@@ -1660,6 +1733,13 @@ enum ServerNotice {
         files: Vec<SessionFile>,
         #[serde(default)]
         truncated: bool,
+    },
+    CatchUpManifest {
+        up_to_date: bool,
+        files: Vec<ManifestEntry>,
+    },
+    CatchUpFiles {
+        files: Vec<CatchUpFile>,
     },
     TaskPlanning {
         active: bool,
@@ -2258,6 +2338,7 @@ pub struct BlueprintPanel {
     // those versions once loaded.
     history_open: Option<String>,
     history_versions: Option<Vec<FileVersion>>,
+    history_usage: Option<HistoryUsage>,
     // Teammates' files that are saved but not sent yet, by path: what they
     // define, so this person's AIs can build against them without waiting.
     unsent_outlines: HashMap<String, UnsentOutline>,
@@ -2369,6 +2450,15 @@ pub struct BlueprintPanel {
     team_versions: HashMap<String, Arc<str>>,
     // The server applies file patches, so saves can send only what changed.
     server_takes_patches: bool,
+    // The server answers catch-up with only what differs, and takes
+    // compressed frames.
+    server_catches_up: bool,
+    server_compresses: bool,
+    // Each file asked for in a catch-up, with the copy of it its chunk list
+    // was made from (`None`: not on this machine); a file whose rebuild
+    // didn't check out is asked for once more, whole.
+    catch_up_asked: HashMap<String, Option<String>>,
+    catch_up_retried: HashSet<String>,
     // Why each file was last sent, for sending it again if the server asks.
     patch_origins: HashMap<String, Option<String>>,
     // Saves the server hasn't confirmed yet: what each started from (the
@@ -2647,6 +2737,7 @@ impl BlueprintPanel {
     ) -> anyhow::Result<Entity<Self>> {
         workspace.update_in(&mut cx, |workspace, window, cx| {
             let panel = Self::new(workspace, window, cx);
+            panel.update(cx, |panel, cx| panel.check_disk_encryption(cx));
             // Team activity reads the same session, beside the files.
             if workspace.panel::<TeamActivityPanel>(cx).is_none() {
                 let activity = cx.new(|cx| TeamActivityPanel::new(panel.clone(), cx));
@@ -2835,6 +2926,7 @@ impl BlueprintPanel {
                 conflicts: HashMap::default(),
                 history_open: None,
                 history_versions: None,
+                history_usage: None,
                 unsent_outlines: HashMap::default(),
                 share_outlines: false,
                 live_typing: false,
@@ -2871,6 +2963,10 @@ impl BlueprintPanel {
                 attachment_task: None,
                 team_versions: HashMap::default(),
                 server_takes_patches: false,
+                server_catches_up: false,
+                server_compresses: false,
+                catch_up_asked: HashMap::default(),
+                catch_up_retried: HashSet::default(),
                 patch_origins: HashMap::default(),
                 unconfirmed_saves: HashMap::default(),
                 breaking_changes: Vec::new(),
@@ -4195,7 +4291,9 @@ impl BlueprintPanel {
             }
             if added {
                 panel.save_share_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+                    // Long enough to take a burst of saves (an AI writing
+                    // several files) as one send, short enough not to be felt.
+                    cx.background_executor().timer(SAVE_SETTLE).await;
                     this.update(cx, |panel, cx| {
                         let paths: Vec<String> = panel.saved_since_share.drain().collect();
                         if panel.connection != ConnectionState::Connected || paths.is_empty() {
@@ -7089,6 +7187,151 @@ impl BlueprintPanel {
     /// Writes the session files this user doesn't have yet. A local copy
     /// that differs is kept (it may hold their own work) and named, never
     /// overwritten; everything lands quietly with one summary line.
+    /// Once per install: projects and I's own data sit on this Mac's disk, so
+    /// without FileVault anyone with the disk can read them. Says so, with
+    /// where to turn it on.
+    fn check_disk_encryption(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos") || *zed_env_vars::ZED_STATELESS {
+            return;
+        }
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        if kvp.read_kvp(DISK_ENCRYPTION_NOTICE_KEY).log_err().flatten().is_some() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_spawn(async {
+                    std::process::Command::new("/usr/bin/fdesetup").arg("status").output().ok().map(|output| {
+                        String::from_utf8_lossy(&output.stdout).into_owned()
+                    })
+                })
+                .await;
+            let Some(status) = status else {
+                return anyhow::Ok(());
+            };
+            if !filevault_is_off(&status) {
+                return anyhow::Ok(());
+            }
+            kvp.write_kvp(DISK_ENCRYPTION_NOTICE_KEY.to_string(), "1".to_string()).await.log_err();
+            this.update(cx, |panel, cx| {
+                panel.show_toast(
+                    NoticeTone::Problem,
+                    "FileVault is off, so your projects and I's data on this Mac aren't encrypted. Turn it on in System Settings → Privacy & Security → FileVault."
+                        .into(),
+                    cx,
+                );
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Asks the server what changed for this person. With the versions this
+    /// panel already has, one fingerprint is enough for "up to date".
+    fn start_catch_up(&mut self, cx: &mut Context<Self>) {
+        self.catch_up_asked.clear();
+        self.catch_up_retried.clear();
+        let known: Vec<(String, String)> = self
+            .team_versions
+            .iter()
+            .map(|(path, content)| (path.clone(), file_patch::content_hash(content)))
+            .collect();
+        let root = (!known.is_empty()).then(|| chunks::root(known.iter().map(|(path, hash)| (path.as_str(), hash.as_str()))));
+        self.send_wire_message(BlueprintMessage::CatchUpRequest { root }, cx);
+    }
+
+    /// The most one catch-up request asks for, so replies stay a few MB.
+    const CATCH_UP_BATCH_BYTES: usize = 4 * 1024 * 1024;
+    const CATCH_UP_BATCH_FILES: usize = 400;
+
+    /// From the server's list, the files this machine's copy differs from,
+    /// asked for with the chunks it already has of each. Files that already
+    /// match aren't sent at all.
+    fn ask_for_differing_files(&mut self, entries: Vec<ManifestEntry>, cx: &mut Context<Self>) {
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let mut candidates = Vec::new();
+        for entry in entries {
+            if is_sensitive_path(&entry.path) {
+                continue;
+            }
+            let Ok((abs_path, _)) = resolve_project_path(&root, &entry.path) else {
+                continue;
+            };
+            let open_text = self.open_editor_for(&entry.path, cx).map(|editor| editor.read(cx).text(cx));
+            candidates.push((entry, abs_path, open_text));
+        }
+        cx.spawn(async move |this, cx| {
+            let mut matching = Vec::new();
+            let mut wants = Vec::new();
+            for (entry, abs_path, open_text) in candidates {
+                let local = match open_text {
+                    Some(text) => Some(text),
+                    None if fs.is_file(&abs_path).await => fs.load(&abs_path).await.ok(),
+                    None => None,
+                };
+                if let Some(local) = local.as_ref().filter(|local| file_patch::content_hash(local) == entry.hash) {
+                    matching.push((entry.path, local.clone()));
+                    continue;
+                }
+                let have: Vec<String> = local
+                    .as_deref()
+                    .map(|local| chunks::chunk_text(local).into_iter().map(chunks::chunk_name).collect())
+                    .unwrap_or_default();
+                wants.push((CatchUpWant { path: entry.path, have }, local, entry.size));
+            }
+            this.update(cx, |panel, cx| {
+                for (path, content) in matching {
+                    panel.team_versions.insert(path.clone(), content.into());
+                    panel.set_file_sync(&path, FileSyncState::InSync, None, cx);
+                }
+                let mut batch = Vec::new();
+                let mut batch_bytes = 0;
+                for (want, local, size) in wants {
+                    if !batch.is_empty()
+                        && (batch_bytes + size > Self::CATCH_UP_BATCH_BYTES || batch.len() >= Self::CATCH_UP_BATCH_FILES)
+                    {
+                        panel.send_wire_message(BlueprintMessage::CatchUpFetch { files: std::mem::take(&mut batch) }, cx);
+                        batch_bytes = 0;
+                    }
+                    panel.catch_up_asked.insert(want.path.clone(), local);
+                    batch_bytes += size;
+                    batch.push(want);
+                }
+                if !batch.is_empty() {
+                    panel.send_wire_message(BlueprintMessage::CatchUpFetch { files: batch }, cx);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Files from a catch-up: each rebuilt from this machine's chunks and the
+    /// text sent, then checked against the team's SHA-256. One that doesn't
+    /// check out is asked for once more, whole; it's never written wrong.
+    fn take_caught_up_files(&mut self, files: Vec<CatchUpFile>, cx: &mut Context<Self>) {
+        let mut ready = Vec::new();
+        let mut again = Vec::new();
+        for file in files {
+            let local = self.catch_up_asked.remove(&file.path).flatten();
+            let have: Vec<&str> = local.as_deref().map(chunks::chunk_text).unwrap_or_default();
+            match rebuild_from_parts(&file.parts, &have).filter(|text| file_patch::content_hash(text) == file.hash) {
+                Some(content) => ready.push(SessionFile { path: file.path, content }),
+                None if self.catch_up_retried.insert(file.path.clone()) => {
+                    self.catch_up_asked.insert(file.path.clone(), None);
+                    again.push(CatchUpWant { path: file.path, have: Vec::new() });
+                }
+                None => log::warn!("I-mode: {} didn't arrive intact twice; left as it is", file.path),
+            }
+        }
+        if !again.is_empty() {
+            self.send_wire_message(BlueprintMessage::CatchUpFetch { files: again }, cx);
+        }
+        if !ready.is_empty() {
+            self.catch_up_on_team_files(ready, false, cx);
+        }
+    }
+
     fn catch_up_on_team_files(&mut self, files: Vec<SessionFile>, truncated: bool, cx: &mut Context<Self>) {
         let Some((fs, root)) = self.project_root(cx) else {
             return;
@@ -9618,11 +9861,13 @@ impl BlueprintPanel {
         // another branch's code.
         let branch = self.lane_branch();
         cx.spawn(async move |this, cx| {
-            let versions = fetch_file_versions(cx, token, session_id, path.clone(), branch).await;
+            let versions = fetch_file_versions(cx, token.clone(), session_id.clone(), path.clone(), branch).await;
+            let usage = fetch_history_usage(cx, token, session_id).await.ok();
             this.update(cx, |panel, cx| {
                 if panel.history_open.as_deref() != Some(path.as_str()) {
                     return;
                 }
+                panel.history_usage = usage;
                 match versions {
                     Ok(versions) => panel.history_versions = Some(versions),
                     Err(error) => {
@@ -9708,6 +9953,52 @@ impl BlueprintPanel {
         .detach_and_log_err(cx);
     }
 
+    /// Deletes from the session's history after asking, in plain words, what
+    /// will be gone. The list and the storage line refresh afterwards.
+    fn delete_from_history(&mut self, path: String, deletion: HistoryDeletion, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((token, session_id)) = self.session_credentials() else {
+            return;
+        };
+        let (question, detail, confirm) = match &deletion {
+            HistoryDeletion::Version(_) => (
+                format!("Delete this version of {path}?"),
+                "It's removed from the session's history for everyone. Your files don't change.".to_string(),
+                "Delete version",
+            ),
+            HistoryDeletion::OlderThan { .. } => (
+                format!("Delete the older versions of {path}?"),
+                "Every version older than this one is removed for everyone. This one and newer stay. Your files don't change."
+                    .to_string(),
+                "Delete older versions",
+            ),
+            HistoryDeletion::All => (
+                "Delete all of this session's history?".to_string(),
+                "Every kept version of every file, and the session's saved snapshots, are removed for everyone, and the key \
+                 that encrypted them is destroyed, so they can't be recovered from backups either. Your files and the live \
+                 session don't change."
+                    .to_string(),
+                "Delete all history",
+            ),
+        };
+        let answer = window.prompt(gpui::PromptLevel::Warning, &question, Some(&detail), &[confirm, "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return anyhow::Ok(());
+            }
+            let result = delete_history(cx, token, session_id, deletion).await;
+            this.update(cx, |panel, cx| {
+                match result {
+                    Ok(()) => {
+                        panel.show_toast(NoticeTone::Info, "Deleted from the session's history.".into(), cx);
+                        panel.refresh_open_history(&path, cx);
+                    }
+                    Err(error) => panel.show_toast(NoticeTone::Problem, format!("Couldn't delete: {error}").into(), cx),
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     /// The kept versions of the file whose history is open, newest first.
     fn render_file_history(&self, path: &str, cx: &Context<Self>) -> impl IntoElement {
         const SHOWN: usize = 8;
@@ -9765,10 +10056,58 @@ impl BlueprintPanel {
                                     panel.restore_file_version(restore_path.clone(), restore_version.clone(), cx);
                                 })),
                         )
+                        .when(self.is_owner || self.is_own_sender(&version.user_id), |row| {
+                            let (delete_path, version_id) = (path.to_string(), version.id);
+                            row.child(
+                                IconButton::new(SharedString::from(format!("blueprint_version_delete_{version_id}")), IconName::Trash)
+                                    .icon_size(IconSize::XSmall)
+                                    .icon_color(Color::Muted)
+                                    .tooltip(Tooltip::text("Delete this version from the session's history"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        panel.delete_from_history(delete_path.clone(), HistoryDeletion::Version(version_id), window, cx);
+                                    })),
+                            )
+                        })
                 }))
                 .when(versions.len() > SHOWN, |this| {
                     this.child(
                         Label::new(format!("and {} older", versions.len() - SHOWN)).size(LabelSize::XSmall).color(Color::Muted),
+                    )
+                })
+                .when(self.is_owner, |this| {
+                    let newest = versions.first().map(|version| version.id);
+                    let older_path = path.to_string();
+                    let all_path = path.to_string();
+                    let branch = self.lane_branch();
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .mt_0p5()
+                            .when_some(newest.filter(|_| versions.len() > 1), |row, newest| {
+                                row.child(
+                                    Button::new("blueprint_history_delete_older", "Delete older versions")
+                                        .label_size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .tooltip(Tooltip::text("Keep only the newest version of this file"))
+                                        .on_click(cx.listener(move |panel, _, window, cx| {
+                                            let deletion = HistoryDeletion::OlderThan {
+                                                path: older_path.clone(),
+                                                branch: branch.clone(),
+                                                version: newest,
+                                            };
+                                            panel.delete_from_history(older_path.clone(), deletion, window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("blueprint_history_delete_all", "Delete all history…")
+                                    .label_size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .tooltip(Tooltip::text("Delete every kept version in this session, for everyone"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        panel.delete_from_history(all_path.clone(), HistoryDeletion::All, window, cx);
+                                    })),
+                            ),
                     )
                 }),
         };
@@ -9779,6 +10118,9 @@ impl BlueprintPanel {
             .py_1()
             .border_l_2()
             .border_color(cx.theme().colors().border)
+            .when_some(self.history_usage.as_ref().filter(|usage| usage.versions > 0), |this, usage| {
+                this.child(Label::new(usage_line(usage)).size(LabelSize::XSmall).color(Color::Muted))
+            })
             .child(body)
     }
 
@@ -11246,6 +11588,8 @@ impl BlueprintPanel {
                     join_requests,
                 } => {
                     self.server_takes_patches = features.iter().any(|feature| feature == "file_patch");
+                    self.server_catches_up = features.iter().any(|feature| feature == "catch_up");
+                    self.server_compresses = features.iter().any(|feature| feature == "zstd_frames");
                     self.server_has_safeguards = features.iter().any(|feature| feature == "context_safeguards");
                     self.context_flags = context_flags;
                     self.main_branch = main_branch;
@@ -11373,10 +11717,22 @@ impl BlueprintPanel {
                         format!("You joined {session_name}")
                     };
                     self.show_toast(NoticeTone::Info, message.into(), cx);
-                    self.send_wire_message(BlueprintMessage::FilesRequest, cx);
+                    if self.server_catches_up {
+                        self.start_catch_up(cx);
+                    } else {
+                        self.send_wire_message(BlueprintMessage::FilesRequest, cx);
+                    }
                 }
                 ServerNotice::SessionFiles { files, truncated } => {
                     self.catch_up_on_team_files(files, truncated, cx);
+                }
+                ServerNotice::CatchUpManifest { up_to_date, files } => {
+                    if !up_to_date {
+                        self.ask_for_differing_files(files, cx);
+                    }
+                }
+                ServerNotice::CatchUpFiles { files } => {
+                    self.take_caught_up_files(files, cx);
                 }
                 ServerNotice::PeerJoined { user_id, name } => {
                     if let Some(name) = name {
@@ -11911,6 +12267,8 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::ChatHistory { .. })
             | Ok(BlueprintMessage::AssignTasks)
             | Ok(BlueprintMessage::FilesRequest)
+            | Ok(BlueprintMessage::CatchUpRequest { .. })
+            | Ok(BlueprintMessage::CatchUpFetch { .. })
             | Ok(BlueprintMessage::TaskUpdate { .. })
             | Ok(BlueprintMessage::AgentActivity { .. })
             | Ok(BlueprintMessage::AgentStep { .. })
@@ -17886,6 +18244,88 @@ async fn fetch_file_versions(
     .await
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+struct HistoryUsage {
+    versions: i64,
+    text_bytes: i64,
+    stored_bytes: i64,
+}
+
+async fn fetch_history_usage(cx: &gpui::AsyncApp, token: String, session_id: String) -> anyhow::Result<HistoryUsage> {
+    Tokio::spawn_result(cx, async move {
+        let url = format!("{}/sessions/{session_id}/history/usage", blueprint_http_base_url());
+        let response = reqwest::Client::new()
+            .get(url)
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json::<HistoryUsage>().await?)
+    })
+    .await
+}
+
+/// What to delete from a session's history.
+#[derive(Debug, Clone)]
+enum HistoryDeletion {
+    Version(i64),
+    /// A file's versions older than this one.
+    OlderThan { path: String, branch: String, version: i64 },
+    /// Everything, and the session's key with it.
+    All,
+}
+
+async fn delete_history(cx: &gpui::AsyncApp, token: String, session_id: String, deletion: HistoryDeletion) -> anyhow::Result<()> {
+    Tokio::spawn_result(cx, async move {
+        let base = format!("{}/sessions/{session_id}/history", blueprint_http_base_url());
+        let client = reqwest::Client::new();
+        let request = match &deletion {
+            HistoryDeletion::Version(version) => client.delete(format!("{base}/{version}")),
+            HistoryDeletion::OlderThan { path, branch, version } => {
+                client.delete(base).query(&[("path", path.as_str()), ("branch", branch.as_str()), ("before", &version.to_string())])
+            }
+            HistoryDeletion::All => client.delete(base),
+        };
+        let response = request.bearer_auth(token).timeout(std::time::Duration::from_secs(15)).send().await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            let reason = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| value.get("error").and_then(|error| error.as_str()).map(str::to_string))
+                .unwrap_or_else(|| status.to_string());
+            anyhow::bail!(reason);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A size in plain words: "820 KB", "17.6 MB".
+fn plain_size(bytes: i64) -> String {
+    let bytes = bytes.max(0) as f64;
+    if bytes < 1024.0 * 1024.0 {
+        format!("{:.0} KB", (bytes / 1024.0).max(if bytes > 0.0 { 1.0 } else { 0.0 }))
+    } else if bytes < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", bytes / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// The history's footprint in a line: "1,300 versions · 17.6 MB stored ·
+/// 14× smaller than the text".
+fn usage_line(usage: &HistoryUsage) -> String {
+    let versions = if usage.versions == 1 { "1 version".to_string() } else { format!("{} versions", usage.versions) };
+    let saving = if usage.stored_bytes > 0 && usage.text_bytes > usage.stored_bytes * 2 {
+        format!(" · {:.0}× smaller than the text", usage.text_bytes as f64 / usage.stored_bytes as f64)
+    } else {
+        String::new()
+    };
+    format!("Session history: {versions} · {} stored, encrypted{saving}", plain_size(usage.stored_bytes))
+}
+
 async fn fetch_file_version_content(cx: &gpui::AsyncApp, token: String, session_id: String, version: i64) -> anyhow::Result<String> {
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/history/{version}", blueprint_http_base_url());
@@ -18208,8 +18648,9 @@ async fn run_blueprint_connection(
     parsed_url
         .query_pairs_mut()
         .append_pair("session_id", &session_id)
-        // Teammates' changes may arrive as the lines that changed.
-        .append_pair("features", "file_patch");
+        // Teammates' changes may arrive as the lines that changed, and
+        // large messages compressed.
+        .append_pair("features", "file_patch,zstd_frames");
     // Files sync with teammates on the same git branch.
     if !branch.is_empty() {
         parsed_url.query_pairs_mut().append_pair("branch", &branch);
@@ -18279,6 +18720,10 @@ async fn run_blueprint_connection(
                             panel.handle_incoming_text(text.to_string(), cx);
                         })?;
                     }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let text = unframe(&bytes).context("a compressed message from the server didn't expand")?;
+                        this.update_in(cx, |panel, _window, cx| panel.handle_incoming_text(text, cx))?;
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(error)) => return Err(anyhow::anyhow!(error)),
                     None => break,
@@ -18286,7 +18731,14 @@ async fn run_blueprint_connection(
             }
             outgoing = outgoing_rx.next() => {
                 match outgoing {
-                    Some(payload) => write.send(Message::Text(payload.into())).await?,
+                    Some(payload) => {
+                        let compress = payload.len() > COMPRESS_OVER
+                            && this.read_with(cx, |panel, _| panel.server_compresses).unwrap_or(false);
+                        match compress.then(|| zstd::bulk::compress(payload.as_bytes(), 3).ok()).flatten() {
+                            Some(bytes) => write.send(Message::Binary(bytes.into())).await?,
+                            None => write.send(Message::Text(payload.into())).await?,
+                        }
+                    }
                     None => break,
                 }
             }
@@ -18583,6 +19035,45 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mac_without_filevault_is_noticed() {
+        assert!(filevault_is_off("FileVault is Off.\n"));
+        assert!(!filevault_is_off("FileVault is On.\n"));
+        assert!(!filevault_is_off(""), "no answer isn't a warning");
+    }
+
+    #[test]
+    fn a_catch_up_recipe_rebuilds_from_this_machines_chunks() {
+        let have = ["fn a() {}\n", "fn b() {}\n"];
+        let parts = vec![CatchUpPart::Have { c: 1 }, CatchUpPart::Text { t: "fn c() {}\n".into() }, CatchUpPart::Have { c: 0 }];
+        assert_eq!(rebuild_from_parts(&parts, &have).as_deref(), Some("fn b() {}\nfn c() {}\nfn a() {}\n"));
+        // A part pointing past this machine's chunks never yields a file.
+        assert_eq!(rebuild_from_parts(&[CatchUpPart::Have { c: 2 }], &have), None);
+        // The wire form, as the server writes it.
+        let parsed: Vec<CatchUpPart> = serde_json::from_str(r#"[{"c":0},{"t":"x\n"}]"#).unwrap();
+        assert!(matches!(parsed[..], [CatchUpPart::Have { c: 0 }, CatchUpPart::Text { .. }]));
+    }
+
+    #[test]
+    fn the_history_footprint_reads_plainly() {
+        let usage = HistoryUsage { versions: 1300, text_bytes: 262_144_000, stored_bytes: 18_423_000 };
+        assert_eq!(usage_line(&usage), "Session history: 1300 versions · 17.6 MB stored, encrypted · 14× smaller than the text");
+        let one = HistoryUsage { versions: 1, text_bytes: 2_000, stored_bytes: 1_500 };
+        assert_eq!(usage_line(&one), "Session history: 1 version · 1 KB stored, encrypted");
+        assert_eq!(plain_size(0), "0 KB");
+        assert_eq!(plain_size(5 * 1024 * 1024 * 1024), "5.00 GB");
+    }
+
+    #[test]
+    fn large_messages_from_the_server_expand_and_bombs_dont() {
+        let text = "fn handler() {}\n".repeat(5000);
+        let compressed = zstd::bulk::compress(text.as_bytes(), 3).unwrap();
+        assert_eq!(unframe(&compressed).as_deref(), Some(text.as_str()));
+        let bomb = zstd::bulk::compress(&vec![b'a'; MAX_EXPANDED + 1], 3).unwrap();
+        assert_eq!(unframe(&bomb), None);
+        assert_eq!(unframe(b"not compressed"), None);
+    }
 
     #[test]
     fn your_claude_key_comes_first_then_copilot() {

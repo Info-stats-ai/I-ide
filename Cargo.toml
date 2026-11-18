@@ -993,6 +993,8 @@ yaml-rust2 = { version = "0.8", default-features = false }
 yawc = { version = "0.4", default-features = false }
 zeroize = "1.8"
 zstd = { version = "0.13", default-features = false, features = ["legacy", "arrays"] }
+blake3 = "1"
+chacha20poly1305 = "0.10"
 
 [workspace.dependencies.windows]
 version = "0.62"

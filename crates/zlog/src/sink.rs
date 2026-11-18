@@ -72,8 +72,28 @@ pub fn init_output_file(
     let file = open_or_create_log_file(path, path_rotate, SINK_FILE_SIZE_BYTES_MAX)?;
     SINK_FILE_SIZE_BYTES.store(file.metadata().map_or(0, |m| m.len()), Ordering::Release);
     *enabled_sinks_file = Some(file);
+    for log in std::iter::once(path).chain(path_rotate) {
+        restrict_to_owner(log, 0o600);
+    }
+    if let Some(dir) = path.parent() {
+        restrict_to_owner(dir, 0o700);
+    }
 
     Ok(())
+}
+
+/// Logs can mention file paths and errors from a project: only the person
+/// whose account it is may read them.
+fn restrict_to_owner(path: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).ok();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
 }
 
 fn open_or_create_log_file(
