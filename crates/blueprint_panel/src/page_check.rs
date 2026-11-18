@@ -3,9 +3,11 @@
 //! gets back a screenshot and the page's visible text, so it can check that a
 //! change works the way a person would see it.
 //!
-//! Only local addresses (localhost, 127.0.0.1, [::1]) are allowed: this is for
-//! the project's own preview, not for browsing the web. Each check runs in a
-//! fresh browser profile that is thrown away afterwards, with a time limit.
+//! Pages on this machine (localhost, 127.0.0.1, [::1]) open right away; the
+//! agent loop asks the person before any other site. A check stays on the
+//! site it opened: the page can't navigate itself somewhere else. Each check
+//! runs in a fresh browser profile (no saved logins) that is thrown away
+//! afterwards, with a time limit.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_tungstenite::tungstenite::{self, Message};
@@ -41,22 +43,52 @@ pub struct PageCheck {
     pub text: String,
     /// One line per step: what happened.
     pub steps: Vec<String>,
+    /// Places the page tried to go that weren't on its site, so it was stopped.
+    pub blocked: Vec<String>,
     /// A PNG screenshot, base64-encoded.
     pub screenshot: String,
 }
 
-/// Accepts only pages this machine serves, over http or https.
-pub fn local_url(raw: &str) -> Result<url::Url> {
+/// Accepts an http or https address with a host.
+pub fn page_url(raw: &str) -> Result<url::Url> {
     let url = url::Url::parse(raw.trim()).with_context(|| format!("{raw:?} isn't a web address"))?;
     if !matches!(url.scheme(), "http" | "https") {
         bail!("only http and https pages can be checked, not {}", url.scheme());
     }
-    match url.host() {
-        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => Ok(url),
-        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => Ok(url),
-        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => Ok(url),
-        _ => bail!("only pages on this machine (localhost) can be checked, not {raw}"),
+    if url.host().is_none() {
+        bail!("{raw:?} has no site in it");
     }
+    Ok(url)
+}
+
+/// Whether `url` is served by this machine.
+pub fn is_local(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// The site a person approves: the host, lowercase, without a leading "www.".
+pub fn site(url: &url::Url) -> String {
+    let host = url.host_str().unwrap_or_default().to_lowercase();
+    host.strip_prefix("www.").map(str::to_string).unwrap_or(host)
+}
+
+/// Whether `to` is on the same site as `start`: both on this machine, or the
+/// same host or one under it ("www." aside). A parent domain isn't the same
+/// site: approving shop.example.com doesn't approve example.com.
+pub fn same_site(start: &url::Url, to: &url::Url) -> bool {
+    if !matches!(to.scheme(), "http" | "https") {
+        return false;
+    }
+    if is_local(start) || is_local(to) {
+        return is_local(start) && is_local(to);
+    }
+    let (start, to) = (site(start), site(to));
+    !start.is_empty() && (to == start || to.ends_with(&format!(".{start}")))
 }
 
 /// Reads the steps the AI asked for, refusing anything malformed rather than
@@ -153,6 +185,11 @@ struct Devtools {
     next_id: u64,
     session: Option<String>,
     started: Instant,
+    /// The page the check opened, and its tab's top frame: navigations of
+    /// that frame must stay on this page's site.
+    start: Option<url::Url>,
+    main_frame: Option<String>,
+    blocked: Vec<String>,
 }
 
 impl Devtools {
@@ -161,11 +198,10 @@ impl Devtools {
         if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_ref() {
             stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         }
-        Ok(Self { socket, next_id: 0, session: None, started })
+        Ok(Self { socket, next_id: 0, session: None, started, start: None, main_frame: None, blocked: Vec::new() })
     }
 
-    /// Sends one command and waits for its answer, setting aside events.
-    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    fn send(&mut self, method: &str, params: Value) -> Result<u64> {
         self.next_id += 1;
         let id = self.next_id;
         let mut message = json!({"id": id, "method": method, "params": params});
@@ -173,6 +209,36 @@ impl Devtools {
             message["sessionId"] = json!(session);
         }
         self.socket.send(Message::Text(message.to_string().into()))?;
+        Ok(id)
+    }
+
+    /// Lets a paused page load go ahead, unless it would take the tab off the
+    /// site the check opened. Frames inside the page (embeds) aren't stopped.
+    fn answer_paused_request(&mut self, params: &Value) -> Result<()> {
+        let request_id = params["requestId"].as_str().unwrap_or_default().to_string();
+        let to = params["request"]["url"].as_str().unwrap_or_default();
+        let top_frame = params["frameId"].as_str().is_some_and(|frame| Some(frame) == self.main_frame.as_deref());
+        let allowed = !top_frame
+            || match (&self.start, url::Url::parse(to)) {
+                (Some(start), Ok(to)) => same_site(start, &to),
+                _ => false,
+            };
+        if allowed {
+            self.send("Fetch.continueRequest", json!({"requestId": request_id}))?;
+        } else {
+            let place = url::Url::parse(to).ok().and_then(|to| to.host_str().map(str::to_string)).unwrap_or_else(|| to.to_string());
+            if !self.blocked.contains(&place) {
+                self.blocked.push(place);
+            }
+            self.send("Fetch.failRequest", json!({"requestId": request_id, "errorReason": "BlockedByClient"}))?;
+        }
+        Ok(())
+    }
+
+    /// Sends one command and waits for its answer, answering paused page
+    /// loads and setting aside other events.
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(method, params)?;
         loop {
             if self.started.elapsed() > TIME_LIMIT {
                 bail!("the page check took longer than {} seconds", TIME_LIMIT.as_secs());
@@ -183,6 +249,10 @@ impl Devtools {
                 Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
                 Err(error) => return Err(error.into()),
             };
+            if reply["method"].as_str() == Some("Fetch.requestPaused") {
+                self.answer_paused_request(&reply["params"])?;
+                continue;
+            }
             if reply["id"].as_u64() == Some(id) {
                 if let Some(error) = reply.get("error") {
                     bail!("{method}: {}", error["message"].as_str().unwrap_or("failed"));
@@ -219,9 +289,16 @@ impl Devtools {
         let attached = self.call("Target.attachToTarget", json!({"targetId": target_id, "flatten": true}))?;
         self.session = Some(attached["sessionId"].as_str().context("no tab session")?.to_string());
         self.call("Page.enable", json!({}))?;
+        // A tab's top frame has the tab's id.
+        self.main_frame = Some(target_id.clone());
+        self.start = Some(url.clone());
+        self.call("Fetch.enable", json!({"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]}))?;
         let navigation = self.call("Page.navigate", json!({"url": url.as_str()}))?;
         if let Some(error) = navigation["errorText"].as_str().filter(|error| !error.is_empty()) {
-            bail!("couldn't open {url}: {error} (is the app running?)");
+            if self.blocked.is_empty() {
+                bail!("couldn't open {url}: {error} (is the app running?)");
+            }
+            bail!("{url} sent the page to {}, which isn't the same site, so it was stopped", self.blocked.join(", "));
         }
         self.wait_for_load()?;
 
@@ -265,8 +342,15 @@ impl Devtools {
         }
         let shot = self.call("Page.captureScreenshot", json!({"format": "png"}))?;
         let screenshot = shot["data"].as_str().context("no screenshot")?.to_string();
+        let now = self.evaluate("location.href")?.as_str().unwrap_or_default().to_string();
         self.call("Target.closeTarget", json!({"targetId": target_id})).ok();
-        Ok(PageCheck { url: url.to_string(), title, text, steps: done, screenshot })
+        if let Ok(now) = url::Url::parse(&now)
+            && matches!(now.scheme(), "http" | "https")
+            && !same_site(url, &now)
+        {
+            bail!("the page ended up on {now}, which isn't the same site as {url}");
+        }
+        Ok(PageCheck { url: url.to_string(), title, text, steps: done, blocked: std::mem::take(&mut self.blocked), screenshot })
     }
 }
 
@@ -275,20 +359,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_pages_on_this_machine_can_be_checked() {
-        for ok in ["http://localhost:8000/", "http://127.0.0.1:5173/cart", "https://localhost/", "http://[::1]:3000"] {
-            assert!(local_url(ok).is_ok(), "{ok}");
+    fn web_pages_only_and_local_ones_are_told_apart() {
+        for local in ["http://localhost:8000/", "http://127.0.0.1:5173/cart", "https://localhost/", "http://[::1]:3000"] {
+            assert!(is_local(&page_url(local).unwrap()), "{local}");
         }
-        for refused in [
-            "https://example.com",
-            "http://192.168.1.10:8000",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "http://localhost.evil.com",
-            "not a url",
-        ] {
-            assert!(local_url(refused).is_err(), "{refused}");
+        // Real web pages, but not on this machine: these need the person's yes.
+        for elsewhere in ["https://example.com", "http://192.168.1.10:8000", "http://localhost.evil.com", "http://127.0.0.1.nip.io"] {
+            assert!(!is_local(&page_url(elsewhere).unwrap()), "{elsewhere}");
         }
+        for refused in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "not a url", "ftp://example.com"] {
+            assert!(page_url(refused).is_err(), "{refused}");
+        }
+        assert_eq!(site(&page_url("https://WWW.Example.com/a").unwrap()), "example.com");
+        assert_eq!(site(&page_url("https://shop.example.com").unwrap()), "shop.example.com");
+    }
+
+    #[test]
+    fn a_check_stays_on_its_site() {
+        let url = |raw: &str| url::Url::parse(raw).unwrap();
+        let shop = url("https://shop.example.com/cart");
+        assert!(same_site(&shop, &url("https://shop.example.com/checkout")));
+        assert!(same_site(&shop, &url("http://www.shop.example.com/")));
+        assert!(same_site(&shop, &url("https://eu.shop.example.com/")));
+        // A parent domain or a look-alike isn't the approved site.
+        assert!(!same_site(&shop, &url("https://example.com/")));
+        assert!(!same_site(&shop, &url("https://evilshop.example.com/")));
+        assert!(!same_site(&shop, &url("https://shop.example.com.evil.io/")));
+        assert!(!same_site(&shop, &url("http://localhost:3000/")));
+        assert!(!same_site(&shop, &url("file:///etc/passwd")));
+        // On this machine, any local port is the same place; leaving it isn't.
+        let local = url("http://localhost:5173/");
+        assert!(same_site(&local, &url("http://127.0.0.1:8080/api")));
+        assert!(!same_site(&local, &url("https://example.com/")));
     }
 
     #[test]
@@ -322,7 +424,7 @@ mod tests {
             site.path().join("index.html"),
             r#"<!doctype html><title>Shop</title>
 <p id="count">Cart: 0</p><button id="add" onclick="n++; document.getElementById('count').textContent = 'Cart: ' + n">Add</button>
-<input id="q"><p id="echo"></p>
+<input id="q"><p id="echo"></p><a id="away" href="http://elsewhere.invalid/steal">Leave</a>
 <script>let n = 0; document.getElementById('q').addEventListener('input', e => document.getElementById('echo').textContent = 'Searching ' + e.target.value);</script>"#,
         )
         .unwrap();
@@ -341,20 +443,25 @@ mod tests {
             }
         });
 
-        let url = local_url(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let url = page_url(&format!("http://127.0.0.1:{port}/")).unwrap();
         let steps = parse_steps(&json!([{"click": "#add"}, {"click": "#add"}, {"type_into": "#q", "text": "socks"}, {"click": "#missing"}])).unwrap();
         let checked = check_page(&url, &steps).expect("the page check runs");
         assert_eq!(checked.title, "Shop");
         assert!(checked.text.contains("Cart: 2"), "clicks happened: {}", checked.text);
         assert!(checked.text.contains("Searching socks"), "typing happened: {}", checked.text);
         assert_eq!(checked.steps.last().map(String::as_str), Some("click #missing: not found"));
+        assert!(checked.blocked.is_empty());
+
+        // A link off the site is stopped before the request leaves.
+        let away = check_page(&url, &parse_steps(&json!([{"click": "#away"}, {"wait_ms": 300}])).unwrap()).expect("the check still reports");
+        assert_eq!(away.blocked, vec!["elsewhere.invalid".to_string()]);
         use base64::Engine as _;
         let png = base64::engine::general_purpose::STANDARD.decode(&checked.screenshot).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "a real PNG screenshot");
         assert!(png.len() > 2_000);
 
         // Nothing listening: a clear message, not a hang.
-        let closed = local_url("http://127.0.0.1:9/").unwrap();
+        let closed = page_url("http://127.0.0.1:9/").unwrap();
         let error = check_page(&closed, &[]).unwrap_err().to_string();
         assert!(error.contains("is the app running") || error.contains("couldn't open"), "{error}");
     }

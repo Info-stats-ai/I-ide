@@ -6635,7 +6635,7 @@ impl AcpThread {
                 action_log::partner_activity::Kind::Task,
                 task,
             );
-            if let Some(brief) = action_log::team_context::live_brief(cx) {
+            if let Some(brief) = action_log::team_context::live_brief(cx, Some(&self.session_id().0.to_string())) {
                 message.push(
                     format!(
                         "<live_update>\nWhat's happening around you right now, from I-IDE. It's information, \

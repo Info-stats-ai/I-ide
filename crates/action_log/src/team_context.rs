@@ -16,19 +16,23 @@ impl Global for TeamContextProvider {}
 /// A short "what changed around you" note that the Agent panel adds to every
 /// model request while it works, so team decisions and the other AI's progress
 /// reach it between steps instead of only when it thinks to ask.
+/// It's told which thread is asking (the id its activity is recorded under),
+/// so that thread's own work isn't described back to it as another AI's.
 #[derive(Default)]
-struct LiveBriefProvider(Option<Provider>);
+struct LiveBriefProvider(Option<BriefProvider>);
+
+type BriefProvider = Arc<dyn Fn(&App, Option<&str>) -> Option<String>>;
 
 impl Global for LiveBriefProvider {}
 
-pub fn set_live_brief_provider(cx: &mut App, provider: impl Fn(&App) -> Option<String> + 'static) {
+pub fn set_live_brief_provider(cx: &mut App, provider: impl Fn(&App, Option<&str>) -> Option<String> + 'static) {
     cx.default_global::<LiveBriefProvider>().0 = Some(Arc::new(provider));
 }
 
-/// The live note, or `None` when there's nothing around this person's AI.
-pub fn live_brief(cx: &App) -> Option<String> {
+/// The live note for `thread`, or `None` when there's nothing around this person's AI.
+pub fn live_brief(cx: &App, thread: Option<&str>) -> Option<String> {
     let provider = cx.try_global::<LiveBriefProvider>()?.0.clone()?;
-    provider(cx).filter(|text| !text.trim().is_empty())
+    provider(cx, thread).filter(|text| !text.trim().is_empty())
 }
 
 /// Registers what the current team session looks like right now.

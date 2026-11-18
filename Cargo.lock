@@ -2351,6 +2351,7 @@ dependencies = [
  "buffer_diff",
  "client",
  "clock",
+ "copilot_chat",
  "db",
  "editor",
  "feature_flags",

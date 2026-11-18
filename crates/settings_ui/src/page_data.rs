@@ -8839,7 +8839,7 @@ fn ai_page(cx: &App) -> SettingsPage {
                 title: "AI keys and models".into(),
                 r#type: Default::default(),
                 json_path: Some("llm_providers"),
-                description: Some("Add your Claude or OpenAI key. Your AI uses it to read, write and run your code.".into()),
+                description: Some("Add your Claude key, or sign in with GitHub Copilot for free. Your AI uses it to read, write and run your code.".into()),
                 search_aliases: &[
                     "ai",
                     "amazon",

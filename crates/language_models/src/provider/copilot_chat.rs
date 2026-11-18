@@ -142,13 +142,13 @@ impl LanguageModelProvider for CopilotChatLanguageModelProvider {
         let title = if is_authenticated {
             None
         } else {
-            Some("Configure Copilot Chat".into())
+            Some("Sign in with GitHub Copilot".into())
         };
         let description = if is_authenticated {
             None
         } else {
             Some(language_model::InlineDescription::Text(
-                "Requires an active GitHub Copilot subscription.".into(),
+                "Free with a GitHub account (Copilot Free has a monthly limit).".into(),
             ))
         };
 

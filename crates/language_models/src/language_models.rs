@@ -15,6 +15,7 @@ pub use crate::extension::init_proxy as init_extension_proxy;
 
 use crate::provider::anthropic::AnthropicLanguageModelProvider;
 use crate::provider::anthropic_compatible::AnthropicCompatibleLanguageModelProvider;
+use crate::provider::copilot_chat::CopilotChatLanguageModelProvider;
 pub use crate::provider::mistral::MistralLanguageModelProvider;
 use crate::provider::open_ai::OpenAiLanguageModelProvider;
 use crate::provider::open_ai_compatible::OpenAiCompatibleLanguageModelProvider;
@@ -206,10 +207,11 @@ fn register_language_model_providers(
     credentials_provider: Arc<dyn CredentialsProvider>,
     cx: &mut Context<LanguageModelRegistry>,
 ) {
-    // I offers Claude (the default) and OpenAI, each with the person's own
-    // key. Zed's hosted models aren't offered (there is no I service behind
-    // them), and neither are local models or other providers: a small local
-    // model picked up by accident does the team's work badly.
+    // I offers Claude (the default) and OpenAI with the person's own key, and
+    // GitHub Copilot as the free option. Zed's hosted models aren't offered
+    // (there is no I service behind them), and neither are local models: a
+    // small local model picked up by accident does the team's work badly.
+    registry.register_provider(Arc::new(CopilotChatLanguageModelProvider::new(cx)), cx);
     registry.register_provider(
         Arc::new(AnthropicLanguageModelProvider::new(
             client.http_client(),

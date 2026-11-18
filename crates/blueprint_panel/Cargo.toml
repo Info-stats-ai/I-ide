@@ -30,6 +30,7 @@ http_client_tls.workspace = true
 language.workspace = true
 paths.workspace = true
 language_model.workspace = true
+copilot_chat.workspace = true
 log.workspace = true
 markdown.workspace = true
 menu.workspace = true

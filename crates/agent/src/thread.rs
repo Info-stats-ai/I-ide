@@ -4486,7 +4486,7 @@ impl Thread {
             add_live_briefs(
                 &mut messages,
                 &mut self.sent_live_briefs.borrow_mut(),
-                action_log::team_context::live_brief(cx),
+                action_log::team_context::live_brief(cx, Some(&self.id().0.to_string())),
             );
         }
         log::debug!("Request will include {} messages", messages.len());

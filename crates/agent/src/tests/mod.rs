@@ -4398,7 +4398,7 @@ async fn test_live_team_updates_never_change_what_the_model_already_saw(cx: &mut
     let live = std::rc::Rc::new(std::cell::RefCell::new(Some("Bob is editing cart.py".to_string())));
     cx.update({
         let live = live.clone();
-        |cx| action_log::team_context::set_live_brief_provider(cx, move |_| live.borrow().clone())
+        |cx| action_log::team_context::set_live_brief_provider(cx, move |_, _| live.borrow().clone())
     });
     let _events = thread
         .update(cx, |thread, cx| thread.send(ClientUserMessageId::new(), ["Add a coupon field"], cx))
