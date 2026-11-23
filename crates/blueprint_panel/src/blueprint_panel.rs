@@ -19104,6 +19104,14 @@ impl Focusable for TeamActivityPanel {
 
 impl EventEmitter<PanelEvent> for TeamActivityPanel {}
 
+impl TeamActivityPanel {
+    fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.blueprint.read(cx).activity_copy.clone() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+}
+
 impl Render for TeamActivityPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = self
@@ -19112,10 +19120,10 @@ impl Render for TeamActivityPanel {
         v_flex()
             .key_context("TeamActivityPanel")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|panel, _: &CopyActivity, _window, cx| {
-                if let Some(text) = panel.blueprint.read(cx).activity_copy.clone() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                }
+            .on_action(cx.listener(|panel, _: &CopyActivity, _window, cx| panel.copy_selected(cx)))
+            // Edit > Copy in the menu bar copies the selected row too.
+            .on_action(cx.listener(|panel, _: &editor::actions::Copy, _window, cx| {
+                panel.copy_selected(cx)
             }))
             .size_full()
             .bg(cx.theme().colors().panel_background)
