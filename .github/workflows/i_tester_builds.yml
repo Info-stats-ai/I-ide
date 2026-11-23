@@ -1,0 +1,72 @@
+# Windows and Linux builds of I for testers, on GitHub's standard runners.
+# Runs only when started from the Actions tab (or for a version tag), so it
+# never spends build minutes on its own. The Mac build is made locally with
+# script/package-tester-mac.
+name: I tester builds
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: i-tester-builds-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZED_RELEASE_CHANNEL: stable
+  RELEASE_CHANNEL: stable
+  # No debug info: it would not fit on a standard runner's disk.
+  CARGO_PROFILE_RELEASE_DEBUG: "false"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: ./script/linux
+      - name: Install Rust
+        run: rustup show
+      - name: Build
+        run: cargo build --release -p i-ide
+      - name: Package
+        run: ./script/package-tester-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: I-linux-x86_64
+          path: target/tester/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup show
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Build
+        run: cargo build --release -p i-ide
+      - name: Package
+        shell: pwsh
+        run: ./script/package-tester-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: I-windows-x64
+          path: |
+            target/tester/*-setup.exe
+            target/tester/*.zip
+          if-no-files-found: error

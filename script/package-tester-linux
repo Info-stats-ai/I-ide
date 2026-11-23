@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Packages an already-built I for Linux testers (run after
+# `cargo build --release -p i-ide`): one .tar.gz with the app, its icon, a
+# desktop entry that also opens i-ide:// invite links, and install.sh to put
+# them in place for the current user.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+version="$(grep -m1 '^version' crates/zed/Cargo.toml | cut -d'"' -f2)"
+arch="$(uname -m)"
+binary="${CARGO_TARGET_DIR:-target}/release/i-ide"
+[ -x "$binary" ] || { echo "No build at $binary: run cargo build --release -p i-ide first"; exit 1; }
+
+name="I-${version}-linux-${arch}"
+out="target/tester"
+stage="$out/$name"
+rm -rf "$stage" && mkdir -p "$stage/bin" "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps" "$stage/share/icons/hicolor/1024x1024/apps"
+
+cp "$binary" "$stage/bin/i-ide"
+strip --strip-debug "$stage/bin/i-ide" 2>/dev/null || true
+cp crates/zed/resources/app-icon.png "$stage/share/icons/hicolor/512x512/apps/i-ide.png"
+cp crates/zed/resources/app-icon@2x.png "$stage/share/icons/hicolor/1024x1024/apps/i-ide.png"
+
+cat > "$stage/share/applications/i-ide.desktop" <<'DESKTOP'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=I
+GenericName=Code Editor
+Comment=Build together. Every AI in sync.
+TryExec=i-ide
+Exec=i-ide %U
+Icon=i-ide
+StartupWMClass=dev.iide.I
+StartupNotify=true
+Categories=Development;IDE;TextEditor;
+Keywords=I;code;editor;team;AI;
+MimeType=text/plain;x-scheme-handler/i-ide;
+DESKTOP
+
+cat > "$stage/install.sh" <<'INSTALL'
+#!/usr/bin/env bash
+# Installs I for this user (no admin rights needed) and makes i-ide:// invite
+# links open it.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+prefix="${XDG_DATA_HOME:-$HOME/.local/share}"
+apps="$prefix/i-ide"
+mkdir -p "$apps" "$HOME/.local/bin" "$prefix/applications" "$prefix/icons/hicolor/512x512/apps" "$prefix/icons/hicolor/1024x1024/apps"
+cp "$here/bin/i-ide" "$apps/i-ide"
+ln -sf "$apps/i-ide" "$HOME/.local/bin/i-ide"
+cp "$here/share/icons/hicolor/512x512/apps/i-ide.png" "$prefix/icons/hicolor/512x512/apps/i-ide.png"
+cp "$here/share/icons/hicolor/1024x1024/apps/i-ide.png" "$prefix/icons/hicolor/1024x1024/apps/i-ide.png"
+sed "s|^Exec=i-ide|Exec=$apps/i-ide|; s|^TryExec=i-ide|TryExec=$apps/i-ide|" "$here/share/applications/i-ide.desktop" > "$prefix/applications/i-ide.desktop"
+command -v update-desktop-database >/dev/null && update-desktop-database "$prefix/applications" || true
+command -v xdg-mime >/dev/null && xdg-mime default i-ide.desktop x-scheme-handler/i-ide || true
+echo "I is installed. Open it from your apps menu, or run: i-ide"
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "(Add ~/.local/bin to your PATH to run i-ide from a terminal.)";; esac
+INSTALL
+chmod +x "$stage/install.sh" "$stage/bin/i-ide"
+
+cat > "$stage/README.txt" <<README
+I ${version} for Linux (${arch})
+
+Install:   ./install.sh      (for your user; no admin rights needed)
+Or run it: ./bin/i-ide
+
+You need a graphics driver with Vulkan (most desktops have one), and either
+X11 or Wayland. On first launch, paste your Claude key in Settings -> AI.
+README
+
+tar -C "$out" -czf "$out/$name.tar.gz" "$name"
+echo "Linux package: $out/$name.tar.gz ($(du -h "$out/$name.tar.gz" | cut -f1))"

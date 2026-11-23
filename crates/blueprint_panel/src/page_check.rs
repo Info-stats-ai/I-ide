@@ -117,19 +117,56 @@ pub fn parse_steps(value: &Value) -> Result<Vec<Step>> {
         .collect()
 }
 
-/// A Chromium-based browser on this machine, if there is one.
+/// A Chromium-based browser on this machine, if there is one: Chrome,
+/// Chromium, Edge or Brave, wherever each system installs them.
 pub fn find_browser() -> Option<PathBuf> {
-    let candidates: &[&str] = if cfg!(target_os = "macos") {
-        &[
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        ]
+    browser_candidates().into_iter().find(|path| path.is_file())
+}
+
+fn browser_candidates() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let apps = [
+            "Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Chromium.app/Contents/MacOS/Chromium",
+            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "Brave Browser.app/Contents/MacOS/Brave Browser",
+        ];
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join("Applications"));
+        }
+        roots.iter().flat_map(|root| apps.iter().map(move |app| root.join(app))).collect()
+    } else if cfg!(windows) {
+        // Edge ships with Windows, so it's nearly always there.
+        let apps = [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"Chromium\Application\chrome.exe",
+        ];
+        ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .flat_map(|root| apps.iter().map(move |app| PathBuf::from(&root).join(app)))
+            .collect()
     } else {
-        &["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/microsoft-edge"]
-    };
-    candidates.iter().map(PathBuf::from).find(|path| path.exists())
+        let names = [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "brave-browser",
+        ];
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
+        for dir in ["/usr/bin", "/usr/local/bin", "/snap/bin", "/var/lib/flatpak/exports/bin"] {
+            if !dirs.iter().any(|known| known == std::path::Path::new(dir)) {
+                dirs.push(PathBuf::from(dir));
+            }
+        }
+        names.iter().flat_map(|name| dirs.iter().map(move |dir| dir.join(name))).collect()
+    }
 }
 
 /// Opens `url`, runs `steps`, and returns what the page shows. Blocking: call

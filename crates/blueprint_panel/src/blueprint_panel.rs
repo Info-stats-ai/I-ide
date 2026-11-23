@@ -978,6 +978,34 @@ fn copilot_offered() -> bool {
     copilot_chat::copilot_oauth::GITHUB_COPILOT_CLIENT_ID.is_some()
 }
 
+/// Text as it's shared with the team: line ends as "\n" whatever this
+/// computer saved, so a Windows teammate's CRLF file isn't every line changed
+/// for everyone else.
+fn shared_text(text: String) -> String {
+    if text.contains('\r') { text.replace("\r\n", "\n") } else { text }
+}
+
+/// A project file read as shared text.
+async fn load_shared(fs: &Arc<dyn fs::Fs>, path: &std::path::Path) -> anyhow::Result<String> {
+    Ok(shared_text(fs.load(path).await?))
+}
+
+/// Writes shared text into a project file, keeping the line ends that file
+/// already has on this computer (CRLF in a Windows checkout); a new file
+/// gets "\n", as git and every editor expect by default.
+async fn write_shared(fs: &Arc<dyn fs::Fs>, path: &std::path::Path, text: impl AsRef<str>) -> anyhow::Result<()> {
+    let text = text.as_ref();
+    let crlf = fs.load(path).await.ok().is_some_and(|existing| existing.contains("\r\n"));
+    let text = if crlf { with_crlf(text) } else { text.to_string() };
+    fs.write(path, text.as_bytes()).await
+}
+
+/// `text` with every line ending as "\r\n".
+fn with_crlf(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    normalized.replace('\n', "\r\n")
+}
+
 /// Opens Settings on the page where a Claude key or a Copilot sign-in goes.
 fn open_ai_settings(window: &mut Window, cx: &mut App) {
     window.dispatch_action(
@@ -4355,7 +4383,7 @@ impl BlueprintPanel {
                 Some(content) => {
                     let parent = abs_path.parent().context("file path has no parent")?;
                     fs.create_dir(parent).await?;
-                    fs.write(&abs_path, content.as_bytes()).await
+                    write_shared(&fs, &abs_path, &content).await
                 }
                 None if fs.is_file(&abs_path).await => {
                     fs.remove_file(&abs_path, ::fs::RemoveOptions { recursive: false, ignore_if_not_exists: true }).await
@@ -5445,7 +5473,7 @@ impl BlueprintPanel {
                     continue;
                 }
                 let abs_path = root.join(&path);
-                match fs.load(&abs_path).await {
+                match load_shared(&fs, &abs_path).await {
                     Ok(content) => {
                         let sent = this.update(cx, |panel, cx| {
                             panel.send_wire_message(
@@ -6914,7 +6942,7 @@ impl BlueprintPanel {
                 })?;
                 let content = match open_text {
                     Some(text) => text,
-                    None => match fs.load(&root.join(&path)).await {
+                    None => match load_shared(&fs, &root.join(&path)).await {
                         Ok(content) => content,
                         Err(error) => {
                             this.update(cx, |panel, cx| {
@@ -6997,7 +7025,7 @@ impl BlueprintPanel {
         };
         cx.spawn(async move |this, cx| {
             for path in paths {
-                let Ok(content) = fs.load(&root.join(&path)).await else {
+                let Ok(content) = load_shared(&fs, &root.join(&path)).await else {
                     continue;
                 };
                 this.update(cx, |panel, cx| {
@@ -7292,7 +7320,7 @@ impl BlueprintPanel {
             for (entry, abs_path, open_text) in candidates {
                 let local = match open_text {
                     Some(text) => Some(text),
-                    None if fs.is_file(&abs_path).await => fs.load(&abs_path).await.ok(),
+                    None if fs.is_file(&abs_path).await => load_shared(&fs, &abs_path).await.ok(),
                     None => None,
                 };
                 if let Some(local) = local.as_ref().filter(|local| file_patch::content_hash(local) == entry.hash) {
@@ -7385,7 +7413,7 @@ impl BlueprintPanel {
             for (path, abs_path, content, open_text, last_team_version) in targets {
                 let local = match open_text {
                     Some(text) => Some(text),
-                    None if fs.is_file(&abs_path).await => Some(fs.load(&abs_path).await?),
+                    None if fs.is_file(&abs_path).await => Some(load_shared(&fs, &abs_path).await?),
                     None => None,
                 };
                 // Where this person's copy started from: the last version the
@@ -7399,7 +7427,7 @@ impl BlueprintPanel {
                     CatchUp::Write => {
                         let parent = abs_path.parent().context("file path has no parent")?;
                         fs.create_dir(parent).await?;
-                        fs.write(&abs_path, content.as_bytes()).await?;
+                        write_shared(&fs, &abs_path, &content).await?;
                         received.push(path);
                     }
                     CatchUp::Keep => kept.push((path, local.unwrap_or_default(), content)),
@@ -7507,7 +7535,7 @@ impl BlueprintPanel {
                 Some(text) if has_unsaved_edits => Some(text),
                 open_text => {
                     if fs.is_file(&abs_path).await {
-                        Some(fs.load(&abs_path).await?)
+                        Some(load_shared(&fs, &abs_path).await?)
                     } else {
                         open_text
                     }
@@ -7525,7 +7553,7 @@ impl BlueprintPanel {
             // so it can stand in as the common version when the team has
             // never had this file.
             let saved_copy = if has_unsaved_edits && last_team_version.is_none() && fs.is_file(&abs_path).await {
-                fs.load(&abs_path).await.ok()
+                load_shared(&fs, &abs_path).await.ok()
             } else {
                 None
             };
@@ -7542,7 +7570,7 @@ impl BlueprintPanel {
             if needs_write && !(merged.is_some() && has_unsaved_edits) {
                 let parent = abs_path.parent().context("file path has no parent")?;
                 fs.create_dir(parent).await?;
-                fs.write(&abs_path, lands.as_bytes()).await?;
+                write_shared(&fs, &abs_path, &lands).await?;
             }
             this.update(cx, |panel, cx| {
                 if let Some(merged) = &merged {
@@ -8140,7 +8168,7 @@ impl BlueprintPanel {
             for candidate in paths {
                 let content = match open_texts.remove(&candidate) {
                     Some(text) => text,
-                    None => match fs.load(&root.join(&candidate)).await {
+                    None => match load_shared(&fs, &root.join(&candidate)).await {
                         Ok(content) => content,
                         Err(_) => continue,
                     },
@@ -8286,7 +8314,7 @@ impl BlueprintPanel {
             let abs_path = root.join(&path);
             let mine = match open_text {
                 Some(text) => Some(text),
-                None if fs.is_file(&abs_path).await => fs.load(&abs_path).await.ok(),
+                None if fs.is_file(&abs_path).await => load_shared(&fs, &abs_path).await.ok(),
                 None => None,
             };
             // What their change is measured from: their own previous version,
@@ -9291,7 +9319,7 @@ impl BlueprintPanel {
         cx.spawn(async move |this, cx| {
             let mut loaded = Vec::new();
             for path in paths {
-                if let Ok(content) = fs.load(&root.join(&path)).await {
+                if let Ok(content) = load_shared(&fs, &root.join(&path)).await {
                     loaded.push((path, content));
                 }
             }
@@ -9966,7 +9994,7 @@ impl BlueprintPanel {
                 None => {
                     let parent = abs_path.parent().context("file path has no parent")?;
                     fs.create_dir(parent).await?;
-                    fs.write(&abs_path, content.as_bytes()).await?;
+                    write_shared(&fs, &abs_path, &content).await?;
                 }
             }
             this.update(cx, |panel, cx| {
@@ -10170,13 +10198,13 @@ impl BlueprintPanel {
         cx.spawn_in(window, async move |this, cx| {
             let mine = match open_text {
                 Some(text) => text,
-                None => fs.load(&abs_path).await.unwrap_or_default(),
+                None => load_shared(&fs, &abs_path).await.unwrap_or_default(),
             };
             let merged = merge_versions(base.as_deref(), &mine, &theirs);
             if let Some(merged) = &merged
                 && open_editor.is_none()
             {
-                fs.write(&abs_path, merged.as_bytes()).await?;
+                write_shared(&fs, &abs_path, &merged).await?;
             }
             this.update_in(cx, |panel, _window, cx| {
                 let Some(merged) = merged else {
@@ -10281,7 +10309,7 @@ impl BlueprintPanel {
             cx.background_spawn(async move {
                 let parent = abs_path.parent().context("file path has no parent")?;
                 fs.create_dir(parent).await?;
-                fs.write(&abs_path, text.as_bytes()).await
+                write_shared(&fs, &abs_path, &text).await
             })
             .detach_and_log_err(cx);
         }
@@ -11492,7 +11520,7 @@ impl BlueprintPanel {
         cx.background_spawn(async move {
             let parent = path.parent().context("file path has no parent")?;
             fs.create_dir(parent).await?;
-            fs.write(&path, content.as_bytes()).await
+            write_shared(&fs, &path, &content).await
         })
         .detach_and_log_err(cx);
     }
@@ -11532,7 +11560,7 @@ impl BlueprintPanel {
                     }
                     let parent = abs_path.parent().context("file path has no parent")?;
                     fs.create_dir(parent).await?;
-                    fs.write(&abs_path, content.as_bytes()).await?;
+                    write_shared(&fs, &abs_path, &content).await?;
                     anyhow::Ok(true)
                 })
                 .await;
@@ -16418,7 +16446,14 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
         ),
         LanguageModelRequestTool::function(
             "run_command".into(),
-            "Runs a shell command (sh -c) in the project and returns its exit code, stdout and stderr. Times out after 120 seconds. Use for builds, tests, installs and inspection.".into(),
+            if cfg!(windows) {
+                "Runs a PowerShell command in the project (this computer runs Windows) and returns its exit code, stdout and stderr. Times out after 120 seconds. Use for builds, tests, installs and inspection; use PowerShell syntax."
+            } else if cfg!(target_os = "macos") {
+                "Runs a shell command (sh -c) in the project on this Mac and returns its exit code, stdout and stderr. Times out after 120 seconds. Use for builds, tests, installs and inspection."
+            } else {
+                "Runs a shell command (sh -c) in the project on this Linux computer and returns its exit code, stdout and stderr. Times out after 120 seconds. Use for builds, tests, installs and inspection."
+            }
+            .into(),
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -17957,9 +17992,15 @@ async fn run_shell_command(
     executor: &gpui::BackgroundExecutor,
 ) -> AgentToolResult {
     let short_command: String = command.chars().take(60).collect();
+    // PowerShell on Windows, the POSIX shell elsewhere.
+    let (program, args) = if cfg!(windows) {
+        ("powershell.exe", vec!["-NoProfile".to_string(), "-NonInteractive".to_string(), "-Command".to_string(), command.to_string()])
+    } else {
+        ("sh", vec!["-c".to_string(), command.to_string()])
+    };
     let plain = sandbox::CommandAndArgs {
-        program: "sh".to_string(),
-        args: vec!["-c".to_string(), command.to_string()],
+        program: program.to_string(),
+        args,
         env: std::env::vars().collect(),
         cwd: Some(cwd.to_path_buf()),
     };
@@ -19061,6 +19102,30 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_line_ends_never_reach_the_team_and_survive_locally() {
+        // A file saved on Windows is shared with "\n" endings, so Mac and
+        // Linux teammates see only the lines that changed.
+        assert_eq!(shared_text("a\r\nb\r\n".to_string()), "a\nb\n");
+        assert_eq!(shared_text("a\nb\n".to_string()), "a\nb\n");
+        assert_eq!(with_crlf("a\nb\n"), "a\r\nb\r\n");
+        assert_eq!(with_crlf("a\r\nb\n"), "a\r\nb\r\n", "no doubled CR");
+    }
+
+    #[gpui::test]
+    async fn a_file_keeps_its_own_line_ends_when_the_team_writes_it(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/p", serde_json::json!({ "win.txt": "old\r\nline\r\n", "unix.txt": "old\nline\n" })).await;
+        let fs: Arc<dyn fs::Fs> = fs;
+        write_shared(&fs, std::path::Path::new("/p/win.txt"), "new\nline\n").await.unwrap();
+        write_shared(&fs, std::path::Path::new("/p/unix.txt"), "new\nline\n").await.unwrap();
+        write_shared(&fs, std::path::Path::new("/p/fresh.txt"), "x\n").await.unwrap();
+        assert_eq!(fs.load(std::path::Path::new("/p/win.txt")).await.unwrap(), "new\r\nline\r\n");
+        assert_eq!(fs.load(std::path::Path::new("/p/unix.txt")).await.unwrap(), "new\nline\n");
+        assert_eq!(fs.load(std::path::Path::new("/p/fresh.txt")).await.unwrap(), "x\n");
+        assert_eq!(load_shared(&fs, std::path::Path::new("/p/win.txt")).await.unwrap(), "new\nline\n", "read back as shared text");
+    }
 
     #[test]
     fn a_mac_without_filevault_is_noticed() {
