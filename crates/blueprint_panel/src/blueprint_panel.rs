@@ -2346,6 +2346,9 @@ pub struct BlueprintPanel {
     blueprint: SharedString,
     blueprint_markdown: Option<Entity<Markdown>>,
     digest_markdown: Option<Entity<Markdown>>,
+    /// Each task's description as selectable text, by task id, with the text
+    /// it was made from so it is rebuilt only when that changes.
+    task_markdown: HashMap<String, (String, Entity<Markdown>)>,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
     // The session Team activity was last opened for automatically; closing
@@ -2960,6 +2963,7 @@ impl BlueprintPanel {
                 blueprint: "".into(),
                 blueprint_markdown: None,
                 digest_markdown: None,
+                task_markdown: HashMap::default(),
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
                 activity_opened_for: None,
@@ -3386,6 +3390,32 @@ impl BlueprintPanel {
         // blank until something unrelated re-renders the panel.
         cx.observe(&markdown, |_, _, cx| cx.notify()).detach();
         markdown
+    }
+
+    /// Keeps a selectable copy of each task's description, so people can drag
+    /// over part of it and copy just that.
+    fn sync_task_markdown(&mut self, cx: &mut Context<Self>) {
+        let wanted: Vec<(String, String)> = self
+            .task_board
+            .tasks
+            .iter()
+            .filter(|task| !task.detail.is_empty())
+            .map(|task| (task.id.clone(), task.detail.clone()))
+            .collect();
+        self.task_markdown.retain(|id, _| wanted.iter().any(|(wanted_id, _)| wanted_id == id));
+        for (id, detail) in wanted {
+            if self.task_markdown.get(&id).is_some_and(|(text, _)| *text == detail) {
+                continue;
+            }
+            let markdown = self.markdown(detail.clone().into(), cx);
+            self.task_markdown.insert(id, (detail, markdown));
+        }
+    }
+
+    /// True while someone has dragged over some text in Team activity: then
+    /// Copy takes that text, not the whole row.
+    fn activity_text_selected(&self, cx: &App) -> bool {
+        self.task_markdown.values().any(|(_, markdown)| markdown.read(cx).has_selection())
     }
 
     fn set_digest(&mut self, digest: String, cx: &mut Context<Self>) {
@@ -5138,6 +5168,7 @@ impl BlueprintPanel {
         self.digest.clear();
         self.digest_markdown = None;
         self.task_board = TaskBoard::default();
+        self.task_markdown.clear();
         self.task_planning = false;
         self.planning_error = None;
         self.reminded_agent_paths.clear();
@@ -11737,6 +11768,7 @@ impl BlueprintPanel {
                     self.has_more_history = has_more_history;
                     self.set_digest(digest, cx);
                     self.task_board = tasks;
+                    self.sync_task_markdown(cx);
                     self.session_changes = changes;
                     self.peer_agent_activity = agent_activity;
                     let mut agent_steps: Vec<AgentStep> = agent_steps
@@ -12089,6 +12121,7 @@ impl BlueprintPanel {
                 }
                 ServerNotice::TaskBoard { board } => {
                     self.task_board = board;
+                    self.sync_task_markdown(cx);
                     cx.notify();
                 }
                 ServerNotice::TaskPlanning { active, error } => {
@@ -13720,7 +13753,7 @@ impl BlueprintPanel {
             || matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if self.leader_id.as_deref() == Some(user_id.as_str()))
     }
 
-    fn render_tasks_tab(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_tasks_tab(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         let may_lead = self.may_lead();
         let has_tasks = !self.task_board.tasks.is_empty();
@@ -13837,22 +13870,40 @@ impl BlueprintPanel {
                         // whole board scannable, and a click shows the rest.
                         let expanded = self.expanded_tasks.contains(&task.id);
                         let toggle_id = task.id.clone();
+                        // Selectable: drag over part of it to copy just that.
+                        let detail = match self.task_markdown.get(&task.id) {
+                            Some((_, markdown)) => {
+                                let mut style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+                                style.base_text_style.color = colors.text_muted;
+                                div()
+                                    .text_xs()
+                                    .when(!expanded, |this| this.max_h(gpui::rems(3.6)).overflow_hidden())
+                                    .child(MarkdownElement::new(markdown.clone(), style))
+                                    .into_any_element()
+                            }
+                            None => muted_text(task.detail.clone(), cx)
+                                .when(!expanded, |text| text.line_clamp(3))
+                                .into_any_element(),
+                        };
                         this.child(
-                            div()
-                                .id(SharedString::from(format!("blueprint_task_detail_{}", task.id)))
-                                .cursor_pointer()
-                                .child(muted_text(task.detail.clone(), cx).when(!expanded, |text| text.line_clamp(3)))
+                            v_flex()
+                                .child(detail)
                                 .child(
-                                    Label::new(if expanded { "Show less" } else { "Show more" })
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Accent),
-                                )
-                                .on_click(cx.listener(move |panel, _, _window, cx| {
-                                    if !panel.expanded_tasks.remove(&toggle_id) {
-                                        panel.expanded_tasks.insert(toggle_id.clone());
-                                    }
-                                    cx.notify();
-                                })),
+                                    div()
+                                        .id(SharedString::from(format!("blueprint_task_detail_{}", task.id)))
+                                        .cursor_pointer()
+                                        .child(
+                                            Label::new(if expanded { "Show less" } else { "Show more" })
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Accent),
+                                        )
+                                        .on_click(cx.listener(move |panel, _, _window, cx| {
+                                            if !panel.expanded_tasks.remove(&toggle_id) {
+                                                panel.expanded_tasks.insert(toggle_id.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
                     .when(!task.files.is_empty(), |this| {
@@ -14279,7 +14330,10 @@ impl BlueprintPanel {
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.activity_selected = Some(key.clone());
                 panel.activity_copy = Some(copy_text.clone());
-                if let Some(focus) = panel.activity_focus.clone() {
+                // After a drag over some text, Copy takes that text instead.
+                if !panel.activity_text_selected(cx)
+                    && let Some(focus) = panel.activity_focus.clone()
+                {
                     focus.focus(window, cx);
                 }
                 cx.notify();
@@ -14760,7 +14814,7 @@ impl BlueprintPanel {
             .children(self.render_intents(cx))
             .children(self.render_test_runs(cx))
             .children(self.render_branches(cx))
-            .child(self.render_tasks_tab(cx))
+            .child(self.render_tasks_tab(window, cx))
             .child(self.render_team_tab(window, cx))
             .into_any_element()
     }
