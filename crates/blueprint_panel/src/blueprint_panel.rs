@@ -7589,6 +7589,15 @@ impl BlueprintPanel {
                     }
                 }
             };
+            // The team never had this file before: what both copies started
+            // from is the last commit. Without it, a copy with this person's
+            // own edits would look merely behind and be written over (two
+            // people changing the same line at once lost one change).
+            let last_team_version: Option<Arc<str>> = match last_team_version {
+                Some(version) => Some(version),
+                None if local.is_some() => committed_content(&root, &path, cx).await.map(|text| shared_text(text).into()),
+                None => None,
+            };
             let differs = local.as_deref() != Some(content.as_ref());
             let holds_for_review = reviews_first && differs;
             let keeps_local = holds_for_review
@@ -20665,6 +20674,51 @@ mod tests {
         panel.update(cx, |panel, cx| panel.share_file("web/new.js".into(), "fresh\n".into(), true, cx));
         cx.run_until_parked();
         assert_eq!(panel.read_with(cx, |panel, _| card(panel, "web/new.js")), Some((1, 0, true)));
+    }
+
+    #[gpui::test]
+    async fn the_same_line_changed_by_two_people_at_once_loses_neither(cx: &mut gpui::TestAppContext) {
+        // In real-app testing Alice and Bob changed the same line of a file the
+        // session had never synced; Bob's version landed on top of Alice's
+        // unsent edit and hers was gone.
+        use fs::Fs as _;
+        let repo = tempfile::tempdir().expect("temp folder");
+        let committed = "def refund_for(order):\n    return 0\n";
+        let alices = "def refund_for(order):  # ALICE\n    return 0\n";
+        let bobs = "def refund_for(order):  # BOB\n    return 0\n";
+        std::fs::create_dir_all(repo.path().join("shop")).unwrap();
+        std::fs::write(repo.path().join("shop/returns.py"), committed).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git").arg("-C").arg(repo.path()).args(args).status().expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "shop/returns.py"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "start"]);
+
+        let root = repo.path().to_str().unwrap().to_string();
+        let (workspace, _project, fs, cx, _one_at_a_time) = window_with_panel(&[&root], cx).await;
+        let file = repo.path().join("shop/returns.py");
+        fs.create_dir(&repo.path().join("shop")).await.unwrap();
+        fs.insert_file(&file, alices.as_bytes().to_vec()).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
+        panel.update(cx, |panel, cx| {
+            panel.connection = ConnectionState::Connected;
+            panel.receive_team_file("u-bob".into(), None, "shop/returns.py".into(), bobs.into(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fs.load(&file).await.unwrap(), alices, "Alice's own edit stays in her file");
+        assert!(panel.read_with(cx, |panel, _| panel.conflicts.contains_key("shop/returns.py")), "and the clash is shown");
+
+        // A copy that's only behind the commit's version is still updated.
+        fs.insert_file(&file, committed.as_bytes().to_vec()).await;
+        panel.update(cx, |panel, cx| {
+            panel.conflicts.clear();
+            panel.team_versions.clear();
+            panel.receive_team_file("u-bob".into(), None, "shop/returns.py".into(), bobs.into(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fs.load(&file).await.unwrap(), bobs, "an untouched copy takes the teammate's change");
     }
 
     #[gpui::test]
