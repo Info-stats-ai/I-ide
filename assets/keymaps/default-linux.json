@@ -982,6 +982,12 @@
     },
   },
   {
+    "context": "TeamActivityPanel",
+    "bindings": {
+      "ctrl-c": "blueprint_panel::CopyActivity"
+    }
+  },
+  {
     "context": "ProjectPanel",
     "bindings": {
       "left": "project_panel::CollapseSelectedEntry",

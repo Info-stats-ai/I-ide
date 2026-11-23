@@ -984,6 +984,12 @@
     },
   },
   {
+    "context": "TeamActivityPanel",
+    "bindings": {
+      "ctrl-c": "blueprint_panel::CopyActivity"
+    }
+  },
+  {
     "context": "ProjectPanel",
     "use_key_equivalents": true,
     "bindings": {

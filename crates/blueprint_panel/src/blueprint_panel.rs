@@ -97,7 +97,7 @@ Ask for questions and explanations (changes nothing), Plan for designing or brea
 Be specific to this project; never pad. Under 900 words.\n\n\
 Participants (id — name): {participants}";
 
-actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode, LogOut, ToggleTeamActivity]);
+actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode, LogOut, ToggleTeamActivity, CopyActivity]);
 
 /// Mirrors `self.auth`'s logged-in/out status outside the panel entity, so
 /// UI that exists independent of the panel (the title bar's sign-in slot)
@@ -2666,6 +2666,12 @@ pub struct BlueprintPanel {
     // Agent-panel edits already offered for syncing, so each is offered once.
     reminded_agent_paths: HashSet<String>,
     expanded_tasks: HashSet<String>,
+    /// The row picked in Team activity (a task, a person, a file, a test
+    /// result) and the text Copy puts on the clipboard for it.
+    activity_selected: Option<String>,
+    activity_copy: Option<String>,
+    /// Team activity's own focus, so a click on a row lets Copy reach it.
+    activity_focus: Option<FocusHandle>,
     // Files this user's agents wrote that the team doesn't have yet, offered
     // above the composer so the offer can't scroll away.
     unsynced_agent_paths: Vec<String>,
@@ -3107,6 +3113,9 @@ impl BlueprintPanel {
                 planning_error: None,
                 reminded_agent_paths: HashSet::default(),
                 expanded_tasks: HashSet::default(),
+                activity_selected: None,
+                activity_copy: None,
+                activity_focus: None,
                 unsynced_agent_paths: Vec::new(),
                 pending_invite: None,
                 last_sent_claims: Vec::new(),
@@ -13785,14 +13794,25 @@ impl BlueprintPanel {
                 let start_id = task.id.clone();
                 let done_id = task.id.clone();
                 let reopen_id = task.id.clone();
-                v_flex()
+                let mut copy_text = format!("{}\nOwner: {owner} · {status_label}", task.title);
+                if !task.detail.is_empty() {
+                    copy_text.push_str(&format!("\n\n{}", task.detail));
+                }
+                if !task.files.is_empty() {
+                    copy_text.push_str(&format!("\n\nFiles: {}", task.files.join(", ")));
+                }
+                if !depends.is_empty() {
+                    copy_text.push_str(&format!("\nAfter: {}", depends.join(", ")));
+                }
+                let card = v_flex()
                     .id(SharedString::from(format!("blueprint_task_{}", task.id)))
                     .p_2()
                     .gap_1()
                     .rounded_md()
                     .border_1()
                     .border_color(if is_mine { colors.border_focused } else { colors.border })
-                    .bg(colors.editor_background)
+                    .bg(colors.editor_background);
+                self.selectable_row(format!("task/{}", task.id), copy_text, card, cx)
                     .child(
                         h_flex()
                             .gap_2()
@@ -14241,6 +14261,31 @@ impl BlueprintPanel {
             .bg(colors.surface_background)
     }
 
+    /// A row in Team activity that behaves like one in the Files panel: it
+    /// lights up under the cursor, a click picks it, and Copy (⌘C, or Ctrl+C)
+    /// puts its text on the clipboard.
+    fn selectable_row(
+        &self,
+        key: String,
+        copy_text: String,
+        row: gpui::Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let colors = cx.theme().colors();
+        let (hover, picked) = (colors.ghost_element_hover, colors.ghost_element_selected);
+        let selected = self.activity_selected.as_deref() == Some(key.as_str());
+        row.hover(move |style| style.bg(hover))
+            .when(selected, |row| row.bg(picked))
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                panel.activity_selected = Some(key.clone());
+                panel.activity_copy = Some(copy_text.clone());
+                if let Some(focus) = panel.activity_focus.clone() {
+                    focus.focus(window, cx);
+                }
+                cx.notify();
+            }))
+    }
+
     fn activity_section(&self, icon: IconName, color: Color, title: &str, cx: &Context<Self>) -> Div {
         let colors = cx.theme().colors();
         v_flex()
@@ -14419,14 +14464,24 @@ impl BlueprintPanel {
                         TestRunState::Passed => (IconName::Check, Color::Success, format!("Passed · {:.1}s", run.seconds)),
                         TestRunState::Failed => (IconName::XCircle, Color::Error, format!("Failed · {:.1}s", run.seconds)),
                     };
-                    self.activity_card(cx)
+                    let change = format!("{} to {}", self.change_by(&run.sender, run.origin.as_deref()), run.paths.join(", "));
+                    let mut copy_text = format!("{state}: {change}\nTests: {}", run.files.join(", "));
+                    if run.state == TestRunState::Failed {
+                        copy_text.push_str(&format!("\n\n{}", run.excerpt));
+                    }
+                    self.selectable_row(
+                        format!("test/{id}"),
+                        copy_text,
+                        self.activity_card(cx).id(SharedString::from(format!("blueprint_test_run_{id}"))),
+                        cx,
+                    )
                         .child(
                             h_flex()
                                 .w_full()
                                 .gap_1()
                                 .child(Icon::new(icon).size(IconSize::XSmall).color(color))
                                 .child(Label::new(state).size(LabelSize::Small).color(color))
-                                .child(Label::new(format!("{} to {}", self.change_by(&run.sender, run.origin.as_deref()), run.paths.join(", "))).size(LabelSize::XSmall).color(Color::Muted).truncate())
+                                .child(Label::new(change).size(LabelSize::XSmall).color(Color::Muted).truncate())
                                 .child(div().flex_1())
                                 .child(
                                     IconButton::new(SharedString::from(format!("blueprint_tests_dismiss_{id}")), IconName::Close)
@@ -15064,13 +15119,13 @@ impl BlueprintPanel {
                 let review_base = self.team_versions.get(&path).cloned();
                 let review_label = by.as_ref().map(|(name, _)| format!("{name}'s version")).unwrap_or_else(|| "The team's version".to_string());
                 let review_color = by.as_ref().map(|(_, color)| *color).unwrap_or_else(|| cx.theme().colors().text_accent);
-                v_flex()
+                let row = v_flex()
                     .id(SharedString::from(format!("blueprint_file_row_{index}")))
                     .w_full()
                     .px_1()
                     .py_0p5()
-                    .rounded_sm()
-                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                    .rounded_sm();
+                self.selectable_row(format!("file/{path}"), path.clone(), row, cx)
                     .child(
                         h_flex()
                             .w_full()
@@ -15297,19 +15352,24 @@ impl BlueprintPanel {
                         (Some(path), None) => path.clone(),
                         (None, _) => "no file open".to_string(),
                     };
-                    h_flex()
+                    let doing = agent.and_then(|activity| activity.detail.clone()).unwrap_or(location);
+                    let row = h_flex()
                         .id(SharedString::from(format!("blueprint_collaborator_{user_id}")))
                         .w_full()
                         .gap_2()
+                        .px_1()
+                        .rounded_sm();
+                    self.selectable_row(
+                        format!("person/{user_id}"),
+                        format!("{}: {doing} ({status_label})", self.display_name(user_id)),
+                        row,
+                        cx,
+                    )
                         .child(Indicator::dot().color(Color::Custom(self.person_color(user_id, cx))))
                         .child(Label::new(self.display_name(user_id)).size(LabelSize::Small))
                         .child(
                             div().flex_1().min_w(gpui::px(0.)).child(
-                                Label::new(
-                                    agent
-                                        .and_then(|activity| activity.detail.clone())
-                                        .unwrap_or(location),
-                                )
+                                Label::new(doing)
                                 .size(LabelSize::Small)
                                 .truncate()
                                 .color(Color::Muted),
@@ -19026,9 +19086,11 @@ pub struct TeamActivityPanel {
 impl TeamActivityPanel {
     fn new(blueprint: Entity<BlueprintPanel>, cx: &mut Context<Self>) -> Self {
         let _observe = cx.observe(&blueprint, |_, _, cx| cx.notify());
+        let focus_handle = cx.focus_handle();
+        blueprint.update(cx, |panel, _| panel.activity_focus = Some(focus_handle.clone()));
         Self {
             blueprint,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             _observe,
         }
     }
@@ -19050,6 +19112,11 @@ impl Render for TeamActivityPanel {
         v_flex()
             .key_context("TeamActivityPanel")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|panel, _: &CopyActivity, _window, cx| {
+                if let Some(text) = panel.blueprint.read(cx).activity_copy.clone() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }))
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(
