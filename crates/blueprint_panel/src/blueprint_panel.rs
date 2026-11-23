@@ -14625,7 +14625,7 @@ impl BlueprintPanel {
                             IconButton::new(SharedString::from(format!("blueprint_unpin_{id}")), IconName::Close)
                                 .icon_size(IconSize::XSmall)
                                 .icon_color(Color::Muted)
-                                .tooltip(Tooltip::text("Unpin"))
+                                .tooltip(Tooltip::text("Unpin: agents stop following this decision"))
                                 .on_click(cx.listener(move |panel, _, _, cx| panel.unpin_decision(id, cx))),
                         )
                 }))
