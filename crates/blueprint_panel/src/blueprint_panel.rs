@@ -2485,6 +2485,12 @@ pub struct BlueprintPanel {
     // The team versions of the session this person was last in, for when
     // they rejoin it.
     remembered_versions: Option<(String, HashMap<String, Arc<str>>)>,
+    // Files saved while the connection was down and being re-established
+    // (never in Solo or after leaving): sent once it's back.
+    saved_while_offline: HashSet<String>,
+    // Those files, which the catch-up on rejoining leaves alone: they're
+    // this person's newer work, on its way out.
+    catch_up_skip: HashSet<String>,
     // Each file asked for in a catch-up, with the copy of it its chunk list
     // was made from (`None`: not on this machine); a file whose rebuild
     // didn't check out is asked for once more, whole.
@@ -2998,6 +3004,8 @@ impl BlueprintPanel {
                 server_compresses: false,
                 catch_up_asked: HashMap::default(),
                 remembered_versions: None,
+                saved_while_offline: HashSet::default(),
+                catch_up_skip: HashSet::default(),
                 catch_up_retried: HashSet::default(),
                 patch_origins: HashMap::default(),
                 unconfirmed_saves: HashMap::default(),
@@ -4283,7 +4291,8 @@ impl BlueprintPanel {
             let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event else {
                 return;
             };
-            if panel.connection != ConnectionState::Connected {
+            let reconnecting = panel.connection != ConnectionState::Connected && panel.is_reconnecting();
+            if panel.connection != ConnectionState::Connected && !reconnecting {
                 return;
             }
             let Some(worktree) = project.read(cx).worktree_for_id(*worktree_id, cx) else {
@@ -4314,6 +4323,10 @@ impl BlueprintPanel {
                 }
                 if is_sensitive_path(&path) || path_is_private(&path, &panel.private_paths) {
                     held.push(path);
+                    continue;
+                }
+                if reconnecting {
+                    panel.saved_while_offline.insert(path);
                     continue;
                 }
                 added |= panel.saved_since_share.insert(path);
@@ -5038,6 +5051,8 @@ impl BlueprintPanel {
         self.connection_task.take();
         self.reconnect_attempts = 0;
         self.rejoining = false;
+        // Leaving on purpose: what was saved meanwhile stays on this machine.
+        self.saved_while_offline.clear();
         self.reset_session_state(cx);
         // Leaving on purpose: these lines belong to the session just left. A
         // dropped connection keeps them so the rejoin can put them back.
@@ -7278,6 +7293,38 @@ impl BlueprintPanel {
         }
     }
 
+    /// Whether the connection dropped and is being re-established, as opposed
+    /// to this person having left (or never joined) a session.
+    fn is_reconnecting(&self) -> bool {
+        self.reconnect_attempts > 0 || self.rejoining
+    }
+
+    /// Files saved while the connection was down go out now it's back, as
+    /// saves would have: on their own with Auto, marked "not sent" with
+    /// Manual. A teammate's newer version of the same file is merged as usual.
+    fn send_saved_while_offline(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.share_mode == Some(ShareMode::EverySave) && !self.sharing_paused {
+            self.share_files_from_disk(paths, true, cx);
+        } else {
+            self.mark_saved_files(paths, cx);
+        }
+    }
+
+    /// Catches up on the files of the branch this person is now on.
+    fn catch_up_on_lane(&mut self, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        if self.server_catches_up {
+            self.start_catch_up(cx);
+        } else {
+            self.send_wire_message(BlueprintMessage::FilesRequest, cx);
+        }
+    }
+
     /// Asks the server what changed for this person. With the versions this
     /// panel already has, one fingerprint is enough for "up to date".
     fn start_catch_up(&mut self, cx: &mut Context<Self>) {
@@ -7304,8 +7351,9 @@ impl BlueprintPanel {
             return;
         };
         let mut candidates = Vec::new();
+        let skip = std::mem::take(&mut self.catch_up_skip);
         for entry in entries {
-            if is_sensitive_path(&entry.path) {
+            if is_sensitive_path(&entry.path) || skip.contains(&entry.path) {
                 continue;
             }
             let Ok((abs_path, _)) = resolve_project_path(&root, &entry.path) else {
@@ -11771,11 +11819,14 @@ impl BlueprintPanel {
                     };
                     self.show_toast(NoticeTone::Info, message.into(), cx);
                     self.restore_remembered_versions();
+                    let offline: Vec<String> = self.saved_while_offline.drain().collect();
+                    self.catch_up_skip = offline.iter().cloned().collect();
                     if self.server_catches_up {
                         self.start_catch_up(cx);
                     } else {
                         self.send_wire_message(BlueprintMessage::FilesRequest, cx);
                     }
+                    self.send_saved_while_offline(offline, cx);
                 }
                 ServerNotice::SessionFiles { files, truncated } => {
                     self.catch_up_on_team_files(files, truncated, cx);
@@ -11883,6 +11934,9 @@ impl BlueprintPanel {
                 }
                 ServerNotice::BranchSet { main_branch } => {
                     self.main_branch = main_branch;
+                    // Now on the new branch's files: catch up on what the
+                    // team has there, as on joining.
+                    self.catch_up_on_lane(cx);
                     cx.notify();
                 }
                 ServerNotice::BranchInfo { user_id, branch, main_branch } => {
@@ -20342,6 +20396,61 @@ mod tests {
             panel.resolve_command_approval(panel.next_command_approval_id - 1, false, cx);
             assert_eq!(declined.try_recv(), Ok(Some(false)));
         });
+    }
+
+    #[gpui::test]
+    async fn a_file_saved_while_reconnecting_goes_out_when_the_connection_is_back(cx: &mut gpui::TestAppContext) {
+        // The server dropped for a few seconds; Alice saved inventory.py in
+        // that time and Bob never got it.
+        let (workspace, _project, fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        fs.insert_file("/shopfront/inventory.py", b"stock = 3\n".to_vec()).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.connection = ConnectionState::Disconnected;
+            assert!(!panel.is_reconnecting(), "not in a session: nothing is kept for later");
+            panel.reconnect_attempts = 1;
+            assert!(panel.is_reconnecting());
+            panel.saved_while_offline.insert("inventory.py".into());
+            // Leaving on purpose drops it: it stays on this machine.
+            let mut left = panel.saved_while_offline.clone();
+            panel.disconnect(cx);
+            assert!(panel.saved_while_offline.is_empty());
+            panel.saved_while_offline = std::mem::take(&mut left);
+        });
+        let (sender, mut sent) = mpsc::unbounded();
+        panel.update(cx, |panel, cx| {
+            panel.connection = ConnectionState::Connected;
+            panel.outgoing = Some(sender);
+            panel.share_mode = Some(ShareMode::EverySave);
+            let offline: Vec<String> = panel.saved_while_offline.drain().collect();
+            panel.send_saved_while_offline(offline, cx);
+        });
+        cx.run_until_parked();
+        let mut shared = false;
+        while let Ok(message) = sent.try_recv() {
+            shared |= message.contains("inventory.py") && message.contains("stock = 3");
+        }
+        assert!(shared, "the file saved while the connection was down is sent once it's back");
+    }
+
+    #[gpui::test]
+    async fn switching_branches_catches_up_on_the_new_branchs_files(cx: &mut gpui::TestAppContext) {
+        // Bob went back to main and never got Alice's change made there while
+        // he was on his feature branch.
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        let (sender, mut sent) = mpsc::unbounded();
+        panel.update(cx, |panel, cx| {
+            panel.connection = ConnectionState::Connected;
+            panel.outgoing = Some(sender);
+            panel.server_catches_up = true;
+            panel.handle_incoming_text(r#"{"type":"branch_set","main_branch":"main"}"#.to_string(), cx);
+        });
+        let mut asked = false;
+        while let Ok(message) = sent.try_recv() {
+            asked |= message.contains("\"catch_up_request\"");
+        }
+        assert!(asked, "the switch is followed by a catch-up on the new branch");
     }
 
     #[gpui::test]
