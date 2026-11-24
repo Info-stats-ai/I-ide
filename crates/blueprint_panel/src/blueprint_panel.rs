@@ -2587,6 +2587,9 @@ pub struct BlueprintPanel {
     // What goes to the team without pressing Sync, and whether teammates'
     // files apply on their own. `None` until the person has been asked.
     share_mode: Option<ShareMode>,
+    /// The sync card whose "Restore mine" is waiting for a yes: with Auto
+    /// sharing it puts the old version back for the whole team.
+    confirm_restore: Option<usize>,
     accept_mode: Option<AcceptMode>,
     // Whether AI & sharing shows each AI's live update (long; hidden at first).
     show_brief_preview: bool,
@@ -3073,6 +3076,7 @@ impl BlueprintPanel {
                 server_has_safeguards: false,
                 share_terminal_runs: false,
                 share_mode: Some(DEFAULT_SHARE_MODE),
+                confirm_restore: None,
                 accept_mode: Some(DEFAULT_ACCEPT_MODE),
                 show_brief_preview: false,
                 composer_expanded: false,
@@ -12709,16 +12713,53 @@ impl BlueprintPanel {
                                         })),
                                 )
                             })
-                            .when(*applied && !is_own && previous.is_some() && differs, |this| {
+                            .when(*applied && !is_own && previous.is_some() && differs && self.confirm_restore != Some(index), |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!("blueprint_sync_restore_{index}")), "Restore mine")
                                         .label_size(LabelSize::Small)
                                         .on_click(cx.listener(move |panel, _, _window, cx| {
-                                            panel.switch_synced_version(index, false, cx);
+                                            // Auto sharing sends it on to everyone: ask first.
+                                            if panel.share_mode == Some(ShareMode::EverySave) {
+                                                panel.confirm_restore = Some(index);
+                                                cx.notify();
+                                            } else {
+                                                panel.switch_synced_version(index, false, cx);
+                                            }
                                         })),
                                 )
                             }),
                     )
+                    .when(self.confirm_restore == Some(index), |this| {
+                        this.child(
+                            v_flex()
+                                .gap_1()
+                                .child(muted_text(
+                                    "Auto sharing is on, so this puts your old version back for everyone in the session too.",
+                                    cx,
+                                ))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(SharedString::from(format!("blueprint_sync_restore_yes_{index}")), "Restore for everyone")
+                                                .label_size(LabelSize::Small)
+                                                .style(ButtonStyle::Filled)
+                                                .on_click(cx.listener(move |panel, _, _window, cx| {
+                                                    panel.confirm_restore = None;
+                                                    panel.switch_synced_version(index, false, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("blueprint_sync_restore_no_{index}")), "Cancel")
+                                                .label_size(LabelSize::Small)
+                                                .on_click(cx.listener(|panel, _, _window, cx| {
+                                                    panel.confirm_restore = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
             ConversationEntry::CommandApproval {
@@ -15471,13 +15512,13 @@ impl BlueprintPanel {
                         {
                             let (spent, cap) = (self.metrics.spent_today_usd, self.metrics.daily_cap_usd);
                             let (text, color) = if cap <= 0.0 {
-                                (format!("Shared AI: ${:.2}", self.metrics.estimated_cost_usd), Color::Muted)
+                                (format!("Shared AI: {}", dollars(self.metrics.estimated_cost_usd)), Color::Muted)
                             } else if spent >= cap {
                                 (format!("Shared AI: today's ${cap:.2} limit reached"), Color::Error)
                             } else if spent >= cap * 0.8 {
-                                (format!("Shared AI today: ${spent:.2} of ${cap:.2}"), Color::Warning)
+                                (format!("Shared AI today: {} of ${cap:.2}", dollars(spent)), Color::Warning)
                             } else {
-                                (format!("Shared AI today: ${spent:.2} of ${cap:.2}"), Color::Muted)
+                                (format!("Shared AI today: {} of ${cap:.2}", dollars(spent)), Color::Muted)
                             };
                             h_flex()
                                 .id("blueprint_shared_ai_cost")
@@ -18579,6 +18620,16 @@ async fn delete_history(cx: &gpui::AsyncApp, token: String, session_id: String, 
 }
 
 /// A size in plain words: "820 KB", "17.6 MB".
+/// Money for people: a real but tiny amount reads "under $0.01", not "$0.00",
+/// which looks like nothing was counted.
+fn dollars(amount: f64) -> String {
+    if amount > 0.0 && amount < 0.005 {
+        "under $0.01".to_string()
+    } else {
+        format!("${amount:.2}")
+    }
+}
+
 fn plain_size(bytes: i64) -> String {
     let bytes = bytes.max(0) as f64;
     if bytes < 1024.0 * 1024.0 {
@@ -19368,6 +19419,14 @@ mod tests {
         // The wire form, as the server writes it.
         let parsed: Vec<CatchUpPart> = serde_json::from_str(r#"[{"c":0},{"t":"x\n"}]"#).unwrap();
         assert!(matches!(parsed[..], [CatchUpPart::Have { c: 0 }, CatchUpPart::Text { .. }]));
+    }
+
+    #[test]
+    fn tiny_ai_costs_dont_read_as_nothing() {
+        assert_eq!(dollars(0.0), "$0.00");
+        assert_eq!(dollars(0.0012), "under $0.01");
+        assert_eq!(dollars(0.006), "$0.01");
+        assert_eq!(dollars(1.5), "$1.50");
     }
 
     #[test]
