@@ -391,9 +391,158 @@ impl Devtools {
     }
 }
 
+/// A project folder of plain files served on 127.0.0.1 for one check, so the
+/// AI can look at a static page without starting a server itself (its own
+/// commands may not open ports). Only this machine can reach it, nothing
+/// outside the folder is served, and it stops when dropped.
+pub struct FolderServer {
+    pub port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for FolderServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub fn serve_folder(folder: PathBuf) -> Result<FolderServer> {
+    let root = folder.canonicalize().with_context(|| format!("no folder {}", folder.display()))?;
+    anyhow::ensure!(root.is_dir(), "{} isn't a folder", folder.display());
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).context("couldn't serve the folder")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        while !stopped.load(std::sync::atomic::Ordering::SeqCst) && started.elapsed() < TIME_LIMIT * 2 {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let root = root.clone();
+                    std::thread::spawn(move || answer_file_request(stream, &root).ok());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok(FolderServer { port, stop })
+}
+
+fn answer_file_request(mut stream: TcpStream, root: &std::path::Path) -> Result<()> {
+    use std::io::Write as _;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut request_line = String::new();
+    BufReader::new(&stream).read_line(&mut request_line)?;
+    let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let (status, content_type, body) = match file_for_request(root, target) {
+        Some(path) => match std::fs::read(&path) {
+            Ok(body) => ("200 OK", content_type_for(&path), body),
+            Err(_) => ("404 Not Found", "text/plain; charset=utf-8", b"Not found".to_vec()),
+        },
+        None => ("404 Not Found", "text/plain; charset=utf-8", b"Not found".to_vec()),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    Ok(())
+}
+
+/// The file a request names, only if it is inside the served folder.
+fn file_for_request(root: &std::path::Path, target: &str) -> Option<PathBuf> {
+    let path = target.split(['?', '#']).next().unwrap_or("/");
+    let decoded = percent_decode(path)?;
+    let mut file = root.to_path_buf();
+    for part in decoded.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            part => file.push(part),
+        }
+    }
+    if file.is_dir() {
+        file.push("index.html");
+    }
+    let file = file.canonicalize().ok()?;
+    (file.starts_with(root) && file.is_file()).then_some(file)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn content_type_for(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_served_folder_gives_its_files_and_nothing_outside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(web.join("sub")).unwrap();
+        std::fs::write(web.join("index.html"), "<h1>Shop</h1>").unwrap();
+        std::fs::write(web.join("app.js"), "console.log(1)").unwrap();
+        std::fs::write(web.join("sub/my page.html"), "spaced").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "keep out").unwrap();
+        let server = serve_folder(web).unwrap();
+        let get = |target: &str| {
+            use std::io::{Read as _, Write as _};
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+            write!(stream, "GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let home = get("/");
+        assert!(home.starts_with("HTTP/1.1 200") && home.contains("text/html") && home.ends_with("<h1>Shop</h1>"), "{home}");
+        assert!(get("/app.js?v=2").contains("text/javascript"));
+        assert!(get("/sub/my%20page.html").ends_with("spaced"));
+        for outside in ["/../secret.txt", "/%2e%2e/secret.txt", "/sub/../../secret.txt", "/missing.html"] {
+            assert!(get(outside).starts_with("HTTP/1.1 404"), "{outside}");
+        }
+        let port = server.port;
+        drop(server);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "stops when the check ends");
+    }
 
     #[test]
     fn web_pages_only_and_local_ones_are_told_apart() {

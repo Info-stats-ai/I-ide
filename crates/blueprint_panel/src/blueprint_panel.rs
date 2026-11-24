@@ -16606,11 +16606,12 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
         ),
         LanguageModelRequestTool::function(
             "check_page".into(),
-            "Opens a web page in a headless private browser (no saved logins); optionally clicks and types on it; and returns a screenshot plus the page's visible text. Use it after changing UI code to check the change works the way a person would see it: start the app's dev server first with run_command if it isn't running. Pages on this machine (http://localhost:PORT/...) open right away; any other site needs the person's approval first. The check stays on the site it opened.".into(),
+            "Opens a web page in a headless private browser (no saved logins); optionally clicks and types on it; and returns a screenshot plus the page's visible text. Use it after changing UI code to check the change works the way a person would see it. For a folder of plain files (HTML, CSS, JS) pass serve with that folder and url as a path like /cart.html: the app serves it on this machine just for the check, so don't start a server yourself. If the app needs its own dev server and it isn't running, ask the person to start it (give them the command) instead of starting it with run_command, which can't keep a server running. Pages on this machine (http://localhost:PORT/...) open right away; any other site needs the person's approval first. The check stays on the site it opened.".into(),
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "An http or https address, e.g. http://localhost:5173/cart"},
+                    "url": {"type": "string", "description": "An http or https address, e.g. http://localhost:5173/cart; with serve, a path in that folder such as / or /cart.html"},
+                    "serve": {"type": "string", "description": "Optional: a project folder of plain files to serve on this machine for the check, e.g. web"},
                     "steps": {
                         "type": "array",
                         "description": "Optional, in order: {\"click\": \"css selector\"}, {\"type_into\": \"css selector\", \"text\": \"...\"}, {\"wait_ms\": 500}. At most 20.",
@@ -17728,7 +17729,36 @@ async fn execute_agent_tool(
         }
         // The agent loop has already asked about any site not on this machine.
         "check_page" => {
-            let url = match page_check::page_url(string_arg("url")) {
+            // A folder of plain files is served by the app for this check
+            // only; the AI's own commands may not be able to open a port.
+            let served = match string_arg("serve").trim() {
+                "" => None,
+                folder => {
+                    let dir = match resolve_project_path(root, folder) {
+                        Ok((dir, _)) => dir,
+                        Err(error) => return AgentToolResult::failure(format!("Error: {error}"), "page not checked".into()),
+                    };
+                    match page_check::serve_folder(dir) {
+                        Ok(server) => Some(server),
+                        Err(error) => return AgentToolResult::failure(format!("Error: {error:#}"), "page not checked".into()),
+                    }
+                }
+            };
+            let raw_url = match &served {
+                Some(server) => {
+                    let path = string_arg("url").trim();
+                    let path = if path.starts_with("http://") || path.starts_with("https://") {
+                        url::Url::parse(path).map(|url| url.path().to_string()).unwrap_or_else(|_| "/".into())
+                    } else if path.starts_with('/') {
+                        path.to_string()
+                    } else {
+                        format!("/{path}")
+                    };
+                    format!("http://127.0.0.1:{}{path}", server.port)
+                }
+                None => string_arg("url").to_string(),
+            };
+            let url = match page_check::page_url(&raw_url) {
                 Ok(url) => url,
                 Err(error) => return AgentToolResult::failure(format!("Error: {error}"), "page not checked".into()),
             };
@@ -17742,7 +17772,9 @@ async fn execute_agent_tool(
             std::thread::spawn(move || {
                 sender.send(page_check::check_page(&page, &steps)).ok();
             });
-            match receiver.await {
+            let checked = receiver.await;
+            drop(served);
+            match checked {
                 Ok(Ok(checked)) => {
                     let steps = if checked.steps.is_empty() { "(none)".to_string() } else { checked.steps.join("\n") };
                     let blocked = if checked.blocked.is_empty() {
