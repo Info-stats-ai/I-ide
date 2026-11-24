@@ -3,7 +3,6 @@ mod chunks;
 mod crdt_wire;
 mod file_patch;
 mod mcp_server;
-mod page_check;
 mod team_code;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -12667,7 +12666,9 @@ impl BlueprintPanel {
                                     Label::new(if *review {
                                         "waiting for you to review"
                                     } else {
-                                        "kept your version — yours has edits"
+                                        // Only what is certain: the two copies differ. An
+                                        // older copy can look like one with edits.
+                                        "kept your version — it differs from theirs"
                                     })
                                     .size(LabelSize::XSmall)
                                     .color(Color::Warning),

@@ -1407,6 +1407,9 @@ mod tests {
             // Interactive prompt: always asks the user via prompt_for_decision,
             // so it has no settings-driven permission rules.
             "ask_user",
+            // Opens pages on this machine right away and always asks about any
+            // other site, so it has no settings-driven permission rules.
+            "check_page",
             "diagnostics",
             "find_path",
             "find_references",

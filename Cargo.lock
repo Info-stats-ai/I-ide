@@ -296,6 +296,7 @@ dependencies = [
  "language_models",
  "log",
  "lsp",
+ "page_check",
  "parking_lot",
  "paths",
  "pretty_assertions",
@@ -2391,6 +2392,7 @@ dependencies = [
  "log",
  "markdown",
  "menu",
+ "page_check",
  "paths",
  "project",
  "prompt_store",
@@ -12845,6 +12847,19 @@ dependencies = [
  "ecdsa",
  "elliptic-curve",
  "sha2",
+]
+
+[[package]]
+name = "page_check"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-tungstenite",
+ "base64 0.22.1",
+ "serde_json",
+ "tempfile",
+ "url",
+ "util",
 ]
 
 [[package]]

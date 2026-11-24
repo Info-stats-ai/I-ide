@@ -1,5 +1,6 @@
 mod apply_code_action_tool;
 mod ask_user_tool;
+mod check_page_tool;
 mod context_server_registry;
 mod copy_path_tool;
 mod create_directory_tool;
@@ -74,6 +75,7 @@ where
 
 pub use apply_code_action_tool::*;
 pub use ask_user_tool::*;
+pub use check_page_tool::*;
 pub use context_server_registry::*;
 pub use copy_path_tool::*;
 pub use create_directory_tool::*;
@@ -203,6 +205,7 @@ macro_rules! tools {
 tools! {
     ApplyCodeActionTool,
     AskUserTool,
+    CheckPageTool,
     CopyPathTool,
     CreateDirectoryTool,
     CreateThreadTool,
@@ -285,10 +288,11 @@ mod tests {
     fn fetch_and_terminal_are_forbidden_in_restricted_mode() {
         assert!(!tool_allowed_in_restricted_mode(FetchTool::NAME));
         assert!(!tool_allowed_in_restricted_mode(TerminalTool::NAME));
+        assert!(!tool_allowed_in_restricted_mode(CheckPageTool::NAME));
 
         // Every other built-in tool, and unknown (e.g. MCP) tools, are allowed.
         for name in ALL_TOOL_NAMES {
-            let expected = *name != FetchTool::NAME && *name != TerminalTool::NAME;
+            let expected = *name != FetchTool::NAME && *name != TerminalTool::NAME && *name != CheckPageTool::NAME;
             assert_eq!(
                 tool_allowed_in_restricted_mode(name),
                 expected,
