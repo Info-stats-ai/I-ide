@@ -12721,7 +12721,9 @@ impl BlueprintPanel {
                                             // Auto sharing sends it on to everyone: ask first.
                                             if panel.share_mode == Some(ShareMode::EverySave) {
                                                 panel.confirm_restore = Some(index);
-                                                cx.notify();
+                                                // The card grows: re-measure it, or the new
+                                                // buttons sit outside its clickable area.
+                                                panel.conversation_entry_changed(index, cx);
                                             } else {
                                                 panel.switch_synced_version(index, false, cx);
                                             }
@@ -12747,14 +12749,15 @@ impl BlueprintPanel {
                                                 .on_click(cx.listener(move |panel, _, _window, cx| {
                                                     panel.confirm_restore = None;
                                                     panel.switch_synced_version(index, false, cx);
+                                                    panel.conversation_entry_changed(index, cx);
                                                 })),
                                         )
                                         .child(
                                             Button::new(SharedString::from(format!("blueprint_sync_restore_no_{index}")), "Cancel")
                                                 .label_size(LabelSize::Small)
-                                                .on_click(cx.listener(|panel, _, _window, cx| {
+                                                .on_click(cx.listener(move |panel, _, _window, cx| {
                                                     panel.confirm_restore = None;
-                                                    cx.notify();
+                                                    panel.conversation_entry_changed(index, cx);
                                                 })),
                                         ),
                                 ),
