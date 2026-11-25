@@ -964,7 +964,8 @@ fn switch_work_mode(workspace: &mut Workspace, window: &mut Window, cx: &mut Con
         "I-mode is on. The team panel is open."
     };
     workspace.show_toast(
-        workspace::Toast::new(workspace::notifications::NotificationId::unique::<CollabModeToggled>(), message),
+        // Goes away by itself: it sits over the panel's mode button.
+        workspace::Toast::new(workspace::notifications::NotificationId::unique::<CollabModeToggled>(), message).autohide(),
         cx,
     );
 }
@@ -2115,6 +2116,8 @@ enum ConversationEntry {
     Live(u64),
     // Code this person's AI just wrote: the new file, or what changed.
     CodeChange { path: SharedString, created: bool, markdown: Entity<Markdown> },
+    // A command this person's AI ran, with what it printed.
+    Terminal { command: SharedString, failed: bool, markdown: Entity<Markdown> },
     // A line from I-IDE with a tone of its own (see `NoticeTone`).
     Notice { tone: NoticeTone, text: SharedString },
     Incoming(SharedString),
@@ -2722,6 +2725,7 @@ pub struct BlueprintPanel {
     // The session this window left because the person opened it somewhere
     // else; it offers to bring it back here, and doesn't reconnect by itself.
     moved_session: Option<String>,
+    last_joined_session: Option<String>,
     rejoining: bool,
     // In a session, whether the composer talks to this user's AI (every
     // message is still shared with the team) or only to the team.
@@ -3184,6 +3188,7 @@ impl BlueprintPanel {
                 session_menu_handle: PopoverMenuHandle::default(),
                 reconnect_attempts: 0,
                 moved_session: None,
+                last_joined_session: None,
                 rejoining: false,
                 send_to_ai: false,
                 toast: None,
@@ -3390,6 +3395,25 @@ impl BlueprintPanel {
     }
 
     fn push_conversation(&mut self, entry: ConversationEntry, cx: &mut Context<Self>) {
+        // A person's message while an AI is writing: what the AI wrote so far
+        // stays above it and the AI carries on below, so the message lands at
+        // the bottom where it's seen, in the order things happened.
+        let from_people = match &entry {
+            ConversationEntry::Chat { sender, .. } => sender != AGENT_SENDER_ID && !sender.starts_with("AI ("),
+            ConversationEntry::Incoming(_) => true,
+            _ => false,
+        };
+        if from_people {
+            let splittable: Vec<u64> = self
+                .live_replies
+                .iter()
+                .filter(|(_, reply)| reply.label != "AI (Plan)")
+                .map(|(id, _)| *id)
+                .collect();
+            for id in splittable {
+                self.freeze_live_text(id, cx);
+            }
+        }
         self.append_conversation(entry);
         cx.notify();
     }
@@ -3547,6 +3571,25 @@ impl BlueprintPanel {
         };
         let markdown = self.markdown(redact_secrets(&body).into(), cx);
         self.push_conversation(ConversationEntry::CodeChange { path: path.to_string().into(), created, markdown }, cx);
+    }
+
+    /// Shows a command the AI ran and what it printed, like the Agent
+    /// panel's terminal card: the last lines, where the result usually is.
+    fn show_command_output(&mut self, command: &str, output: &str, failed: bool, cx: &mut Context<Self>) {
+        const MAX_LINES: usize = 30;
+        let lines: Vec<&str> = output.lines().collect();
+        let skipped = lines.len().saturating_sub(MAX_LINES);
+        let mut shown = String::new();
+        if skipped > 0 {
+            shown.push_str(&format!("… {skipped} earlier line{}\n", if skipped == 1 { "" } else { "s" }));
+        }
+        shown.push_str(&lines[skipped..].join("\n"));
+        let body = format!("```\n{}\n```", redact_secrets(shown.trim_end()));
+        let markdown = self.markdown(body.into(), cx);
+        self.push_conversation(
+            ConversationEntry::Terminal { command: command.lines().next().unwrap_or_default().to_string().into(), failed, markdown },
+            cx,
+        );
     }
 
     fn finish_live_reply(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -6141,9 +6184,13 @@ impl BlueprintPanel {
         self.moved_session = None;
 
         self.connection = ConnectionState::Connecting;
-        // A session starts on Team: messages go to people until you pick
-        // your AI in the mode menu.
-        self.set_compose_mode(None, window, cx);
+        // A new session starts on Team: messages go to people until you pick
+        // your AI. Coming back to the same one (from Solo, or after a dropped
+        // connection) keeps whatever the person was using.
+        if self.last_joined_session.as_deref() != Some(session_id.as_str()) {
+            self.set_compose_mode(None, window, cx);
+        }
+        self.last_joined_session = Some(session_id.clone());
         // No separate "Connecting…" line — `create_session`/`join_session`
         // already posted a starting message, and the "Connected to session
         // X." message below lands within moments; a third line in between
@@ -6225,9 +6272,11 @@ impl BlueprintPanel {
             Some(prompt) => (true, prompt.clone()),
             None => ai_request(&text, self.send_to_ai),
         };
-        // A message for this person's own AI is part of their agents' work, so
-        // it reaches the team only when they share that.
-        let keep_private = wants_ai && !self.may_share_agent_work();
+        // A message for this person's own AI stays in their panel, like the
+        // AI's answer: the team sees the work in Team activity, not two
+        // people's AI conversations in its chat. "Share everything" posts both.
+        let keep_private = wants_ai
+            && !(self.may_share_agent_work() && self.sharing_level.allows(StepKind::Result));
         // In a session the server echoes the message back to everyone,
         // including us, so it lands in the feed through that path. Solo or
         // between sessions there's no echo, so it goes in directly.
@@ -7178,17 +7227,28 @@ impl BlueprintPanel {
                                 );
                                 panel.share_agent_step(I_MODE_AGENT, Some(run_id), StepKind::Result, &result.output, path, cx);
                             }
-                            panel.push_local_only(
-                                LocalOnlyEntry::Tool {
-                                    summary: result.summary.clone().into(),
-                                    is_error: result.is_error,
-                                },
-                                cx,
-                            );
+                            // A command that ran gets its terminal card below instead.
+                            if !(tool_use.name.as_ref() == "run_command" && approved) {
+                                panel.push_local_only(
+                                    LocalOnlyEntry::Tool {
+                                        summary: result.summary.clone().into(),
+                                        is_error: result.is_error,
+                                    },
+                                    cx,
+                                );
+                            }
                             if let Some((path, _)) = &result.written_file
                                 && !result.is_error
                             {
                                 panel.show_code_change(tool_use.name.as_ref(), &input, path, cx);
+                            }
+                            if tool_use.name.as_ref() == "run_command" && approved {
+                                panel.show_command_output(
+                                    input["command"].as_str().unwrap_or_default(),
+                                    &result.output,
+                                    result.is_error,
+                                    cx,
+                                );
                             }
                             if let Some((path, content)) = &result.written_file {
                                 panel.point_agent_at(path, None, cx);
@@ -7240,6 +7300,10 @@ impl BlueprintPanel {
             .await;
 
             this.update(cx, |panel, cx| {
+                // What of the reply isn't in the chat yet: earlier stretches
+                // were already placed between its steps (or above a person's
+                // message), so only the rest is added.
+                let unshown = panel.live_replies.get(&live_id).map(|reply| reply.text.clone()).unwrap_or_default();
                 panel.finish_live_reply(live_id, cx);
                 // However the run ended, what it wrote in open editors goes
                 // to disk: the team may already have it, and tests and
@@ -7287,10 +7351,11 @@ impl BlueprintPanel {
                         let shares_reply = panel.may_share_agent_work() && panel.sharing_level.allows(StepKind::Result);
                         // Earlier stretches of this reply are already in the
                         // chat, between its steps; show only the last one.
-                        let shown: String = if mode == ChatMode::Plan || final_answer.trim() == reply.trim() {
+                        let _ = &final_answer;
+                        let shown: String = if mode == ChatMode::Plan {
                             reply.clone()
-                        } else if !final_answer.trim().is_empty() {
-                            redact_secrets(final_answer.trim())
+                        } else if !unshown.trim().is_empty() {
+                            redact_secrets(unshown.trim())
                         } else if reply.contains("maximum number of tool steps") {
                             "(Stopped after the maximum number of tool steps — ask me to continue.)".to_string()
                         } else {
@@ -11089,8 +11154,42 @@ impl BlueprintPanel {
     /// What the team and its agents are doing right now: steps, tasks, other
     /// agents and recent changes. It changes constantly, so it's sent fresh
     /// with each request, after everything that can be cached.
+    /// The Files list in Team activity, for the AIs: what's in conflict,
+    /// waiting for this person's review, or not sent yet. Empty when all is
+    /// in sync.
+    fn files_status_context(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for (path, (holder, with)) in &self.conflicts {
+            let names: Vec<String> = std::iter::once(holder.as_str())
+                .chain(with.as_deref())
+                .map(|user| if self.is_own_sender(user) { "you".to_string() } else { self.display_name(user) })
+                .collect();
+            lines.push(format!("- {path}: conflict, {} changed the same lines", names.join(" and ")));
+        }
+        for (path, status) in sorted_sync_rows(&self.file_sync) {
+            if self.conflicts.contains_key(path) {
+                continue;
+            }
+            let by = status.by.as_deref().map(|user| self.display_name(user)).unwrap_or_else(|| "a teammate".to_string());
+            match status.state {
+                FileSyncState::ToReview => lines.push(format!("- {path}: {by}'s version is waiting for your user's review (not in their copy yet)")),
+                FileSyncState::NotSent => lines.push(format!("- {path}: changed here, not sent to the team yet")),
+                _ => {}
+            }
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+        lines.truncate(15);
+        format!("Files in Team activity that need attention:\n{}", lines.join("\n"))
+    }
+
     fn team_activity(&self) -> String {
         let mut sections = Vec::new();
+        let files = self.files_status_context();
+        if !files.is_empty() {
+            sections.push(sourced(Source::Code, files));
+        }
         if self.brief_on("breaking") {
             let breaking = self.breaking_changes_context();
             if !breaking.is_empty() {
@@ -12910,9 +13009,14 @@ impl BlueprintPanel {
                 if id.is_some() {
                     self.newest_chat_id = self.newest_chat_id.max(id);
                 }
-                if author.is_some_and(|author| self.is_own_sender(&author)) {
+                if author.as_deref().is_some_and(|author| self.is_own_sender(author)) {
                     return;
                 }
+                // A teammate's AI answer says whose AI it is ("Alice's AI").
+                let sender = match author.as_deref() {
+                    Some(author) if sender.starts_with("AI (") => format!("{sender} · {}'s AI", self.display_name(author)),
+                    _ => sender,
+                };
                 self.push_chat_entry(sender, text.into(), cx);
             }
             Ok(BlueprintMessage::AgentCollision {
@@ -13032,6 +13136,42 @@ impl BlueprintPanel {
         let status_line = |icon: IconName, color: Color, text: SharedString| tinted_line(icon, color, Color::Muted, text);
         match entry {
             ConversationEntry::Live(live_id) => self.render_live_reply(*live_id, id.clone(), window, cx),
+            ConversationEntry::Terminal { command, failed, markdown } => {
+                let colors = cx.theme().colors();
+                v_flex()
+                    .id(id.clone())
+                    .mx_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.editor_background)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(colors.border_variant)
+                            .child(Icon::new(IconName::Terminal).size(IconSize::XSmall).color(Color::Muted))
+                            .child(Label::new(command.clone()).size(LabelSize::Small).buffer_font(cx).truncate())
+                            .child(div().flex_1())
+                            .child(
+                                Label::new(if *failed { "failed" } else { "ran" })
+                                    .size(LabelSize::XSmall)
+                                    .color(if *failed { Color::Error } else { Color::Muted }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .max_h(gpui::px(280.))
+                            .overflow_hidden()
+                            .text_xs()
+                            .child(MarkdownElement::new(markdown.clone(), MarkdownStyle::themed(MarkdownFont::Agent, window, cx))),
+                    )
+                    .into_any_element()
+            }
             ConversationEntry::CodeChange { path, created, markdown } => {
                 let colors = cx.theme().colors();
                 let open_path = path.to_string();
@@ -13480,7 +13620,10 @@ impl BlueprintPanel {
             } => {
                 let is_agent = sender == AGENT_SENDER_ID || sender.starts_with("AI (");
                 let is_own_message = self.is_own_sender(sender);
-                let label = self.display_name(sender);
+                let label = match sender.split_once(" · ") {
+                    Some((_, whose)) if is_agent => whose.to_string(),
+                    _ => self.display_name(sender),
+                };
                 // Everyone keeps one color across the panel: their name here,
                 // a bar on their messages, their dot in Team and the editor.
                 let person = (!is_agent).then(|| self.person_color(sender, cx));
