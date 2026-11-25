@@ -9,7 +9,9 @@
 use gpui::{App, Global};
 use std::collections::VecDeque;
 
-const KEEP: usize = 120;
+// Enough for a long conversation's questions and answers to outlast its
+// tool steps, so the I-mode panel's AI can be given the conversation.
+const KEEP: usize = 400;
 
 /// How an entry moves a thread's turn along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

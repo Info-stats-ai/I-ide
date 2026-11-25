@@ -3102,6 +3102,12 @@ impl Window {
         self.platform_window.show_character_palette();
     }
 
+    /// Start the system's voice typing in the focused text field, where the
+    /// platform has it (macOS: Edit > Start Dictation).
+    pub fn start_dictation(&self) {
+        self.platform_window.start_dictation();
+    }
+
     /// The scale factor of the display associated with the window. For example, it could
     /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
     /// be rendered as two pixels on screen.

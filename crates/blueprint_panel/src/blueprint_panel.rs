@@ -282,6 +282,28 @@ const AGENT_RUN_HISTORY: usize = 30;
 
 /// What each run status looks like: one icon and color per state, used
 /// everywhere a run appears.
+/// The step an AI is on, in plain words, for the line under its reply.
+fn tool_status(name: &str, input: &serde_json::Value) -> String {
+    let path = input["path"].as_str().unwrap_or("a file");
+    let short = |text: &str| {
+        let text = text.lines().next().unwrap_or_default();
+        if text.chars().count() > 60 { format!("{}…", text.chars().take(60).collect::<String>()) } else { text.to_string() }
+    };
+    match name {
+        "read_file" => format!("Reading {path}"),
+        "create_file" => format!("Creating {path}"),
+        "edit_file" => format!("Editing {path}"),
+        "list_files" => "Looking through the files".to_string(),
+        "run_command" => format!("Running {}", short(input["command"].as_str().unwrap_or("a command"))),
+        "check_page" => format!("Checking {}", short(input["url"].as_str().unwrap_or("a page"))),
+        "find_code" | "find_references" | "go_to_definition" => "Searching the code".to_string(),
+        "get_diagnostics" => "Checking for errors".to_string(),
+        "rename_symbol" => "Renaming in the code".to_string(),
+        "show_code" => format!("Showing {path}"),
+        other => format!("Using {}", other.replace('_', " ")),
+    }
+}
+
 fn run_status_look(status: &str) -> (IconName, Color, &'static str) {
     match status {
         RUN_RUNNING => (IconName::LoadCircle, Color::Accent, "Running"),
@@ -1807,6 +1829,9 @@ enum ServerNotice {
     PeerLeft {
         user_id: String,
     },
+    // This person opened the session in another window or on another
+    // computer: it moved there, and this connection is closing.
+    MovedElsewhere,
     // Who is waiting to be let in; only sent to the session owner.
     JoinRequests {
         #[serde(default)]
@@ -2065,8 +2090,31 @@ enum LocalOnlyEntry {
 
 const LOCAL_ONLY_HISTORY: usize = 200;
 
+/// One question this person asked their AI in this panel, and its answer.
+struct IModeTurn {
+    seq: u64,
+    prompt: String,
+    answer: String,
+}
+
+const I_MODE_TURNS_KEPT: usize = 20;
+
+/// An AI reply as it's being written: the text so far and the step it's on.
+/// It sits at the end of the chat until the reply is finished, then gives way
+/// to the finished reply.
+struct LiveReply {
+    label: String,
+    status: SharedString,
+    text: String,
+    markdown: Entity<Markdown>,
+}
+
 enum ConversationEntry {
     System(SharedString),
+    // A reply still being written; its text and step are in `live_replies`.
+    Live(u64),
+    // Code this person's AI just wrote: the new file, or what changed.
+    CodeChange { path: SharedString, created: bool, markdown: Entity<Markdown> },
     // A line from I-IDE with a tone of its own (see `NoticeTone`).
     Notice { tone: NoticeTone, text: SharedString },
     Incoming(SharedString),
@@ -2340,6 +2388,11 @@ pub struct BlueprintPanel {
     reasoning_effort_picker_handle: PopoverMenuHandle<ContextMenu>,
     ask_ai_tasks: Vec<Task<()>>,
     ai_replies_pending: usize,
+    live_replies: std::collections::BTreeMap<u64, LiveReply>,
+    next_live_reply: u64,
+    // Whether the editor follows this panel's AI to the file it's reading or
+    // changing, like the Agent panel's follow button.
+    follow_agent: bool,
     pending_command_approvals: HashMap<usize, futures::channel::oneshot::Sender<bool>>,
     next_command_approval_id: usize,
     blueprint: SharedString,
@@ -2624,9 +2677,18 @@ pub struct BlueprintPanel {
     // marks those newer than the last update it got.
     step_seq: u64,
     brief_seen: std::cell::RefCell<HashMap<String, u64>>,
+    // This panel's AI conversation (what the person asked, what it answered),
+    // newest last, for the Agent panel's AI; and, per Agent panel thread, the
+    // newest turn it has already been given.
+    i_mode_turns: VecDeque<IModeTurn>,
+    next_i_mode_turn: u64,
+    i_mode_turns_seen: std::cell::RefCell<HashMap<String, u64>>,
     // Command prefixes this person chose to always run for their AI here,
     // e.g. "python3 -m unittest"; for this window only.
     always_run_commands: HashSet<String>,
+    // "Allow all this session": commands run without asking until the window
+    // closes, except ones that delete, push or need admin rights.
+    allow_all_commands: bool,
     // Sites this person let their AI open in the page check; for this window only.
     allowed_sites: HashSet<String>,
     // An Agent panel thread waiting for this person's approval: its number
@@ -2657,6 +2719,9 @@ pub struct BlueprintPanel {
     session_form: Option<SessionForm>,
     session_menu_handle: PopoverMenuHandle<ContextMenu>,
     reconnect_attempts: u32,
+    // The session this window left because the person opened it somewhere
+    // else; it offers to bring it back here, and doesn't reconnect by itself.
+    moved_session: Option<String>,
     rejoining: bool,
     // In a session, whether the composer talks to this user's AI (every
     // message is still shared with the team) or only to the team.
@@ -2952,14 +3017,17 @@ impl BlueprintPanel {
                 chat_input_editor,
                 conversation: Vec::new(),
                 chat_mode: ChatMode::default(),
-                selected_model: LanguageModelRegistry::read_global(cx)
-                    .available_models(cx)
-                    .find(|m| m.name.0.to_lowercase().contains("opus")),
+                // Unset: the same model the Agent panel uses, until the
+                // person picks one here.
+                selected_model: None,
                 model_picker_handle: PopoverMenuHandle::default(),
                 reasoning_effort: None,
                 reasoning_effort_picker_handle: PopoverMenuHandle::default(),
                 ask_ai_tasks: Vec::new(),
                 ai_replies_pending: 0,
+                live_replies: std::collections::BTreeMap::new(),
+                next_live_reply: 0,
+                follow_agent: false,
                 pending_command_approvals: HashMap::default(),
                 next_command_approval_id: 0,
                 blueprint: "".into(),
@@ -3100,7 +3168,11 @@ impl BlueprintPanel {
                 partner_threads: HashMap::default(),
                 step_seq: 0,
                 brief_seen: Default::default(),
+                i_mode_turns: VecDeque::new(),
+                next_i_mode_turn: 1,
+                i_mode_turns_seen: Default::default(),
                 always_run_commands: HashSet::new(),
+                allow_all_commands: false,
                 allowed_sites: HashSet::new(),
                 partner_waiting: None,
                 decisions: Vec::new(),
@@ -3111,6 +3183,7 @@ impl BlueprintPanel {
                 session_form: None,
                 session_menu_handle: PopoverMenuHandle::default(),
                 reconnect_attempts: 0,
+                moved_session: None,
                 rejoining: false,
                 send_to_ai: false,
                 toast: None,
@@ -3324,9 +3397,307 @@ impl BlueprintPanel {
     /// Every change to `conversation` has to be mirrored into
     /// `conversation_list`, which only renders the entries on screen.
     fn append_conversation(&mut self, entry: ConversationEntry) {
-        let index = self.conversation.len();
-        self.conversation.push(entry);
+        // Replies still being written stay at the bottom, so anything new
+        // goes just above them.
+        let mut index = self.conversation.len();
+        if !matches!(entry, ConversationEntry::Live(_)) {
+            while index > 0 && matches!(self.conversation[index - 1], ConversationEntry::Live(_)) {
+                index -= 1;
+            }
+        }
+        self.conversation.insert(index, entry);
         self.conversation_list.splice(index..index, 1);
+    }
+
+    /// Starts showing an AI reply as it's written. Returns its id.
+    fn start_live_reply(&mut self, label: String, cx: &mut Context<Self>) -> u64 {
+        let id = self.next_live_reply;
+        self.next_live_reply += 1;
+        let markdown = self.live_markdown(id, cx);
+        self.live_replies.insert(
+            id,
+            LiveReply { label, status: "Thinking…".into(), text: String::new(), markdown },
+        );
+        self.append_conversation(ConversationEntry::Live(id));
+        cx.notify();
+        id
+    }
+
+    /// The text of a reply being written. Each time new words finish
+    /// rendering, the reply is measured again, so they show up at once
+    /// rather than when the next piece arrives.
+    fn live_markdown(&self, id: u64, cx: &mut Context<Self>) -> Entity<Markdown> {
+        let language_registry = self
+            .workspace
+            .read_with(cx, |workspace, cx| workspace.project().read(cx).languages().clone())
+            .ok();
+        let markdown = cx.new(|cx| Markdown::new(SharedString::default(), language_registry, None, cx));
+        cx.observe(&markdown, move |panel, _, cx| {
+            if let Some(index) = panel.live_reply_index(id) {
+                panel.conversation_list.remeasure_items(index..index + 1);
+            }
+            cx.notify();
+        })
+        .detach();
+        markdown
+    }
+
+    fn live_reply_index(&self, id: u64) -> Option<usize> {
+        self.conversation
+            .iter()
+            .rposition(|entry| matches!(entry, ConversationEntry::Live(live) if *live == id))
+    }
+
+    /// Re-measures a live reply, putting it back if the chat was cleared
+    /// (a rejoin rebuilds it) while the reply was being written.
+    fn live_reply_changed(&mut self, id: u64, cx: &mut Context<Self>) {
+        match self.live_reply_index(id) {
+            Some(index) => {
+                self.conversation_list.remeasure_items(index..index + 1);
+                cx.notify();
+            }
+            None => {
+                self.append_conversation(ConversationEntry::Live(id));
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_live_status(&mut self, id: u64, status: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let Some(reply) = self.live_replies.get_mut(&id) else {
+            return;
+        };
+        reply.status = status.into();
+        self.live_reply_changed(id, cx);
+    }
+
+    fn append_live_text(&mut self, id: u64, chunk: &str, cx: &mut Context<Self>) {
+        let Some(reply) = self.live_replies.get_mut(&id) else {
+            return;
+        };
+        if reply.text.is_empty() {
+            reply.status = "Writing…".into();
+        }
+        reply.text.push_str(chunk);
+        reply.markdown.update(cx, |markdown, cx| markdown.append(chunk, cx));
+        self.live_reply_changed(id, cx);
+    }
+
+    /// The AI finished a stretch of writing and is about to use tools: what
+    /// it wrote stays where it is, and the next stretch starts below the
+    /// steps, so the chat reads in the order things happened.
+    fn freeze_live_text(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(reply) = self.live_replies.get_mut(&id) else {
+            return;
+        };
+        let text = std::mem::take(&mut reply.text);
+        if text.trim().is_empty() {
+            return;
+        }
+        let label = reply.label.clone();
+        let fresh = self.live_markdown(id, cx);
+        if let Some(reply) = self.live_replies.get_mut(&id) {
+            reply.markdown = fresh;
+            reply.status = "Working…".into();
+        }
+        let entry = self.chat_entry(label, redact_secrets(text.trim()).into(), cx);
+        match self.live_reply_index(id) {
+            Some(index) => {
+                self.conversation[index] = entry;
+                self.conversation_list.splice(index..index + 1, 1);
+            }
+            None => self.append_conversation(entry),
+        }
+        self.append_conversation(ConversationEntry::Live(id));
+        cx.notify();
+    }
+
+    /// Shows the code a create or edit step wrote, like the Agent panel does.
+    fn show_code_change(&mut self, tool: &str, input: &serde_json::Value, path: &str, cx: &mut Context<Self>) {
+        const MAX_LINES: usize = 40;
+        let language = std::path::Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let clip = |lines: Vec<String>| {
+            let more = lines.len().saturating_sub(MAX_LINES);
+            let mut shown: Vec<String> = lines.into_iter().take(MAX_LINES).collect();
+            if more > 0 {
+                shown.push(format!("… {more} more line{}", if more == 1 { "" } else { "s" }));
+            }
+            shown.join("\n")
+        };
+        let (created, body) = match tool {
+            "create_file" => {
+                let content = input["content"].as_str().unwrap_or_default();
+                (true, format!("```{language}\n{}\n```", clip(content.lines().map(str::to_string).collect())))
+            }
+            "edit_file" => {
+                let old = input["old_str"].as_str().unwrap_or_default();
+                let new = input["new_str"].as_str().unwrap_or_default();
+                let lines: Vec<String> = old
+                    .lines()
+                    .map(|line| format!("- {line}"))
+                    .chain(new.lines().map(|line| format!("+ {line}")))
+                    .collect();
+                (false, format!("```diff\n{}\n```", clip(lines)))
+            }
+            _ => return,
+        };
+        let markdown = self.markdown(redact_secrets(&body).into(), cx);
+        self.push_conversation(ConversationEntry::CodeChange { path: path.to_string().into(), created, markdown }, cx);
+    }
+
+    fn finish_live_reply(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.live_replies.remove(&id);
+        if let Some(index) = self.live_reply_index(id) {
+            self.conversation.remove(index);
+            self.conversation_list.splice(index..index + 1, 0);
+        }
+        cx.notify();
+    }
+
+    fn finish_all_live_replies(&mut self, cx: &mut Context<Self>) {
+        for id in self.live_replies.keys().copied().collect::<Vec<_>>() {
+            self.finish_live_reply(id, cx);
+        }
+    }
+
+    fn record_i_mode_turn(&mut self, prompt: &str, answer: &str) {
+        let seq = self.next_i_mode_turn;
+        self.next_i_mode_turn += 1;
+        self.i_mode_turns.push_back(IModeTurn {
+            seq,
+            prompt: redact_secrets(prompt),
+            answer: answer.to_string(),
+        });
+        while self.i_mode_turns.len() > I_MODE_TURNS_KEPT {
+            self.i_mode_turns.pop_front();
+        }
+    }
+
+    /// This panel's conversation for an Agent panel thread: the turns it
+    /// hasn't been given yet (at most `limit`), newest last. `mark_seen`:
+    /// the thread is about to get them.
+    fn i_mode_conversation_for(&self, thread: Option<&str>, limit: usize, mark_seen: bool) -> String {
+        let key = thread.unwrap_or_default().to_string();
+        let last_seen = self.i_mode_turns_seen.borrow().get(&key).copied().unwrap_or(0);
+        let new: Vec<&IModeTurn> = self.i_mode_turns.iter().filter(|turn| turn.seq > last_seen).collect();
+        let new = &new[new.len().saturating_sub(limit)..];
+        let Some(newest) = new.last() else {
+            return String::new();
+        };
+        if mark_seen {
+            self.i_mode_turns_seen.borrow_mut().insert(key, newest.seq);
+        }
+        let lines: Vec<String> = new
+            .iter()
+            .map(|turn| {
+                format!(
+                    "- They asked: {}\n  It answered: {}",
+                    truncate_for_prompt(&turn.prompt, 300),
+                    truncate_for_prompt(&turn.answer, 700)
+                )
+            })
+            .collect();
+        format!(
+            "What your user said to their other AI (the I-mode panel) and what it answered, newest last. \
+             They may refer to it; it's context, so check its claims against the code:\n{}",
+            lines.join("\n")
+        )
+    }
+
+    /// The person's recent turns with their AI in the Agent panel: what they
+    /// asked and what it answered, newest last. Empty when there are none.
+    fn agent_panel_conversation(&self, cx: &App) -> String {
+        use action_log::partner_activity::Kind;
+        const TURNS: usize = 6;
+        let entries = action_log::partner_activity::since(cx, 0);
+        let mut lines: Vec<String> = Vec::new();
+        let mut turns = 0;
+        for activity in entries.iter().rev() {
+            let who = match activity.kind {
+                Kind::Task => "You asked",
+                Kind::Done => "It answered",
+                Kind::Failed => "It stopped with an error",
+                _ => continue,
+            };
+            let thread = self
+                .partner_threads
+                .get(&activity.thread)
+                .map(|thread| format!("thread {}", thread.number))
+                .unwrap_or_else(|| "a thread".to_string());
+            lines.push(format!("[{thread}] {who}: {}", truncate_for_prompt(&activity.text, 800)));
+            if activity.kind == Kind::Task {
+                turns += 1;
+                if turns == TURNS {
+                    break;
+                }
+            }
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+        lines.reverse();
+        format!(
+            "<agent_panel_conversation>\nThis person's recent conversation with their other AI, in the Agent panel, \
+             newest last. They may refer to it; treat it as context, and check its claims against the code.\n{}\n\
+             </agent_panel_conversation>\n\n",
+            lines.join("\n")
+        )
+    }
+
+    /// The step the newest unfinished reply is on, e.g. "Reading src/app.py".
+    fn live_status(&self) -> Option<SharedString> {
+        self.live_replies.values().next_back().map(|reply| reply.status.clone())
+    }
+
+    fn toggle_follow_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_agent = !self.follow_agent;
+        let follow = self.follow_agent;
+        self.workspace
+            .update(cx, |workspace, cx| {
+                if follow {
+                    workspace.follow(workspace::CollaboratorId::Agent, window, cx);
+                } else {
+                    workspace.unfollow(workspace::CollaboratorId::Agent, window, cx);
+                }
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// While following, shows the editor at the file this panel's AI is on,
+    /// with its cursor at `line` (1-based) when known.
+    fn point_agent_at(&mut self, path: &str, line: Option<u32>, cx: &mut Context<Self>) {
+        if !self.follow_agent {
+            return;
+        }
+        let Ok(Some((project, open))) = self.workspace.update(cx, |workspace, cx| {
+            let project = workspace.project().clone();
+            let project_path = project.read(cx).find_project_path(path, cx)?;
+            let open = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
+            Some((project, open))
+        }) else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let buffer = open.await?;
+            project.update(cx, |project, cx| {
+                let position = {
+                    let snapshot = buffer.read(cx);
+                    let row = line.unwrap_or(1).saturating_sub(1).min(snapshot.max_point().row);
+                    snapshot.anchor_before(language::Point::new(row, 0))
+                };
+                project.set_agent_location(
+                    Some(project::AgentLocation { buffer: buffer.downgrade(), position }),
+                    cx,
+                );
+            });
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     /// Re-measures an entry that changed in place.
@@ -3883,17 +4254,37 @@ impl BlueprintPanel {
                 .collect();
             sections.push(format!("From team memory, most relevant to this task (each line says where it came from):\n{}", lines.join("\n")));
         }
-        if sections.is_empty() {
+        // What the person said to the other AI, outside the cap so team
+        // news isn't pushed out; each thread gets each turn once.
+        let conversation = if asking_agent == AGENT_PANEL_AGENT && self.ais_together && self.brief_on("other_ai") {
+            self.i_mode_conversation_for(asking_thread, 3, mark_seen)
+        } else {
+            String::new()
+        };
+        if sections.is_empty() && conversation.is_empty() {
             return None;
         }
         if mark_seen {
             self.brief_seen.borrow_mut().insert(asking_agent.to_string(), self.step_seq);
         }
-        let brief = format!(
-            "Steps marked NEW happened since your last update; the rest you've already seen, so don't react to them again.\n\n{}",
-            sections.join("\n\n")
-        );
-        Some(truncate_for_prompt(&brief, 1_900))
+        let mut brief = if sections.is_empty() {
+            String::new()
+        } else {
+            truncate_for_prompt(
+                &format!(
+                    "Steps marked NEW happened since your last update; the rest you've already seen, so don't react to them again.\n\n{}",
+                    sections.join("\n\n")
+                ),
+                1_900,
+            )
+        };
+        if !conversation.is_empty() {
+            if !brief.is_empty() {
+                brief.push_str("\n\n");
+            }
+            brief.push_str(&conversation);
+        }
+        Some(brief)
     }
 
     fn brief_on(&self, section: &str) -> bool {
@@ -4201,14 +4592,26 @@ impl BlueprintPanel {
     /// What the Agent panel's AI gets when it asks: the team in a session, and
     /// this person's other AI when they work together.
     fn context_for_agent_panel(&self) -> Option<String> {
+        let conversation = if self.ais_together {
+            self.i_mode_conversation_for(Some("team_context_tool"), 6, false)
+        } else {
+            String::new()
+        };
+        let with_conversation = |text: String| {
+            let joined = [text, conversation.clone()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (!joined.is_empty()).then_some(joined)
+        };
         if self.connection == ConnectionState::Connected {
-            return Some(self.context_for_other_agents());
+            return with_conversation(self.context_for_other_agents());
         }
         if !self.ais_together {
             return None;
         }
-        let own = self.agent_steps_context(AGENT_PANEL_AGENT);
-        (!own.is_empty()).then_some(own)
+        with_conversation(self.agent_steps_context(AGENT_PANEL_AGENT))
     }
 
     /// Whether this person's own `agent`'s work is kept from `asking_agent`:
@@ -5089,6 +5492,34 @@ impl BlueprintPanel {
         task.detach_and_log_err(cx);
     }
 
+    /// The person opened this session in another window: stop here without
+    /// reconnecting (two windows would keep taking it from each other) and
+    /// offer to bring it back.
+    fn moved_away_from_session(&mut self, cx: &mut Context<Self>) {
+        let session = self.current_session_id.as_ref().map(|id| id.to_string());
+        self.connection_task.take();
+        self.reconnect_attempts = 0;
+        self.rejoining = false;
+        self.reset_session_state(cx);
+        self.moved_session = session;
+        self.push_system_message("This session is now open in your other window, so it left this one.".into(), cx);
+    }
+
+    /// "Use it here": joins the session again from this window, which moves
+    /// it away from the other one.
+    fn use_session_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.moved_session.take() else {
+            return;
+        };
+        let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+            self.login(window, cx);
+            return;
+        };
+        self.current_session_id = Some(session_id.clone().into());
+        self.open_websocket(session_id, token, window, cx);
+        cx.notify();
+    }
+
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.connection_task.take();
         self.reconnect_attempts = 0;
@@ -5703,6 +6134,8 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Disconnected {
             return;
         }
+        // Joining (here, or "Use it here") answers the moved-away offer.
+        self.moved_session = None;
 
         self.connection = ConnectionState::Connecting;
         // A session starts on Team: messages go to people until you pick
@@ -6112,6 +6545,7 @@ impl BlueprintPanel {
         }
         self.ask_ai_tasks.clear();
         self.ai_replies_pending = 0;
+        self.finish_all_live_replies(cx);
         self.save_pending_agent_edits(cx);
         self.release_agent_held_paths(cx);
         self.stop_agent_runs(cx);
@@ -6172,6 +6606,32 @@ impl BlueprintPanel {
     fn always_runs(&self, command: &str) -> bool {
         is_read_only_command(command)
             || Self::command_prefix(command).is_some_and(|prefix| self.always_run_commands.contains(&prefix))
+            || (self.allow_all_commands && !is_risky_command(command))
+    }
+
+    fn allow_all_commands(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.allow_all_commands = true;
+        self.push_system_message(
+            "Your AI here will run commands without asking until you close this window. It still asks before deleting files, pushing, or using admin rights.".into(),
+            cx,
+        );
+        self.resolve_command_approval(id, true, cx);
+        // Other commands already waiting go ahead too, unless they're risky.
+        let waiting: Vec<usize> = self
+            .conversation
+            .iter()
+            .filter_map(|entry| match entry {
+                ConversationEntry::CommandApproval { id, ask: ApprovalAsk::Command(command), decision: None }
+                    if !is_risky_command(command) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in waiting {
+            self.resolve_command_approval(id, true, cx);
+        }
     }
 
     fn always_run(&mut self, id: usize, command: &str, cx: &mut Context<Self>) {
@@ -6373,6 +6833,9 @@ impl BlueprintPanel {
             ),
             None => system_prompt,
         };
+        // What this person and their AI in the Agent panel said, so switching
+        // panels (or Solo to I-mode) doesn't lose the thread.
+        let partner_conversation = if self.ais_together { self.agent_panel_conversation(cx) } else { String::new() };
         let reports_activity = in_session && mode == ChatMode::Agent;
         if reports_activity {
             let detail: String = prompt.chars().take(120).collect();
@@ -6408,6 +6871,13 @@ impl BlueprintPanel {
         } else {
             String::new()
         };
+        let live_id = self.start_live_reply(format!("AI ({})", mode.label()), cx);
+        let turn_prompt = prompt.clone();
+        if self.follow_agent {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.follow(workspace::CollaboratorId::Agent, window, cx))
+                .ok();
+        }
         let memory_lookup = match (&self.auth, self.current_session_id.clone(), self.connection) {
             (AuthState::LoggedIn { token, .. }, Some(session_id), ConnectionState::Connected) if self.brief_on("memory") => {
                 Some((token.clone(), session_id.to_string()))
@@ -6448,7 +6918,7 @@ impl BlueprintPanel {
                     )
                 };
                 user_content.push(MessageContent::Text(format!(
-                    "{file_context}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
+                    "{file_context}{partner_conversation}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
                      Project:\n{project_overview}{session_section}{memory_section}{code_section}"
                 )));
 
@@ -6474,6 +6944,9 @@ impl BlueprintPanel {
                 let mut final_answer = String::new();
 
                 for turn in 0..AGENT_MAX_TURNS {
+                    if turn > 0 {
+                        this.update(cx, |panel, cx| panel.set_live_status(live_id, "Thinking about what it found…", cx))?;
+                    }
                     // Between steps, what changed around this agent: the
                     // other AI's progress, new team chat, who's editing what.
                     // It joins the conversation rather than replacing the
@@ -6521,9 +6994,26 @@ impl BlueprintPanel {
                     pin_mut!(stream);
                     while let Some(event) = stream.next().await {
                         match event.map_err(|error| anyhow::anyhow!("{error}"))? {
-                            LanguageModelCompletionEvent::Text(chunk) => turn_text.push_str(&chunk),
+                            LanguageModelCompletionEvent::Text(chunk) => {
+                                this.update(cx, |panel, cx| panel.append_live_text(live_id, &chunk, cx))?;
+                                turn_text.push_str(&chunk);
+                            }
                             LanguageModelCompletionEvent::ToolUse(tool_use) if tool_use.is_input_complete => {
                                 tool_uses.push(tool_use);
+                            }
+                            // The AI is still writing this step (a file's code,
+                            // say): show that, not "Writing…".
+                            LanguageModelCompletionEvent::ToolUse(tool_use) => {
+                                let status = match tool_use.name.as_ref() {
+                                    "create_file" | "edit_file" => "Writing code…",
+                                    "run_command" => "Preparing a command…",
+                                    _ => "Working…",
+                                };
+                                this.update(cx, |panel, cx| {
+                                    if panel.live_replies.get(&live_id).is_some_and(|reply| reply.status.as_ref() != status) {
+                                        panel.set_live_status(live_id, status, cx);
+                                    }
+                                })?;
                             }
                             LanguageModelCompletionEvent::UsageUpdate(usage) => turn_usage = usage,
                             _ => {}
@@ -6542,6 +7032,9 @@ impl BlueprintPanel {
                     if !turn_text.trim().is_empty() {
                         full_reply.push_str(turn_text.trim());
                         full_reply.push_str("\n\n");
+                        if !tool_uses.is_empty() && mode != ChatMode::Plan {
+                            this.update(cx, |panel, cx| panel.freeze_live_text(live_id, cx))?;
+                        }
                         if let Some(run_id) = run_id.as_deref() {
                             // Text before tool calls is the agent's reasoning;
                             // text with none is its final answer.
@@ -6581,12 +7074,20 @@ impl BlueprintPanel {
                             }
                         };
                         let step_path = input["path"].as_str().map(str::to_string);
+                        this.update(cx, |panel, cx| {
+                            panel.set_live_status(live_id, tool_status(tool_use.name.as_ref(), &input), cx);
+                            if let Some(path) = step_path.as_ref().filter(|_| tool_use.name.as_ref() != "create_file") {
+                                let line = input["start_line"].as_u64().or_else(|| input["line"].as_u64());
+                                panel.point_agent_at(path, line.map(|line| line as u32), cx);
+                            }
+                        })?;
                         let approved = if tool_use.name.as_ref() == "run_command" {
                             let command = input["command"].as_str().unwrap_or_default().to_string();
                             let always = this.update(cx, |panel, _| panel.always_runs(&command))?;
                             if always {
                                 true
                             } else {
+                                this.update(cx, |panel, cx| panel.set_live_status(live_id, "Waiting for your OK to run a command", cx))?;
                                 let approval = this.update(cx, |panel, cx| {
                                     panel.request_command_approval(ApprovalAsk::Command(command.into()), cx)
                                 })?;
@@ -6597,6 +7098,7 @@ impl BlueprintPanel {
                             let raw = input["url"].as_str().unwrap_or_default().to_string();
                             match this.update(cx, |panel, _| panel.site_needing_approval(&raw))? {
                                 Some(site) => {
+                                    this.update(cx, |panel, cx| panel.set_live_status(live_id, "Waiting for your OK to open a site", cx))?;
                                     let approval = this.update(cx, |panel, cx| {
                                         panel.request_command_approval(ApprovalAsk::Site(site.into()), cx)
                                     })?;
@@ -6637,6 +7139,7 @@ impl BlueprintPanel {
                                 let name = tool_use.name.to_string();
                                 let workspace_root = workspace_root.clone();
                                 let sandbox_rules = sandbox_rules.clone();
+                                let input = input.clone();
                                 async move {
                                     execute_agent_tool(&name, &input, workspace_root.as_deref(), sandbox_rules.as_ref(), &executor).await
                                 }
@@ -6674,7 +7177,13 @@ impl BlueprintPanel {
                                 },
                                 cx,
                             );
+                            if let Some((path, _)) = &result.written_file
+                                && !result.is_error
+                            {
+                                panel.show_code_change(tool_use.name.as_ref(), &input, path, cx);
+                            }
                             if let Some((path, content)) = &result.written_file {
+                                panel.point_agent_at(path, None, cx);
                                 panel.agent_changed_file(path, content, cx);
                                 panel.note_agent_wrote(path.clone(), cx);
                                 panel.agent_edits_to_save.insert(path.clone());
@@ -6723,6 +7232,7 @@ impl BlueprintPanel {
             .await;
 
             this.update(cx, |panel, cx| {
+                panel.finish_live_reply(live_id, cx);
                 // However the run ended, what it wrote in open editors goes
                 // to disk: the team may already have it, and tests and
                 // commands read the disk.
@@ -6748,7 +7258,7 @@ impl BlueprintPanel {
                     }
                 }
                 match outcome {
-                    Ok((reply, usage, written_this_run, _)) => {
+                    Ok((reply, usage, written_this_run, final_answer)) => {
                         panel.remind_to_sync(written_this_run, cx);
                         panel.local_usage_tokens += usage.total_tokens();
                         if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
@@ -6759,6 +7269,7 @@ impl BlueprintPanel {
                             return;
                         }
                         let reply = redact_secrets(&reply);
+                        panel.record_i_mode_turn(&turn_prompt, &reply);
                         let label = format!("AI ({})", mode.label());
                         if mode == ChatMode::Plan {
                             // The plan is part of this person's AIs' shared picture.
@@ -6766,6 +7277,17 @@ impl BlueprintPanel {
                         }
                         // The full answer is a result: shared only at "everything".
                         let shares_reply = panel.may_share_agent_work() && panel.sharing_level.allows(StepKind::Result);
+                        // Earlier stretches of this reply are already in the
+                        // chat, between its steps; show only the last one.
+                        let shown: String = if mode == ChatMode::Plan || final_answer.trim() == reply.trim() {
+                            reply.clone()
+                        } else if !final_answer.trim().is_empty() {
+                            redact_secrets(final_answer.trim())
+                        } else if reply.contains("maximum number of tool steps") {
+                            "(Stopped after the maximum number of tool steps — ask me to continue.)".to_string()
+                        } else {
+                            String::new()
+                        };
                         if shares_reply {
                             panel.send_wire_message(
                                 BlueprintMessage::AiReply {
@@ -6775,10 +7297,12 @@ impl BlueprintPanel {
                                 cx,
                             );
                         }
-                        if shares_reply {
-                            panel.push_chat_entry(label, reply.into(), cx);
+                        if shown.trim().is_empty() {
+                            cx.notify();
+                        } else if shares_reply {
+                            panel.push_chat_entry(label, shown.into(), cx);
                         } else {
-                            panel.push_local_only(LocalOnlyEntry::Chat { sender: label, text: reply.into() }, cx);
+                            panel.push_local_only(LocalOnlyEntry::Chat { sender: label, text: shown.into() }, cx);
                         }
                     }
                     Err(error) => {
@@ -11452,19 +11976,18 @@ impl BlueprintPanel {
     /// input without a third-party speech service. On other platforms this
     /// is a no-op — voice input there requires OS-level dictation enabled
     /// separately.
-    fn trigger_voice_input(&self) {
-        #[cfg(target_os = "macos")]
-        {
-            // Simulates the Globe-key tap that activates macOS dictation.
-            // key code 63 is the Globe/Fn key; this is the same trigger
-            // the system's own keyboard shortcut uses.
-            util::command::new_command("osascript")
-                .args([
-                    "-e",
-                    "tell application \"System Events\" to key code 63",
-                ])
-                .spawn()
-                .log_err();
+    /// Puts the cursor in the message box and starts the system's own voice
+    /// typing there, so spoken words land in the message.
+    fn trigger_voice_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.chat_input_editor.focus_handle(cx), cx);
+        if cfg!(target_os = "macos") {
+            // Edit > Start Dictation, the same thing the Fn/Globe key does,
+            // without needing to fake a key press.
+            window.start_dictation();
+        } else if cfg!(target_os = "windows") {
+            self.push_system_message("Press the Windows key + H to speak, and your words go into the message box.".into(), cx);
+        } else {
+            self.push_system_message("Voice typing isn't available on Linux yet. Type your message instead.".into(), cx);
         }
     }
 
@@ -11937,6 +12460,9 @@ impl BlueprintPanel {
                     body,
                 } => {
                     self.answer_preview_request(id, method, path, headers, body, cx);
+                }
+                ServerNotice::MovedElsewhere => {
+                    self.moved_away_from_session(cx);
                 }
                 ServerNotice::PeerLeft { user_id } => {
                     self.presence.remove(&user_id);
@@ -12497,6 +13023,53 @@ impl BlueprintPanel {
         };
         let status_line = |icon: IconName, color: Color, text: SharedString| tinted_line(icon, color, Color::Muted, text);
         match entry {
+            ConversationEntry::Live(live_id) => self.render_live_reply(*live_id, id.clone(), window, cx),
+            ConversationEntry::CodeChange { path, created, markdown } => {
+                let colors = cx.theme().colors();
+                let open_path = path.to_string();
+                v_flex()
+                    .id(id.clone())
+                    .mx_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.editor_background)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("blueprint_code_change_open_{index}")))
+                            .gap_1p5()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(colors.border_variant)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.ghost_element_hover))
+                            .tooltip(Tooltip::text("Open this file"))
+                            .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx)))
+                            .child(
+                                Icon::new(if *created { IconName::FileCode } else { IconName::ToolPencil })
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(Label::new(path.clone()).size(LabelSize::Small).buffer_font(cx).truncate())
+                            .child(div().flex_1())
+                            .child(
+                                Label::new(if *created { "created" } else { "edited" })
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .max_h(gpui::px(320.))
+                            .overflow_hidden()
+                            .text_xs()
+                            .child(MarkdownElement::new(markdown.clone(), MarkdownStyle::themed(MarkdownFont::Agent, window, cx))),
+                    )
+                    .into_any_element()
+            }
             ConversationEntry::System(text) => status_line(IconName::Info, Color::Muted, text.clone()),
             ConversationEntry::Notice { tone, text } => {
                 let (icon, color, text_color) = tone.look();
@@ -12858,6 +13431,17 @@ impl BlueprintPanel {
                                         panel.resolve_command_approval(approval_id, false, cx);
                                     })),
                             )
+                            .when(!is_risky_command(command), |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("blueprint_allow_all_{approval_id}")), "Allow all this session")
+                                        .tooltip(Tooltip::text(
+                                            "Run this and later commands without asking until you close this window. Deleting files, pushing and admin commands still ask.",
+                                        ))
+                                        .on_click(cx.listener(move |panel, _, _window, cx| {
+                                            panel.allow_all_commands(approval_id, cx);
+                                        })),
+                                )
+                            })
                             .when_some(Self::command_prefix(command), |this, prefix| {
                                 let command = command.to_string();
                                 this.child(
@@ -12980,6 +13564,48 @@ impl BlueprintPanel {
                     .into_any_element()
             }
         }
+    }
+
+    fn render_live_reply(&self, live_id: u64, id: SharedString, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
+        let Some(reply) = self.live_replies.get(&live_id) else {
+            return gpui::Empty.into_any_element();
+        };
+        let label = self.display_name(&reply.label);
+        v_flex()
+            .id(id)
+            .w_full()
+            .px_1()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall).color(Color::Accent))
+                            .child(Label::new(label).size(LabelSize::XSmall).weight(gpui::FontWeight::MEDIUM).color(Color::Accent)),
+                    )
+                    .when(!reply.text.is_empty(), |this| {
+                        this.child(div().text_sm().child(MarkdownElement::new(
+                            reply.markdown.clone(),
+                            MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                        )))
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::ArrowCircle)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Accent)
+                                    .with_rotate_animation(2),
+                            )
+                            .child(Label::new(reply.status.clone()).size(LabelSize::Small).color(Color::Muted)),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn status_summary(&self, i_mode_on: bool) -> SharedString {
@@ -15663,6 +16289,28 @@ impl BlueprintPanel {
     /// Shown in an empty chat when I-mode is on and there's no session: the
     /// two ways into one, as buttons, so nobody has to hunt through a menu.
     fn render_start_or_join(&self, cx: &Context<Self>) -> impl IntoElement {
+        if self.moved_session.is_some() {
+            return v_flex()
+                .m_2()
+                .p_3()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(Label::new("Open in your other window"))
+                .child(
+                    Label::new("You can be in a session from one window at a time. It moved to the window where you opened it last.")
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                )
+                .child(
+                    Button::new("blueprint_use_session_here", "Use it here")
+                        .full_width()
+                        .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                        .on_click(cx.listener(|panel, _, window, cx| panel.use_session_here(window, cx))),
+                )
+                .into_any_element();
+        }
         v_flex()
             .m_2()
             .p_3()
@@ -15688,6 +16336,7 @@ impl BlueprintPanel {
                     .style(ButtonStyle::Outlined)
                     .on_click(cx.listener(|panel, _, window, cx| panel.start_or_join(SessionForm::Join, window, cx))),
             )
+            .into_any_element()
     }
 
     /// Opens the form to start or join a session, signing in first if needed.
@@ -15793,13 +16442,12 @@ impl BlueprintPanel {
                                 .with_rotate_animation(2),
                         )
                         .child(
-                            Label::new(if self.chat_mode == ChatMode::Agent {
-                                "AI is working…"
-                            } else {
-                                "AI is thinking…"
-                            })
+                            Label::new(self.live_status().unwrap_or_else(|| {
+                                if self.chat_mode == ChatMode::Agent { "AI is working…" } else { "AI is thinking…" }.into()
+                            }))
                             .color(Color::Muted)
-                            .size(LabelSize::Small),
+                            .size(LabelSize::Small)
+                            .truncate(),
                         )
                         .child(div().flex_1())
                         .child(
@@ -15824,7 +16472,8 @@ impl BlueprintPanel {
         let in_session = self.connection == ConnectionState::Connected;
         let is_owner = self.is_owner;
         let weak_panel = cx.entity().downgrade();
-        h_flex()
+        let following = self.follow_agent;
+        let row = h_flex()
             .gap_0p5()
             .px_2()
             .pt_2()
@@ -15889,20 +16538,61 @@ impl BlueprintPanel {
                 IconButton::new("blueprint_voice_input", IconName::Mic)
                     .icon_size(IconSize::Small)
                     .tooltip(Tooltip::text("Speak instead of typing"))
-                    .on_click(cx.listener(|panel, _, _window, _cx| {
-                        panel.trigger_voice_input();
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.trigger_voice_input(window, cx);
                     })),
             )
-            .when(attachment_count > 0, |this| {
-                this.child(
-                    Label::new(format!("{attachment_count} attached"))
-                        .color(Color::Accent)
-                        .size(LabelSize::XSmall),
-                )
-            })
+            .child(
+                IconButton::new("blueprint_follow_agent", IconName::Crosshair)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .toggle_state(following)
+                    .selected_icon_color(Some(Color::Custom(cx.theme().players().agent().cursor)))
+                    .tooltip(Tooltip::text(if following {
+                        "Stop following your AI"
+                    } else {
+                        "Follow your AI: the editor shows each file it reads or changes"
+                    }))
+                    .on_click(cx.listener(|panel, _, window, cx| panel.toggle_follow_agent(window, cx))),
+            )
             .child(div().flex_1())
             .when(self.current_compose_mode().is_some(), |this| {
                 this.child(self.render_reasoning_effort_picker(cx))
+            });
+        // What's attached to the next message, each with a way to take it off.
+        let chips = self.pending_attachments.iter().enumerate().map(|(index, attachment)| {
+            let (icon, name) = match attachment {
+                PendingAttachment::Image { name, .. } => (IconName::Image, name.clone()),
+                PendingAttachment::File { name, .. } => (IconName::File, name.clone()),
+            };
+            h_flex()
+                .gap_1()
+                .pl_1p5()
+                .pr_0p5()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(cx.theme().colors().border)
+                .bg(cx.theme().colors().element_background)
+                .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
+                .child(Label::new(name.clone()).size(LabelSize::XSmall).truncate())
+                .child(
+                    IconButton::new(SharedString::from(format!("blueprint_remove_attachment_{index}")), IconName::Close)
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(format!("Remove {name}")))
+                        .on_click(cx.listener(move |panel, _, _window, cx| {
+                            if index < panel.pending_attachments.len() {
+                                panel.pending_attachments.remove(index);
+                                cx.notify();
+                            }
+                        })),
+                )
+        });
+        v_flex()
+            .child(row)
+            .when(attachment_count > 0, |this| {
+                this.child(h_flex().flex_wrap().gap_1().px_2().pt_1().children(chips))
             })
     }
 
@@ -17956,6 +18646,45 @@ enum ShellJoin {
 /// runs another command inside it (`` ` ``, `$(…)`, `<(…)`), redirects into
 /// or out of a file (other than `2>&1` and `2>/dev/null`), or sends work to
 /// the background (`&`).
+/// Commands that still need a yes after "Allow all this session": ones that
+/// delete, overwrite history, push, need admin rights, stop processes, or run
+/// a downloaded script. A command that can't be read for sure counts as risky.
+fn is_risky_command(command: &str) -> bool {
+    let Some(parts) = shell_parts(command) else {
+        return true;
+    };
+    let lower = command.to_lowercase();
+    if lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh") || lower.contains("|bash") {
+        return true;
+    }
+    parts.iter().any(|(_, part)| {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let Some(first) = words.first() else {
+            return false;
+        };
+        let first = first.rsplit('/').next().unwrap_or(first);
+        if matches!(
+            first,
+            "rm" | "rmdir" | "sudo" | "su" | "doas" | "dd" | "mkfs" | "shutdown" | "reboot" | "kill" | "killall" | "pkill" | "shred" | "truncate"
+        ) {
+            return true;
+        }
+        if first == "git" {
+            let rest = words[1..].join(" ");
+            return rest.starts_with("push")
+                || rest.starts_with("reset --hard")
+                || rest.starts_with("clean")
+                || rest.starts_with("branch -d")
+                || rest.starts_with("branch -D")
+                || rest.starts_with("checkout --")
+                || rest.starts_with("restore")
+                || rest.starts_with("rebase")
+                || rest.starts_with("filter-branch");
+        }
+        false
+    })
+}
+
 fn shell_parts(command: &str) -> Option<Vec<(ShellJoin, String)>> {
     let command = command.replace("2>&1", " ").replace("2>/dev/null", " ");
     let chars: Vec<char> = command.chars().collect();

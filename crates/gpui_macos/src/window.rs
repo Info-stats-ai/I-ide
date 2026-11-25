@@ -1934,6 +1934,20 @@ impl PlatformWindow for MacWindow {
         self.0.lock().move_traffic_light();
     }
 
+    fn start_dictation(&self) {
+        let this = self.0.lock();
+        this.foreground_executor
+            .spawn(async move {
+                unsafe {
+                    // The same action Edit > Start Dictation sends: it goes to
+                    // the focused view, which takes the spoken text as input.
+                    let app = NSApplication::sharedApplication(nil);
+                    let _: BOOL = msg_send![app, sendAction: sel!(startDictation:) to: nil from: nil];
+                }
+            })
+            .detach();
+    }
+
     fn show_character_palette(&self) {
         let this = self.0.lock();
         let window = this.native_window;
