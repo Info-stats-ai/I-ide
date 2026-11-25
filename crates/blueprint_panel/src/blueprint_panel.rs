@@ -6093,6 +6093,9 @@ impl BlueprintPanel {
     /// since the pending retry lives in `connection_task`.
     fn schedule_reconnect(&mut self, session_id: String, reason: String, window: &mut Window, cx: &mut Context<Self>) {
         const MAX_RECONNECT_ATTEMPTS: u32 = 8;
+        if self.moved_session.as_deref() == Some(session_id.as_str()) {
+            return;
+        }
         const MAX_BACKOFF_SECONDS: u64 = 30;
         let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
             self.push_system_message(format!("Disconnected: {reason}.").into(), cx);
@@ -6168,6 +6171,11 @@ impl BlueprintPanel {
             )
             .await;
             this.update_in(cx, |panel, window, cx| {
+                // It moved to this person's other window: that window has it
+                // now, and reconnecting here would take it back.
+                if panel.moved_session.as_deref() == Some(session_id.as_str()) {
+                    return;
+                }
                 panel.reset_session_state(cx);
                 panel.set_solo_placeholder(window, cx);
                 // Reaching here means the connection ended on its own (a
