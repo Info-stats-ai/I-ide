@@ -2036,6 +2036,9 @@ struct ChatHistoryEntry {
     id: i64,
     sender: String,
     text: String,
+    // On a teammate's AI answer: whose AI it was.
+    #[serde(default)]
+    author: Option<String>,
 }
 
 /// One file a teammate (or their agent) synced, kept so every local agent
@@ -3846,6 +3849,17 @@ impl BlueprintPanel {
         self.blueprint_markdown = (!blueprint.is_empty()).then(|| self.markdown(blueprint.clone().into(), cx));
         self.blueprint = blueprint.into();
         cx.notify();
+    }
+
+    /// A teammate's AI answer says whose AI it is ("Alice's AI"); this
+    /// person's own and people's messages keep their sender.
+    fn chat_sender_label(&self, sender: String, author: Option<&str>) -> String {
+        match author {
+            Some(author) if sender.starts_with("AI (") && !self.is_own_sender(author) => {
+                format!("{sender} · {}'s AI", self.display_name(author))
+            }
+            _ => sender,
+        }
     }
 
     fn chat_entry(&self, sender: String, text: SharedString, cx: &mut Context<Self>) -> ConversationEntry {
@@ -6189,6 +6203,11 @@ impl BlueprintPanel {
         // connection) keeps whatever the person was using.
         if self.last_joined_session.as_deref() != Some(session_id.as_str()) {
             self.set_compose_mode(None, window, cx);
+        } else {
+            // Same mode as before; this also puts back the matching hint in
+            // the message box, which Solo had changed.
+            let mode = self.send_to_ai.then_some(self.chat_mode);
+            self.set_compose_mode(mode, window, cx);
         }
         self.last_joined_session = Some(session_id.clone());
         // No separate "Connecting…" line — `create_session`/`join_session`
@@ -12469,7 +12488,8 @@ impl BlueprintPanel {
                     for entry in chat_history {
                         let id = entry.id;
                         self.newest_chat_id = self.newest_chat_id.max(Some(id));
-                        let entry = self.chat_entry(entry.sender, entry.text.into(), cx);
+                        let sender = self.chat_sender_label(entry.sender, entry.author.as_deref());
+                        let entry = self.chat_entry(sender, entry.text.into(), cx);
                         self.append_conversation(entry);
                         for (anchor, local) in &local_only {
                             if *anchor == Some(id) {
@@ -12745,7 +12765,10 @@ impl BlueprintPanel {
                     }
                     let entries: Vec<ConversationEntry> = messages
                         .into_iter()
-                        .map(|entry| self.chat_entry(entry.sender, entry.text.into(), cx))
+                        .map(|entry| {
+                            let sender = self.chat_sender_label(entry.sender, entry.author.as_deref());
+                            self.chat_entry(sender, entry.text.into(), cx)
+                        })
                         .collect();
                     let count = entries.len();
                     self.conversation.splice(0..0, entries);
@@ -13012,11 +13035,7 @@ impl BlueprintPanel {
                 if author.as_deref().is_some_and(|author| self.is_own_sender(author)) {
                     return;
                 }
-                // A teammate's AI answer says whose AI it is ("Alice's AI").
-                let sender = match author.as_deref() {
-                    Some(author) if sender.starts_with("AI (") => format!("{sender} · {}'s AI", self.display_name(author)),
-                    _ => sender,
-                };
+                let sender = self.chat_sender_label(sender, author.as_deref());
                 self.push_chat_entry(sender, text.into(), cx);
             }
             Ok(BlueprintMessage::AgentCollision {
