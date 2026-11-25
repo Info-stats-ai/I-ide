@@ -5694,14 +5694,31 @@ impl BlueprintPanel {
     /// account for live activity (e.g. not suggesting changes to a file
     /// someone's actively editing), not just the chat transcript.
     fn live_activity_summary(&self) -> String {
-        if self.presence.is_empty() {
-            return "(no one else currently active)".to_string();
+        let mut lines: Vec<String> = Vec::new();
+        // Who leads matters to every AI: the leader assigns tasks and
+        // controls file sharing.
+        if self.connection == ConnectionState::Connected {
+            lines.push(match (self.has_leader, self.leader_id.as_deref()) {
+                (false, _) => "No leader: everyone can assign tasks and share files.".to_string(),
+                (true, Some(leader)) => format!("Leader: {} (assigns tasks and controls file sharing).", self.display_name(leader)),
+                (true, None) => "This session has a leader.".to_string(),
+            });
         }
-        let mut entries: Vec<_> = self.presence.iter().collect();
-        entries.sort_by_key(|(user_id, _)| user_id.as_str());
-        entries
+        // Everyone here, with the file they have open when they have one.
+        let mut people: Vec<&String> = self.connected_peers.iter().chain(self.presence.keys()).collect();
+        people.sort();
+        people.dedup();
+        if people.is_empty() {
+            lines.push("(no one else currently active)".to_string());
+            return lines.join("\n");
+        }
+        let entries: Vec<(&String, Option<&String>)> = people.into_iter().map(|user_id| (user_id, self.presence.get(user_id))).collect();
+        let here: Vec<String> = entries
             .into_iter()
             .map(|(user_id, path)| {
+                let Some(path) = path else {
+                    return format!("{} — here, no file open", self.display_name(user_id));
+                };
                 let editing = self
                     .presence_activity
                     .get(user_id)
@@ -5715,8 +5732,9 @@ impl BlueprintPanel {
                 };
                 format!("{} — {location} ({status})", self.display_name(user_id))
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect();
+        lines.extend(here);
+        lines.join("\n")
     }
 
     /// Whatever plan is currently awaiting approval, if any — folded into
