@@ -4160,7 +4160,11 @@ impl BlueprintPanel {
             .filter(|step| !is_asker(&step.agent) && !self.hidden_from(&step.agent, asking_agent))
             .filter(|step| !self.step_is_flagged(step))
             .take(4)
-            .map(|step| format!("- {}{} [{}]: {}", new_mark(step.seq), step.agent, step.kind, truncate_for_prompt(&step.text, 140)))
+            .map(|step| {
+                // A finished answer gets room to be useful; steps stay short.
+                let room = if step.kind == StepKind::Result { 600 } else { 140 };
+                format!("- {}{} [{}]: {}", new_mark(step.seq), step.agent, step.kind, truncate_for_prompt(&step.text, room))
+            })
             .collect();
         if self.brief_on("other_ai") && (!running.is_empty() || !own.is_empty()) {
             sections.push(sourced(
