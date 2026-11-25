@@ -4162,7 +4162,7 @@ impl BlueprintPanel {
             .take(4)
             .map(|step| {
                 // A finished answer gets room to be useful; steps stay short.
-                let room = if step.kind == StepKind::Result { 600 } else { 140 };
+                let room = if step.kind == StepKind::Result.key() { 600 } else { 140 };
                 format!("- {}{} [{}]: {}", new_mark(step.seq), step.agent, step.kind, truncate_for_prompt(&step.text, room))
             })
             .collect();
