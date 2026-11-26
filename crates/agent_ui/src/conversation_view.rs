@@ -3093,6 +3093,26 @@ impl ConversationView {
                 };
                 ("Failed to Launch", message)
             }
+            LoadError::Other(msg)
+                if msg.contains("integrity check") || msg.contains("couldn't be read from the Keychain") =>
+            {
+                // An old conversation this copy of I can't unlock (saved by an
+                // earlier version, or the Keychain was refused). Nothing is
+                // wrong with the person's files: say so, and offer a fresh start.
+                return Callout::new()
+                    .severity(Severity::Warning)
+                    .icon(IconName::Warning)
+                    .title("Can't open this conversation")
+                    .description(
+                        "It was saved by an earlier version of I and can't be unlocked here. Your files are fine. Start a new conversation to keep going.",
+                    )
+                    .actions_slot(
+                        Button::new("start-new-conversation", "New conversation")
+                            .style(ButtonStyle::Filled)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(NewThread), cx)),
+                    )
+                    .into_any_element();
+            }
             LoadError::Other(msg) => ("Failed to Launch", msg.to_string()),
         };
 
