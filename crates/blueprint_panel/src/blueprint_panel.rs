@@ -7470,12 +7470,16 @@ impl BlueprintPanel {
                         let taken = if declined.is_some() {
                             declined
                         } else if approved && matches!(tool_use.name.as_ref(), "create_file" | "edit_file") {
-                            let answer = this.update(cx, |panel, cx| {
-                                panel.claim_target(tool_use.name.as_ref(), &input, cx).map(|(path, symbols)| {
-                                    let answer = file_claims::confirm_claim(cx, &path, &symbols, file_claims::LocalAgent::TeamAgent);
-                                    (path, answer)
-                                })
-                            })?;
+                            let target = this.update(cx, |panel, cx| panel.claim_target(tool_use.name.as_ref(), &input, cx))?;
+                            let answer = match target {
+                                Some((path, symbols)) => {
+                                    let answer = cx.update(|_, cx| {
+                                        file_claims::confirm_claim(cx, &path, &symbols, file_claims::LocalAgent::TeamAgent)
+                                    })?;
+                                    Some((path, answer))
+                                }
+                                None => None,
+                            };
                             match answer {
                                 Some((path, answer)) => match answer.await {
                                     file_claims::ClaimAnswer::Granted => None,
@@ -8954,6 +8958,10 @@ impl BlueprintPanel {
         let owner = cx.entity_id().as_u64();
         let confirm: file_claims::Confirm = std::rc::Rc::new(move |cx: &mut App, path: String, symbols: Vec<String>, agent| {
             let (reply, answer) = futures::channel::oneshot::channel();
+            // Sent just after, never from inside the caller's update: the
+            // caller may be this panel itself, which can't be updated twice.
+            let panel = panel.clone();
+            cx.defer(move |cx| {
             panel
                 .update(cx, |panel, cx| {
                     let request_id = panel.next_claim_request;
@@ -8972,6 +8980,7 @@ impl BlueprintPanel {
                     );
                 })
                 .ok();
+            });
             answer
         });
         file_claims::set_confirmer(cx, owner, confirm);
