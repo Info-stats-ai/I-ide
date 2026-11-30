@@ -1,10 +1,9 @@
 use crate::{
-    NewFile, Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation,
+    Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation,
     Workspace, WorkspaceSettings,
     item::{Item, ItemEvent},
     persistence::WorkspaceDb,
 };
-use git::Clone as GitClone;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, TaskExt,
@@ -18,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
 use ui::{Vector, VectorName, prelude::*};
 use util::ResultExt;
-use zed_actions::{Extensions, OpenKeymap, OpenSettings};
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
 #[action(namespace = welcome)]
@@ -344,17 +342,6 @@ impl WelcomePage {
                         |page, _, _window, cx| page.set_with_team(true, cx),
                     ))),
             )
-            .child(
-                h_flex().w_full().justify_center().child(
-                    Label::new(if with_team {
-                        "You, your team and every AI, live. Your last session reopens."
-                    } else {
-                        "Just you and your AI. Nothing is shared."
-                    })
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-                ),
-            )
             .when(!with_team, |this| {
                 this.child(
                     call_to_action("welcome-solo-open", "Open a project", tab_index + 2, palette.text, palette.page, palette.text, palette.accent)
@@ -388,33 +375,6 @@ impl WelcomePage {
                         ),
                 )
             })
-    }
-
-    /// The less common things, as one quiet row under the main choices.
-    fn render_quiet_links(&self, tab_index: usize) -> impl IntoElement {
-        let link = |id: &'static str, label: &'static str, offset: usize, action: Box<dyn Action>, opens_project: bool| {
-            let focus = self.focus_handle.clone();
-            Button::new(id, label)
-                .label_size(LabelSize::Small)
-                .color(Color::Muted)
-                .tab_index((tab_index + offset) as isize)
-                .on_click(move |_, window, cx| {
-                    if opens_project {
-                        ask_how_to_work_on_next_project(cx);
-                    }
-                    focus.dispatch_action(&*action, window, cx)
-                })
-        };
-        h_flex()
-            .w_full()
-            .justify_center()
-            .flex_wrap()
-            .gap_3()
-            .child(link("welcome-new-file", "New file", 0, NewFile.boxed_clone(), false))
-            .child(link("welcome-clone", "Clone a repository", 1, GitClone.boxed_clone(), true))
-            .child(link("welcome-extensions", "Extensions", 2, Extensions { category_filter: None, id: None }.boxed_clone(), false))
-            .child(link("welcome-keys", "Keyboard shortcuts", 3, OpenKeymap.boxed_clone(), false))
-            .child(link("welcome-settings", "Settings", 4, OpenSettings.boxed_clone(), false))
     }
 
     /// Recent projects, one click each. They open Solo or with the team,
@@ -484,7 +444,6 @@ impl Render for WelcomePage {
                 self.render_recent_project(index, recent_tab_start + index, &workspace.location, &workspace.identity_paths, palette)
             })
             .collect::<Vec<_>>();
-        let links_tab_start = recent_tab_start + recent_projects.len();
         let art = if cx.theme().appearance().is_light() {
             "images/i_home_art_light.svg"
         } else {
@@ -544,15 +503,7 @@ impl Render for WelcomePage {
                             .when(account.is_none(), |this| this.child(self.render_sign_in(0, palette)))
                             .when(account.is_some(), |this| this.child(self.render_work_switch(0, palette, cx))),
                     )
-                    .when(!recent_projects.is_empty(), |this| this.child(self.render_recent_projects(recent_projects)))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(Label::new("Switch between Solo and Team any time from the top bar.").size(LabelSize::Small).color(Color::Muted))
-                            .child(self.render_quiet_links(links_tab_start)),
-                    ),
+                    .when(!recent_projects.is_empty(), |this| this.child(self.render_recent_projects(recent_projects))),
             )
     }
 }

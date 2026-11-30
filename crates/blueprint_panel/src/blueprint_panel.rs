@@ -15482,14 +15482,16 @@ impl BlueprintPanel {
             // Anyone can flag a finished run the team can see.
             let flag_key = (run.is_finished() && (!own || run.shared)).then(|| self.run_flag_key(run));
 
+            // An item on the line, like everything in Team activity: a dot
+            // in the person's colour, no box.
             v_flex()
                 .id(id("card"))
+                .relative()
                 .w_full()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().colors().border_variant)
+                .gap_0p5()
+                .px_1()
+                .py_0p5()
+                .child(rail_dot(self.person_color(&run.user_id, cx), false, cx.theme().colors().panel_background))
                 .child(
                     // Status, who, which agent; the review tally on the right.
                     h_flex()
@@ -15693,7 +15695,7 @@ impl BlueprintPanel {
                             this.child(Label::new(format!("· {}", format_tokens(total_tokens))).color(Color::Muted).size(LabelSize::XSmall))
                         }),
                 )
-                .children(cards)
+                .child(rail(cx).gap_1().children(cards))
                 .into_any_element(),
         )
     }
@@ -15734,11 +15736,10 @@ impl BlueprintPanel {
                     v_flex()
                         .w_full()
                         .gap_0p5()
-                        .p_1p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.surface_background)
+                        .py_0p5()
+                        .pl_3()
+                        .border_l_1()
+                        .border_color(cx.theme().status().error)
                         .child(
                             h_flex()
                                 .w_full()
@@ -15786,15 +15787,15 @@ impl BlueprintPanel {
     /// One warning card's frame, shared by the impact preview, intents and
     /// test cards.
     fn activity_card(&self, cx: &Context<Self>) -> Div {
+        // Not a box: a branch off the line, like the rest of Team activity.
         let colors = cx.theme().colors();
         v_flex()
             .w_full()
             .gap_0p5()
-            .p_1p5()
-            .rounded_md()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.surface_background)
+            .py_0p5()
+            .pl_3()
+            .border_l_1()
+            .border_color(colors.border_variant)
     }
 
     /// A row in Team activity that behaves like one in the Files panel: it
