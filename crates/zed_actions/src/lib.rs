@@ -1030,6 +1030,8 @@ pub mod i_mode {
             NewSession,
             /// Opens the I-mode panel ready to join a session with an invite link.
             JoinSession,
+            /// Signs in to I through the browser. Once is enough: it's remembered.
+            SignIn,
         ]
     );
 }

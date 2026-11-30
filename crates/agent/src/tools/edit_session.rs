@@ -383,6 +383,10 @@ struct EditPipeline {
     // The project-relative path claims are kept under, for checking and
     // claiming the definitions each edit touches.
     claim_path: Option<String>,
+    // The team server's answers still on their way, one per definition this
+    // call is the first to touch. The edit streams in meanwhile; it's only
+    // kept (saved, shared) once every answer says it's ours.
+    pending_confirms: Vec<(String, Vec<String>, futures::future::BoxFuture<'static, action_log::file_claims::ClaimAnswer>)>,
 }
 
 enum EditPipelineEntry {
@@ -408,6 +412,7 @@ impl Pipeline {
                 current_edit: None,
                 file_changed_since_last_read,
                 claim_path,
+                pending_confirms: Vec::new(),
             }),
         }
     }
@@ -592,16 +597,27 @@ impl EditPipeline {
                     let symbols = buffer.read_with(cx, |buffer, _cx| {
                         action_log::file_claims::definitions_in(&buffer.snapshot(), range.clone())
                     });
-                    if let Some(conflict) = cx.update(|cx| {
-                        action_log::file_claims::find_conflict(cx, &path, &symbols, agent)
-                    }) {
-                        return Err(format!(
+                    let taken = |conflict: action_log::file_claims::Conflict| {
+                        format!(
                             "{path}: {} Don't change that code yet, and don't run sleep or wait commands to \
                              check: work on other parts first. Your live update will say when it frees up; then \
                              try this edit again. If there's nothing else to do, tell your user it's taken.",
                             format!("{} is being changed right now by {}.", symbols.join(", "), conflict.describe())
-                        ));
+                        )
+                    };
+                    if let Some(conflict) = cx.update(|cx| {
+                        action_log::file_claims::find_conflict(cx, &path, &symbols, agent)
+                    }) {
+                        return Err(taken(conflict));
                     }
+                    // In a team session the server has the last word: of two
+                    // agents on different laptops asking for the same code at
+                    // the same moment, only the first gets it. The question
+                    // goes out now and the edit streams in while it travels
+                    // (one round trip); the answer is checked before the
+                    // edit is kept.
+                    let answer = cx.update(|cx| action_log::file_claims::confirm_claim(cx, &path, &symbols, agent));
+                    self.pending_confirms.push((path.clone(), symbols.clone(), answer));
                     cx.update(|cx| action_log::file_claims::claim_locally_in(cx, path, symbols, agent));
                 }
                 let text_snapshot = buffer.read_with(cx, |buffer, _cx| buffer.text_snapshot());
@@ -879,6 +895,7 @@ impl EditSession {
             parser,
             pipeline,
             context,
+            old_text,
             ..
         } = self;
         let Pipeline::Edit(edit_pipeline) = pipeline else {
@@ -895,6 +912,32 @@ impl EditSession {
                 event_stream,
                 cx,
             )?;
+        }
+
+        // Before anything is kept: did the team's server give us every
+        // definition this call changed? Normally answered long ago, while the
+        // edit was being written.
+        for (path, symbols, answer) in std::mem::take(&mut edit_pipeline.pending_confirms) {
+            match answer.await {
+                action_log::file_claims::ClaimAnswer::Granted => {}
+                action_log::file_claims::ClaimAnswer::Unconfirmed => {
+                    cx.update(|cx| action_log::file_claims::mark_unconfirmed(cx, path));
+                }
+                action_log::file_claims::ClaimAnswer::Taken(conflict) => {
+                    // Someone else's agent got there first: put the file back
+                    // as it was, so nothing of this edit is saved or shared.
+                    let original = old_text.clone();
+                    buffer.update(cx, |buffer, cx| buffer.set_text(original.as_str(), cx));
+                    return Err(format!(
+                        "{path}: {} is being changed right now by {}, who asked first. Your edit was undone. \
+                         Don't change that code yet, and don't run sleep or wait commands to check: work on \
+                         other parts first. Your live update will say when it frees up; then try again on the \
+                         new version.",
+                        if symbols.is_empty() { "this file".to_string() } else { symbols.join(", ") },
+                        conflict.describe()
+                    ));
+                }
+            }
         }
 
         if log::log_enabled!(log::Level::Debug) {

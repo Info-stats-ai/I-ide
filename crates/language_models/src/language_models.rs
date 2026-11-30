@@ -206,7 +206,8 @@ fn register_language_model_providers(
     credentials_provider: Arc<dyn CredentialsProvider>,
     cx: &mut Context<LanguageModelRegistry>,
 ) {
-    // I offers Claude (the default) and OpenAI with the person's own key.
+    // I offers Claude (the default), OpenAI, Google, xAI, Mistral, DeepSeek
+    // and OpenRouter, each with the person's own key.
     // GitHub Copilot is offered only when this build has I's own GitHub app;
     // sign-ins registered to another company (Zed's Copilot app, the Codex
     // CLI's ChatGPT app) are never used. Zed's hosted models aren't offered
@@ -225,6 +226,44 @@ fn register_language_model_providers(
     );
     registry.register_provider(
         Arc::new(OpenAiLanguageModelProvider::new(
+            client.http_client(),
+            credentials_provider.clone(),
+            cx,
+        )),
+        cx,
+    );
+    // Other companies' models, each with the person's own API key. Claude
+    // stays the default; these only run when someone adds a key and picks one.
+    registry.register_provider(
+        Arc::new(crate::provider::google::GoogleLanguageModelProvider::new(
+            client.http_client(),
+            credentials_provider.clone(),
+            cx,
+        )),
+        cx,
+    );
+    registry.register_provider(
+        Arc::new(crate::provider::x_ai::XAiLanguageModelProvider::new(
+            client.http_client(),
+            credentials_provider.clone(),
+            cx,
+        )),
+        cx,
+    );
+    registry.register_provider(
+        MistralLanguageModelProvider::global(client.http_client(), credentials_provider.clone(), cx),
+        cx,
+    );
+    registry.register_provider(
+        Arc::new(crate::provider::deepseek::DeepSeekLanguageModelProvider::new(
+            client.http_client(),
+            credentials_provider.clone(),
+            cx,
+        )),
+        cx,
+    );
+    registry.register_provider(
+        Arc::new(crate::provider::open_router::OpenRouterLanguageModelProvider::new(
             client.http_client(),
             credentials_provider,
             cx,

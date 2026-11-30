@@ -43,6 +43,8 @@ pub enum HowToWork {
     Ask,
     /// They picked Solo on the home screen, so there's nothing left to ask.
     Solo,
+    /// They picked Team on the home screen: the project opens in I-mode.
+    Team,
 }
 
 /// Set when a project is being opened from the home screen, so the window
@@ -65,6 +67,27 @@ pub fn open_next_project_solo(cx: &mut App) {
     cx.set_global(HowToWorkRequest(std::time::Instant::now(), HowToWork::Solo));
 }
 
+/// The next project opened is worked on with the team (I-mode), without asking.
+pub fn open_next_project_with_team(cx: &mut App) {
+    cx.set_global(HowToWorkRequest(std::time::Instant::now(), HowToWork::Team));
+}
+
+/// Who is signed in to I, as the home screen shows it. The I-mode panel
+/// keeps it up to date; `None` is signed out.
+#[derive(Default)]
+pub struct IAccount(pub Option<SharedString>);
+
+impl gpui::Global for IAccount {}
+
+pub fn set_i_account(name: Option<SharedString>, cx: &mut App) {
+    let unchanged = cx.try_global::<IAccount>().is_some_and(|account| account.0 == name);
+    if !unchanged {
+        cx.set_global(IAccount(name));
+    }
+}
+
+const WORK_WITH_TEAM_KEY: &str = "welcome_work_with_team";
+
 /// What the home screen said about the project that just opened, if it said
 /// anything recently. Reading it uses the request up.
 pub fn take_how_to_work_request(cx: &mut App) -> Option<HowToWork> {
@@ -83,19 +106,20 @@ struct Palette {
     card: Hsla,
     line: Hsla,
     text: Hsla,
-    muted: Hsla,
     accent: Hsla,
 }
 
 impl Palette {
     fn of(cx: &App) -> Self {
         let colors = cx.theme().colors();
+        // Dark themes get i-ide.dev's near-black, so the line art reads the
+        // same as on the website.
+        let dark = !cx.theme().appearance().is_light();
         Self {
-            page: colors.editor_background,
+            page: if dark { gpui::hsla(0., 0., 0.012, 1.) } else { colors.editor_background },
             card: colors.surface_background,
             line: colors.border_variant,
             text: colors.text,
-            muted: colors.text_muted,
             accent: colors.text_accent,
         }
     }
@@ -117,7 +141,7 @@ fn call_to_action(
         .w_full()
         .h(rems(2.5))
         .justify_center()
-        .rounded_lg()
+        .rounded_full()
         .border_1()
         .border_color(border)
         .bg(background)
@@ -132,18 +156,13 @@ fn call_to_action(
         .child(label)
 }
 
-/// One short promise on a card, with a tick in front of it.
-fn promise(text: &'static str, tick: Color) -> impl IntoElement {
-    h_flex()
-        .gap_2()
-        .child(Icon::new(IconName::Check).size(IconSize::Small).color(tick))
-        .child(Label::new(text).color(Color::Muted))
-}
-
 pub struct WelcomePage {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     recent_workspaces: Option<Vec<RecentWorkspace>>,
+    /// Solo or Team, remembered from last time.
+    with_team: bool,
+    _account_watch: gpui::Subscription,
 }
 
 impl WelcomePage {
@@ -178,10 +197,19 @@ impl WelcomePage {
         })
         .detach();
 
+        let with_team = db::kvp::KeyValueStore::global(cx)
+            .read_kvp(WORK_WITH_TEAM_KEY)
+            .log_err()
+            .flatten()
+            .is_some_and(|value| value == "true");
+        let account_watch = cx.observe_global::<IAccount>(|_, cx| cx.notify());
+
         WelcomePage {
             workspace,
             focus_handle,
             recent_workspaces: None,
+            with_team,
+            _account_watch: account_watch,
         }
     }
 
@@ -203,7 +231,12 @@ impl WelcomePage {
     ) {
         if let Some(recent_workspaces) = &self.recent_workspaces {
             if let Some(workspace) = recent_workspaces.get(action.index) {
-                ask_how_to_work_on_next_project(cx);
+                // Opens the way the switch above says, without asking again.
+                if self.with_team {
+                    open_next_project_with_team(cx);
+                } else {
+                    open_next_project_solo(cx);
+                }
                 let is_local = matches!(workspace.location, SerializedWorkspaceLocation::Local);
 
                 if is_local {
@@ -227,87 +260,134 @@ impl WelcomePage {
         }
     }
 
-    /// The two ways to work, side by side: Solo (a normal editor with your
-    /// AI) and I-mode (a live session with your team and everyone's AI).
-    fn render_mode_cards(&self, tab_index: usize, palette: Palette) -> impl IntoElement {
-        let card = |highlighted: bool| {
-            v_flex()
-                .flex_1()
-                .min_w(px(0.))
-                .p_6()
-                .gap_4()
-                .rounded_xl()
-                .border_1()
-                .border_color(if highlighted { palette.accent.opacity(0.55) } else { palette.line })
-                .bg(palette.card)
-                .hover(move |style| style.border_color(palette.accent))
-        };
-        let badge = |icon: IconName, tint: Hsla, colour: Color| {
+    fn set_with_team(&mut self, with_team: bool, cx: &mut Context<Self>) {
+        self.with_team = with_team;
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        db::write_and_log(cx, move || async move {
+            kvp.write_kvp(WORK_WITH_TEAM_KEY.to_string(), with_team.to_string()).await
+        });
+        cx.notify();
+    }
+
+    /// Signed out: one way in (sign in, once) and one way around it (Solo).
+    fn render_sign_in(&self, tab_index: usize, palette: Palette) -> impl IntoElement {
+        let sign_in_focus = self.focus_handle.clone();
+        let solo_focus = self.focus_handle.clone();
+        v_flex()
+            .w_full()
+            .max_w(rems(22.))
+            .gap_2()
+            .child(
+                call_to_action("welcome-sign-in", "Sign in", tab_index, palette.text, palette.page, palette.text, palette.accent)
+                    .on_click(move |_, window, cx| {
+                        sign_in_focus.dispatch_action(&zed_actions::i_mode::SignIn, window, cx);
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .child(Label::new("Opens your browser once. You stay signed in.").size(LabelSize::Small).color(Color::Muted)),
+            )
+            .child(
+                div().mt_3().child(
+                    call_to_action("welcome-skip-solo", "Skip, work Solo", tab_index + 1, palette.page, palette.text, palette.line, palette.accent)
+                        .on_click(move |_, window, cx| {
+                            open_next_project_solo(cx);
+                            solo_focus.dispatch_action(&Open::DEFAULT, window, cx);
+                        }),
+                ),
+            )
+    }
+
+    /// Signed in: Solo or Team (remembered), and what to do next in each.
+    fn render_work_switch(&self, tab_index: usize, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let with_team = self.with_team;
+        let segment = |id: &'static str, icon: IconName, label: &'static str, selected: bool, index: usize| {
             h_flex()
-                .size_10()
-                .flex_none()
+                .id(id)
+                .flex_1()
+                .h(rems(2.))
+                .gap_1p5()
                 .justify_center()
-                .rounded_lg()
-                .bg(tint.opacity(0.12))
-                .child(Icon::new(icon).size(IconSize::Medium).color(colour))
+                .rounded_md()
+                .border_1()
+                .cursor_pointer()
+                .tab_index(index as isize)
+                .tab_stop(true)
+                .when(selected, |this| this.bg(palette.accent.opacity(0.12)).border_color(palette.accent.opacity(0.5)))
+                .when(!selected, |this| this.border_color(gpui::transparent_black()).hover(move |style| style.bg(palette.card)))
+                .focus_visible(move |style| style.border_color(palette.accent))
+                .child(Icon::new(icon).size(IconSize::Small).color(if selected { Color::Accent } else { Color::Muted }))
+                .child(Label::new(label).color(if selected { Color::Accent } else { Color::Muted }))
         };
-        let title = |text: &'static str| div().text_size(rems(1.375)).font_weight(FontWeight::MEDIUM).text_color(palette.text).child(text);
         let open_focus = self.focus_handle.clone();
         let start_focus = self.focus_handle.clone();
         let join_focus = self.focus_handle.clone();
-
-        // Not `h_flex`: that centers its children, and the two cards should
-        // be the same height.
-        div()
-            .flex()
+        v_flex()
             .w_full()
-            .gap_4()
+            .max_w(rems(26.))
+            .gap_3()
             .child(
-                card(false)
-                    .child(h_flex().gap_3().child(badge(IconName::Person, palette.muted, Color::Muted)).child(title("Solo")))
-                    .child(Label::new("Just you and your AI.").color(Color::Muted))
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .child(promise("Works like the editor you already know", Color::Muted))
-                            .child(promise("Your own AI, one click away", Color::Muted))
-                            .child(promise("Nothing is shared with anyone", Color::Muted)),
-                    )
-                    // Keeps the button at the bottom, level with the other card's.
-                    .child(div().flex_1())
-                    .child(
-                        call_to_action("welcome-solo-open", "Open a project", tab_index, palette.text, palette.page, palette.text, palette.accent)
-                            .on_click(move |_, window, cx| {
-                                open_next_project_solo(cx);
-                                open_focus.dispatch_action(&Open::DEFAULT, window, cx);
-                            }),
-                    ),
+                h_flex()
+                    .w_full()
+                    .p_1()
+                    .gap_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.line)
+                    .bg(palette.card)
+                    .child(segment("welcome-mode-solo", IconName::Person, "Solo", !with_team, tab_index).on_click(cx.listener(
+                        |page, _, _window, cx| page.set_with_team(false, cx),
+                    )))
+                    .child(segment("welcome-mode-team", IconName::UserGroup, "Team", with_team, tab_index + 1).on_click(cx.listener(
+                        |page, _, _window, cx| page.set_with_team(true, cx),
+                    ))),
             )
             .child(
-                card(true)
-                    .child(h_flex().gap_3().child(badge(IconName::UserGroup, palette.accent, Color::Accent)).child(title("I-mode")))
-                    .child(Label::new("You, your team and everyone's AI, in one live session.").color(Color::Muted))
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .child(promise("See who is working on what, as it happens", Color::Accent))
-                            .child(promise("Every AI follows the same plan", Color::Accent))
-                            .child(promise("Everyone's changes fit together on their own", Color::Accent)),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        call_to_action("welcome-start-session", "Start a team session", tab_index + 1, palette.accent, palette.page, palette.accent, palette.text)
-                            .on_click(move |_, window, cx| {
-                                start_focus.dispatch_action(&zed_actions::i_mode::NewSession, window, cx);
-                            }),
-                    )
-                    .child(
-                        call_to_action("welcome-join-session", "Join with an invite link", tab_index + 2, palette.card, palette.text, palette.line, palette.accent)
-                            .on_click(move |_, window, cx| {
-                                join_focus.dispatch_action(&zed_actions::i_mode::JoinSession, window, cx);
-                            }),
-                    ),
+                h_flex().w_full().justify_center().child(
+                    Label::new(if with_team {
+                        "You, your team and every AI, live. Your last session reopens."
+                    } else {
+                        "Just you and your AI. Nothing is shared."
+                    })
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                ),
             )
+            .when(!with_team, |this| {
+                this.child(
+                    call_to_action("welcome-solo-open", "Open a project", tab_index + 2, palette.text, palette.page, palette.text, palette.accent)
+                        .on_click(move |_, window, cx| {
+                            open_next_project_solo(cx);
+                            open_focus.dispatch_action(&Open::DEFAULT, window, cx);
+                        }),
+                )
+            })
+            .when(with_team, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            div().flex_1().child(
+                                call_to_action("welcome-start-session", "Start a session", tab_index + 2, palette.text, palette.page, palette.text, palette.accent)
+                                    .on_click(move |_, window, cx| {
+                                        start_focus.dispatch_action(&zed_actions::i_mode::NewSession, window, cx);
+                                    }),
+                            ),
+                        )
+                        .child(
+                            div().flex_1().child(
+                                call_to_action("welcome-join-session", "Join with a link", tab_index + 3, palette.page, palette.text, palette.line, palette.accent)
+                                    .on_click(move |_, window, cx| {
+                                        join_focus.dispatch_action(&zed_actions::i_mode::JoinSession, window, cx);
+                                    }),
+                            ),
+                        ),
+                )
+            })
     }
 
     /// The less common things, as one quiet row under the main choices.
@@ -337,13 +417,18 @@ impl WelcomePage {
             .child(link("welcome-settings", "Settings", 4, OpenSettings.boxed_clone(), false))
     }
 
-    /// Recent projects, one click each. Opening one asks Solo or I-mode.
+    /// Recent projects, one click each. They open Solo or with the team,
+    /// as the switch above says.
     fn render_recent_projects(&self, recent_projects: Vec<impl IntoElement>) -> impl IntoElement {
         v_flex()
             .w_full()
             .items_center()
             .gap_3()
-            .child(Label::new("Pick up where you left off").color(Color::Muted))
+            .child(
+                Label::new(if self.with_team { "Recent · opens with your team" } else { "Recent · opens Solo" })
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
             .child(h_flex().w_full().justify_center().flex_wrap().gap_2().children(recent_projects))
     }
 
@@ -386,7 +471,8 @@ impl Render for WelcomePage {
         let palette = Palette::of(cx);
         // Tab order: the three buttons on the two cards, recent projects,
         // then the quiet links.
-        let recent_tab_start = 3;
+        let account = cx.try_global::<IAccount>().and_then(|account| account.0.clone());
+        let recent_tab_start = 4;
         let recent_projects = self
             .recent_workspaces
             .as_ref()
@@ -399,13 +485,10 @@ impl Render for WelcomePage {
             })
             .collect::<Vec<_>>();
         let links_tab_start = recent_tab_start + recent_projects.len();
-        let headline = |text: &'static str, colour: Hsla| {
-            div()
-                .text_size(rems(2.75))
-                .line_height(relative(1.1))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colour)
-                .child(text)
+        let art = if cx.theme().appearance().is_light() {
+            "images/i_home_art_light.svg"
+        } else {
+            "images/i_home_art_dark.svg"
         };
 
         h_flex()
@@ -415,8 +498,17 @@ impl Render for WelcomePage {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::open_recent_project))
             .size_full()
+            .relative()
             .bg(palette.page)
             .justify_center()
+            // i-ide.dev's backdrop: lines that fan out at the top and bottom
+            // and pinch to a stem, an I drawn from many paths.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(gpui::img(art).size_full().object_fit(gpui::ObjectFit::Fill)),
+            )
             .child(
                 v_flex()
                     .id("welcome-content")
@@ -428,23 +520,37 @@ impl Render for WelcomePage {
                     .justify_center()
                     .overflow_y_scroll()
                     .child(
-                        // The same opening as i-ide.dev.
+                        // i-ide.dev's mark, nothing else: the page is for getting in.
                         v_flex()
                             .w_full()
                             .items_center()
-                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(56_f32)))
-                            .child(div().mt_6().child(headline("Build together.", palette.text)))
-                            .child(headline("Every AI in sync.", palette.muted))
-                            .child(div().mt_5().child(Label::new("How do you want to work today?").size(LabelSize::Large).color(Color::Muted))),
+                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(72_f32)).color(Color::Default))
+                            .children(account.clone().map(|name| {
+                                h_flex()
+                                    .mt_5()
+                                    .gap_1p5()
+                                    .child(div().size_1p5().rounded_full().bg(palette.accent))
+                                    .child(
+                                        Label::new(if name.is_empty() { "Signed in".to_string() } else { format!("Signed in as {name}") })
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                            })),
                     )
-                    .child(self.render_mode_cards(0, palette))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_center()
+                            .when(account.is_none(), |this| this.child(self.render_sign_in(0, palette)))
+                            .when(account.is_some(), |this| this.child(self.render_work_switch(0, palette, cx))),
+                    )
                     .when(!recent_projects.is_empty(), |this| this.child(self.render_recent_projects(recent_projects)))
                     .child(
                         v_flex()
                             .w_full()
                             .items_center()
                             .gap_2()
-                            .child(Label::new("You can switch between Solo and I-mode at any time.").size(LabelSize::Small).color(Color::Muted))
+                            .child(Label::new("Switch between Solo and Team any time from the top bar.").size(LabelSize::Small).color(Color::Muted))
                             .child(self.render_quiet_links(links_tab_start)),
                     ),
             )

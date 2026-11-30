@@ -713,6 +713,17 @@ pub fn authorize_file_edit(
             }
         }
 
+        // Each AI works on its own task. A file in a teammate's open task is
+        // changed only when its person says so, whatever the settings allow.
+        let teammate = cx.update(|cx| action_log::file_claims::teammate_owner(cx, &path_owned.to_string_lossy()));
+        if let Some(owner) = teammate {
+            let authorize = cx.update(|cx| {
+                let context = ToolPermissionContext::new(&tool_name, vec![path_owned.to_string_lossy().to_string()]);
+                event_stream.authorize_always_prompt(format!("{title} (it's in {owner}'s task)"), context, cx)
+            });
+            return authorize.await;
+        }
+
         let explicitly_allowed = matches!(decision, ToolPermissionDecision::Allow);
 
         // Check sensitive settings asynchronously. Short-circuit on the

@@ -22984,6 +22984,7 @@ dependencies = [
  "credentials_provider",
  "futures 0.3.34",
  "gpui",
+ "log",
  "paths",
  "release_channel",
  "serde_json",

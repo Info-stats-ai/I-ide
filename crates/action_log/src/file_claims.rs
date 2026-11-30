@@ -7,8 +7,10 @@
 //! file clash when either covers the whole file or they share a definition.
 //! People typing are never blocked; this only coordinates agents.
 
+use futures::{FutureExt as _, channel::oneshot, future::BoxFuture};
 use gpui::{App, Global, SharedString};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Which of this user's own agents holds a file.
@@ -63,6 +65,141 @@ struct FileClaims {
     // in one file at once, on different definitions.
     local: HashMap<String, Vec<LocalClaim>>,
     team: HashMap<String, Vec<TeamClaim>>,
+    // What the team's server already confirmed is ours, per file and agent
+    // (empty: the whole file), so each definition is asked about once.
+    confirmed: HashMap<String, Vec<(LocalAgent, Vec<String>)>>,
+    // Files an agent changed while the server couldn't confirm nobody else
+    // was: they wait for their owner's look instead of syncing on their own.
+    unconfirmed: HashSet<String>,
+    // Files in teammates' open tasks, and whose task: an agent works on its
+    // own task, and asks its person before changing one of these.
+    teammate_tasks: HashMap<String, SharedString>,
+}
+
+/// Replaces the files in teammates' open tasks (path -> whose task).
+pub fn set_teammate_tasks(cx: &mut App, owners: HashMap<String, SharedString>) {
+    cx.default_global::<FileClaims>().teammate_tasks = owners;
+}
+
+/// Whose task `path` belongs to, when it's a teammate's. Task files are
+/// project-relative and may or may not start with the project folder, so
+/// either path may be a suffix of the other.
+pub fn teammate_owner(cx: &App, path: &str) -> Option<SharedString> {
+    let path = path.trim_start_matches("./");
+    let tasks = &cx.try_global::<FileClaims>()?.teammate_tasks;
+    tasks
+        .iter()
+        .find(|(owned, _)| {
+            let owned = owned.trim_start_matches("./");
+            !owned.is_empty()
+                && (owned == path || path.ends_with(&format!("/{owned}")) || owned.ends_with(&format!("/{path}")))
+        })
+        .map(|(_, owner)| owner.clone())
+}
+
+/// The server's answer to "may this agent change these definitions?".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimAnswer {
+    /// Ours: nobody else's agent holds any of it.
+    Granted,
+    /// Someone else's agent got there first.
+    Taken(Conflict),
+    /// No answer in time (slow or no connection). The agent may go ahead,
+    /// but its change waits for review instead of syncing on its own.
+    Unconfirmed,
+}
+
+/// How long an agent waits for the server before going ahead unconfirmed.
+/// The answer normally takes one round trip (about 0.1 s), while the agent
+/// is still writing the new code.
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Asks the team's server for a claim: path, definitions (empty: whole
+/// file), and which agent. Set while connected to a server that can answer.
+pub type Confirm = Rc<dyn Fn(&mut App, String, Vec<String>, LocalAgent) -> oneshot::Receiver<ClaimAnswer>>;
+
+struct ClaimConfirmer {
+    owner: u64,
+    confirm: Confirm,
+}
+
+impl Global for ClaimConfirmer {}
+
+/// While in a team session, every agent's first edit to a definition asks
+/// the server first. `owner` lets the same caller clear it later.
+pub fn set_confirmer(cx: &mut App, owner: u64, confirm: Confirm) {
+    cx.set_global(ClaimConfirmer { owner, confirm });
+}
+
+pub fn clear_confirmer(cx: &mut App, owner: u64) {
+    if cx.try_global::<ClaimConfirmer>().is_some_and(|confirmer| confirmer.owner == owner) {
+        cx.remove_global::<ClaimConfirmer>();
+    }
+    let claims = cx.default_global::<FileClaims>();
+    claims.confirmed.clear();
+}
+
+/// Whether `agent` may change `symbols` in `path` (empty: anywhere in it),
+/// as the team's server sees it. The server answers requests in order, so of
+/// two agents asking for the same definition only the first gets it. Outside
+/// a team session, and for what was already confirmed, the answer is
+/// immediate.
+pub fn confirm_claim(cx: &mut App, path: &str, symbols: &[String], agent: LocalAgent) -> BoxFuture<'static, ClaimAnswer> {
+    let Some(confirm) = cx.try_global::<ClaimConfirmer>().map(|confirmer| confirmer.confirm.clone()) else {
+        return futures::future::ready(ClaimAnswer::Granted).boxed();
+    };
+    let already = cx
+        .try_global::<FileClaims>()
+        .and_then(|claims| claims.confirmed.get(path))
+        .is_some_and(|held| {
+            held.iter().any(|(holder, held_symbols)| {
+                *holder == agent
+                    && (held_symbols.is_empty()
+                        || (!symbols.is_empty() && symbols.iter().all(|symbol| held_symbols.contains(symbol))))
+            })
+        });
+    if already {
+        return futures::future::ready(ClaimAnswer::Granted).boxed();
+    }
+    let answer = confirm(cx, path.to_string(), symbols.to_vec(), agent);
+    let timeout = cx.background_executor().timer(CONFIRM_TIMEOUT);
+    async move {
+        futures::select_biased! {
+            answer = answer.fuse() => answer.unwrap_or(ClaimAnswer::Unconfirmed),
+            _ = timeout.fuse() => ClaimAnswer::Unconfirmed,
+        }
+    }
+    .boxed()
+}
+
+/// Records that the server gave `agent` these definitions of `path`.
+pub fn note_confirmed(cx: &mut App, path: String, symbols: Vec<String>, agent: LocalAgent) {
+    let held = cx.default_global::<FileClaims>().confirmed.entry(path).or_default();
+    match held.iter_mut().find(|(holder, _)| *holder == agent) {
+        Some((_, existing)) if existing.is_empty() || symbols.is_empty() => existing.clear(),
+        Some((_, existing)) => {
+            for symbol in symbols {
+                if !existing.contains(&symbol) {
+                    existing.push(symbol);
+                }
+            }
+        }
+        None => held.push((agent, symbols)),
+    }
+}
+
+/// An agent changed `path` without the server's go-ahead.
+pub fn mark_unconfirmed(cx: &mut App, path: String) {
+    cx.default_global::<FileClaims>().unconfirmed.insert(path);
+}
+
+pub fn is_unconfirmed(cx: &App, path: &str) -> bool {
+    cx.try_global::<FileClaims>().is_some_and(|claims| claims.unconfirmed.contains(path))
+}
+
+/// Its owner looked and sent it anyway.
+pub fn clear_unconfirmed(cx: &mut App, path: &str) {
+    cx.default_global::<FileClaims>().unconfirmed.remove(path);
 }
 
 impl Global for FileClaims {}
@@ -203,7 +340,9 @@ pub fn finish_turn(cx: &mut App, agent: LocalAgent) {
 }
 
 pub fn release_local(cx: &mut App, path: &str) {
-    cx.default_global::<FileClaims>().local.remove(path);
+    let claims = cx.default_global::<FileClaims>();
+    claims.local.remove(path);
+    claims.confirmed.remove(path);
 }
 
 /// This user's live claims — path, agent, and the definitions claimed (empty:
@@ -292,6 +431,56 @@ pub fn clear_claims(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn the_server_decides_who_gets_the_code(cx: &mut gpui::TestAppContext) {
+        let agent = LocalAgent::AgentPanel { thread: 1 };
+        let symbols = vec!["Cart.checkout".to_string()];
+        // Outside a team session nothing is asked: yes at once.
+        let answer = cx.update(|cx| confirm_claim(cx, "cart.py", &symbols, agent));
+        assert_eq!(answer.await, ClaimAnswer::Granted);
+
+        // In a session, the server's answer is what counts.
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let replies: Rc<std::cell::RefCell<Vec<oneshot::Sender<ClaimAnswer>>>> = Rc::default();
+        cx.update(|cx| {
+            let (asked, replies) = (asked.clone(), replies.clone());
+            set_confirmer(
+                cx,
+                7,
+                Rc::new(move |_cx: &mut App, _path: String, _symbols: Vec<String>, _agent: LocalAgent| {
+                    asked.set(asked.get() + 1);
+                    let (reply, answer) = oneshot::channel();
+                    replies.borrow_mut().push(reply);
+                    answer
+                }),
+            )
+        });
+        let answer = cx.update(|cx| confirm_claim(cx, "cart.py", &symbols, agent));
+        let taken = Conflict { holder: "Bob's AI".into(), symbols: symbols.clone(), teammate: true };
+        replies.borrow_mut().remove(0).send(ClaimAnswer::Taken(taken.clone())).ok();
+        assert_eq!(answer.await, ClaimAnswer::Taken(taken));
+
+        // No answer in time: the agent goes ahead, unconfirmed.
+        let answer = cx.update(|cx| confirm_claim(cx, "cart.py", &symbols, agent));
+        cx.executor().advance_clock(CONFIRM_TIMEOUT + Duration::from_millis(10));
+        assert_eq!(answer.await, ClaimAnswer::Unconfirmed);
+
+        // Once granted, the same code isn't asked about again.
+        cx.update(|cx| note_confirmed(cx, "cart.py".to_string(), symbols.clone(), agent));
+        let before = asked.get();
+        let answer = cx.update(|cx| confirm_claim(cx, "cart.py", &symbols, agent));
+        assert_eq!(answer.await, ClaimAnswer::Granted);
+        assert_eq!(asked.get(), before);
+        // A different function still asks.
+        let _pending = cx.update(|cx| confirm_claim(cx, "cart.py", &["Cart.add".to_string()], agent));
+        assert_eq!(asked.get(), before + 1);
+
+        // Leaving the session stops the asking.
+        cx.update(|cx| clear_confirmer(cx, 7));
+        let answer = cx.update(|cx| confirm_claim(cx, "cart.py", &["Cart.add".to_string()], agent));
+        assert_eq!(answer.await, ClaimAnswer::Granted);
+    }
 
     #[gpui::test]
     fn one_agent_per_file(cx: &mut gpui::TestAppContext) {

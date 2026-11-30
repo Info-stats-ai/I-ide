@@ -110,7 +110,7 @@ mod tests {
                 [("a", Kind::Task), ("b", Kind::Task), ("a", Kind::Action), ("b", Kind::Stopped)]
             );
             assert_eq!(since(cx, all[2].seq), vec![all[3].clone()]);
-            for index in 0..200 {
+            for index in 0..KEEP + 50 {
                 record(cx, "a", Kind::Action, format!("step {index}"));
             }
             assert_eq!(since(cx, 0).len(), KEEP);
