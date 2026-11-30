@@ -12047,9 +12047,11 @@ fn collect_flush_tasks(
 }
 
 fn parse_pixel_position_env_var(value: &str) -> Option<Point<Pixels>> {
+    // Signed: a display left of or above the main one has negative
+    // coordinates.
     let mut parts = value.split(',');
-    let x: usize = parts.next()?.parse().ok()?;
-    let y: usize = parts.next()?.parse().ok()?;
+    let x: i32 = parts.next()?.trim().parse().ok()?;
+    let y: i32 = parts.next()?.trim().parse().ok()?;
     Some(point(px(x as f32), px(y as f32)))
 }
 
