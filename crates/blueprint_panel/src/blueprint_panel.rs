@@ -917,15 +917,17 @@ fn account_name_key(user_id: &str) -> String {
 fn rail_dot(color: gpui::Hsla, filled: bool, background: gpui::Hsla) -> Div {
     // The line is the list's left border; content starts 17px right of it
     // (1px border + 16px padding), so -20px puts the 7px dot on the line.
+    // A hollow ring, 11px, centred on the line; `filled` only deepens it.
+    let _ = filled;
     div()
         .absolute()
-        .left(gpui::px(-20.))
-        .top(gpui::px(7.))
-        .size(gpui::px(7.))
+        .left(gpui::px(-22.))
+        .top(gpui::px(4.))
+        .size(gpui::px(11.))
         .rounded_full()
-        .border_1()
+        .border_2()
         .border_color(color)
-        .bg(if filled { color } else { background })
+        .bg(background)
 }
 
 /// The line a Team activity list hangs on.
@@ -935,15 +937,17 @@ fn rail(cx: &App) -> Div {
 
 /// A branch off a Team activity item: a short line, an icon, a few words.
 fn feed_branch(icon: IconName, color: Color, text: impl Into<SharedString>, cx: &App) -> Div {
+    let line = cx.theme().colors().border_variant;
     h_flex()
         .ml_1()
-        .pl_3()
-        .py_px()
-        .gap_1()
+        .py_0p5()
+        .gap_1p5()
         .border_l_1()
-        .border_color(cx.theme().colors().border_variant)
+        .border_color(line)
+        // └─ : a short tick from the branch line to the icon.
+        .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(line))
         .child(Icon::new(icon).size(IconSize::XSmall).color(color))
-        .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted).truncate()))
+        .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(text).size(LabelSize::Small).color(Color::Muted).truncate()))
 }
 
 fn capitalize_first(text: &str) -> String {
@@ -2244,7 +2248,7 @@ enum ConversationEntry {
     // A reply still being written; its text and step are in `live_replies`.
     Live(u64),
     // Code this person's AI just wrote: the new file, or what changed.
-    CodeChange { path: SharedString, created: bool, markdown: Entity<Markdown> },
+    CodeChange { path: SharedString, created: bool, added: usize, removed: usize, markdown: Entity<Markdown> },
     // A command this person's AI ran, with what it printed.
     Terminal { command: SharedString, failed: bool, markdown: Entity<Markdown> },
     // A line from I-IDE with a tone of its own (see `NoticeTone`).
@@ -3722,6 +3726,13 @@ impl BlueprintPanel {
             }
             shown.join("\n")
         };
+        let (added, removed) = match tool {
+            "create_file" => (input["content"].as_str().unwrap_or_default().lines().count(), 0),
+            _ => (
+                input["new_str"].as_str().unwrap_or_default().lines().count(),
+                input["old_str"].as_str().unwrap_or_default().lines().count(),
+            ),
+        };
         let (created, body) = match tool {
             "create_file" => {
                 let content = input["content"].as_str().unwrap_or_default();
@@ -3740,7 +3751,7 @@ impl BlueprintPanel {
             _ => return,
         };
         let markdown = self.markdown(redact_secrets(&body).into(), cx);
-        self.push_conversation(ConversationEntry::CodeChange { path: path.to_string().into(), created, markdown }, cx);
+        self.push_conversation(ConversationEntry::CodeChange { path: path.to_string().into(), created, added, removed, markdown }, cx);
     }
 
     /// Shows a command the AI ran and what it printed, like the Agent
@@ -13696,7 +13707,7 @@ impl BlueprintPanel {
                     cx,
                 )
             }
-            ConversationEntry::CodeChange { path, created, markdown } => {
+            ConversationEntry::CodeChange { path, created, added, removed, markdown } => {
                 let key = markdown.entity_id();
                 let expanded = self.expanded_steps.contains(&key);
                 let open_path = path.to_string();
@@ -13705,8 +13716,13 @@ impl BlueprintPanel {
                     key,
                     if *created { IconName::FileCode } else { IconName::Pencil },
                     Color::Accent,
-                    Label::new(path.clone()).size(LabelSize::Small).buffer_font(cx).truncate().into_any_element(),
-                    Some((if *created { "created" } else { "changed" }, Color::Muted)),
+                    h_flex()
+                        .gap_1()
+                        .child(Label::new(format!("{} {}", if *created { "Created" } else { "Changed" }, path.rsplit('/').next().unwrap_or(path))).size(LabelSize::Small).color(Color::Muted).truncate())
+                        .child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
+                        .when(*removed > 0, |this| this.child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted)))
+                        .into_any_element(),
+                    None,
                     expanded.then(|| {
                         div()
                             .max_h(gpui::px(320.))
@@ -13759,13 +13775,13 @@ impl BlueprintPanel {
                     .id(id.clone())
                     .ml_4()
                     .mr_2()
-                    .pl_3()
                     .py_0p5()
                     .gap_1p5()
                     .border_l_1()
                     .border_color(colors.border_variant)
+                    .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(colors.border_variant))
                     .child(Icon::new(icon).size(IconSize::XSmall).color(color))
-                    .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(summary.clone()).size(LabelSize::Small).color(Color::Muted).truncate()))
+                    .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(capitalize_first(summary)).size(LabelSize::Small).color(Color::Muted).truncate()))
                     .into_any_element()
             }
             ConversationEntry::SharedFiles { sender, created } => {
@@ -13790,6 +13806,30 @@ impl BlueprintPanel {
             } => {
                 let colors = cx.theme().colors();
                 let is_own = self.is_own_sender(sender);
+                // What this person (or their AI) sent is a branch of the work
+                // above it, not a box: "Sent money.py +12".
+                if is_own {
+                    let colors = cx.theme().colors();
+                    let open_path = path.to_string();
+                    return h_flex()
+                        .id(id)
+                        .ml_4()
+                        .mr_2()
+                        .py_0p5()
+                        .gap_1p5()
+                        .border_l_1()
+                        .border_color(colors.border_variant)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors.ghost_element_hover))
+                        .tooltip(Tooltip::text("Sent to the team. Click to open it."))
+                        .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx)))
+                        .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(colors.border_variant))
+                        .child(Icon::new(IconName::ArrowUp).size(IconSize::XSmall).color(Color::Accent))
+                        .child(Label::new(format!("Sent {}", path.rsplit('/').next().unwrap_or(path))).size(LabelSize::Small).color(Color::Muted))
+                        .child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
+                        .when(*removed > 0, |this| this.child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted)))
+                        .into_any_element();
+                }
                 let author = self.author_label(sender, origin.as_deref());
                 let review_path = path.clone();
                 // Applied: show what their sync changed in the file. Kept:
@@ -14351,7 +14391,6 @@ impl BlueprintPanel {
             .id(id)
             .ml_4()
             .mr_2()
-            .pl_3()
             .border_l_1()
             .border_color(colors.border_variant)
             .child(
@@ -14362,11 +14401,8 @@ impl BlueprintPanel {
                     .rounded_sm()
                     .cursor_pointer()
                     .hover(|style| style.bg(colors.ghost_element_hover))
-                    .child(
-                        Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
+                    .tooltip(Tooltip::text(if expanded { "Hide the detail" } else { "Show the detail" }))
+                    .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(colors.border_variant))
                     .child(Icon::new(icon).size(IconSize::XSmall).color(icon_color))
                     .child(div().flex_1().min_w(gpui::px(0.)).child(what))
                     .children(result.map(|(text, color)| Label::new(text).size(LabelSize::XSmall).color(color)))
@@ -14379,7 +14415,7 @@ impl BlueprintPanel {
                         cx.notify();
                     })),
             )
-            .children(detail.map(|detail| div().pl_4().pb_1().child(detail)))
+            .children(detail.map(|detail| div().pl_6().pb_1().child(detail)))
             .into_any_element()
     }
 
