@@ -15407,12 +15407,29 @@ impl BlueprintPanel {
                     .id(SharedString::from(format!("blueprint_task_head_{}", task.id)))
                     .gap_1p5()
                     .cursor_pointer()
-                    .child(
+                    .child({
+                        let next = match task.status.as_str() {
+                            "done" => "todo",
+                            "in_progress" => "done",
+                            _ => "in_progress",
+                        };
+                        let cycle_id = task.id.clone();
                         div()
                             .id(SharedString::from(format!("blueprint_task_status_{}", task.id)))
                             .child(Icon::new(status_icon).size(IconSize::Small).color(status_color))
-                            .tooltip(Tooltip::text(status_label)),
-                    )
+                            .when(can_update, |this| {
+                                this.cursor_pointer().on_click(cx.listener(move |panel, _, _, cx| {
+                                    cx.stop_propagation();
+                                    panel.set_task_status(cycle_id.clone(), next, cx);
+                                }))
+                            })
+                            .tooltip(Tooltip::text(match (can_update, next) {
+                                (false, _) => status_label.to_string(),
+                                (true, "in_progress") => "To do · click to start".to_string(),
+                                (true, "done") => "Doing · click to mark done".to_string(),
+                                _ => "Done · click to reopen".to_string(),
+                            }))
+                    })
                     .child(
                         div().flex_1().min_w(gpui::px(0.)).child(
                             Label::new(task.title.clone())
@@ -17359,10 +17376,30 @@ impl BlueprintPanel {
                                     ),
                                     _ => (icon, color, format!("{}: {help}", capitalize_first(pill))),
                                 };
+                                let act_path = path.clone();
+                                let act_base = review_base.clone();
+                                let act_label = review_label.clone();
+                                let act_state = state;
+                                let act_conflict = holds_conflict;
                                 div()
                                     .id(SharedString::from(format!("blueprint_file_pill_{index}")))
+                                    .cursor_pointer()
                                     .child(Icon::new(icon).size(IconSize::Small).color(color))
                                     .tooltip(Tooltip::text(tip))
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if act_conflict {
+                                            panel.ask_ai_to_merge(&act_path, window, cx);
+                                        } else if act_state == Some(FileSyncState::NotSent) {
+                                            panel.share_files_from_disk(vec![act_path.clone()], false, cx);
+                                        } else if act_state == Some(FileSyncState::ToReview)
+                                            && let Some(base) = act_base.clone()
+                                        {
+                                            panel.open_change_review(act_path.clone(), base, act_label.clone(), review_color, window, cx);
+                                        } else {
+                                            panel.open_project_file(&act_path, window, cx);
+                                        }
+                                    }))
                             })
                             .child(
                                 div()
