@@ -16485,6 +16485,19 @@ impl BlueprintPanel {
             .into_any_element()
     }
 
+    /// A branch naming a file: a click opens it in the editor.
+    fn file_branch(&self, icon: IconName, color: Color, path: &str, label: String, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        let open_path = path.to_string();
+        feed_branch(icon, color, label, cx)
+            .id(SharedString::from(format!("blueprint_file_branch_{path}")))
+            .cursor_pointer()
+            .hover(move |style| style.bg(colors.ghost_element_hover))
+            .tooltip(Tooltip::text(format!("Open {path}")))
+            .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx)))
+            .into_any_element()
+    }
+
     /// Who's here, as one item; a branch per teammate who has a file open.
     fn feed_people(&self, cx: &Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
@@ -16540,7 +16553,11 @@ impl BlueprintPanel {
                     (IconName::File, Color::Muted)
                 };
                 let file = path.map(|path| path.rsplit('/').next().unwrap_or(path).to_string()).unwrap_or_default();
-                Some(feed_branch(icon, color, format!("{} · {file}", self.display_name(peer)), cx))
+                let label = format!("{} · {file}", self.display_name(peer));
+                Some(match path {
+                    Some(path) => self.file_branch(icon, color, path, label, cx),
+                    None => feed_branch(icon, color, label, cx).into_any_element(),
+                })
             }))
             .into_any_element()
     }
@@ -16586,6 +16603,7 @@ impl BlueprintPanel {
                     .child(
                         h_flex()
                             .id(id("head"))
+                            .group(SharedString::from(format!("blueprint_run_group_{key}")))
                             .gap_1p5()
                             .cursor_pointer()
                             .child(Icon::new(status_icon).size(IconSize::XSmall).color(status_color))
@@ -16633,10 +16651,15 @@ impl BlueprintPanel {
                                         })),
                                 )
                             })
+                            // Flagging is rare: the icon shows on hover.
                             .children(
                                 (run.is_finished() && (!own || run.shared))
                                     .then(|| self.run_flag_key(run))
-                                    .and_then(|key| self.flag_button(&key, cx)),
+                                    .and_then(|key| self.flag_button(&key, cx))
+                                    .map(|flag| {
+                                        let group = SharedString::from(format!("blueprint_run_group_{key}"));
+                                        div().invisible().group_hover(group, |style| style.visible()).child(flag)
+                                    }),
                             )
                             .when(own && run.is_finished() && !changes.is_empty(), |this| {
                                 let run = run.clone();
@@ -16663,7 +16686,7 @@ impl BlueprintPanel {
                     .children(run.files.iter().take(3).map(|file| {
                         let name = file.rsplit('/').next().unwrap_or(file).to_string();
                         let (icon, color) = if run.status == RUN_RUNNING { (IconName::Lock, Color::Warning) } else { (IconName::Pencil, Color::Muted) };
-                        feed_branch(icon, color, name, cx)
+                        self.file_branch(icon, color, file, name, cx)
                     }))
                     .when(run.files.len() > 3, |this| {
                         this.child(feed_branch(IconName::File, Color::Muted, format!("{} more", run.files.len() - 3), cx))
@@ -16815,7 +16838,7 @@ impl BlueprintPanel {
                 this.children(done.iter().map(|task| feed_branch(IconName::Check, Color::Success, task.title.clone(), cx)))
                     .children(synced.iter().map(|path| {
                         let name = path.rsplit('/').next().unwrap_or(path).to_string();
-                        feed_branch(IconName::File, Color::Muted, name, cx)
+                        self.file_branch(IconName::File, Color::Muted, path, name, cx)
                     }))
             })
             .into_any_element()
