@@ -3172,6 +3172,10 @@ pub struct BlueprintPanel {
     // The chat whose AI wrote each of those files, so "Sent ..." lands in
     // that chat and not in whichever one is on screen.
     agent_path_chat: HashMap<String, String>,
+    // Files this person's AI was turned away from because a teammate's AI
+    // had them, with the chat it was working in: when one frees up after
+    // that AI has stopped, the person is told there.
+    blocked_on_files: HashMap<String, String>,
     // Files whose last commit was looked up for their first share.
     first_shares_checked: HashSet<String>,
     // Answers picked so far to a plan's clarifying questions, by the
@@ -3754,6 +3758,7 @@ impl BlueprintPanel {
                 branch_activity: VecDeque::new(),
                 agent_written_paths: HashSet::default(),
                 agent_path_chat: HashMap::default(),
+                blocked_on_files: HashMap::default(),
                 first_shares_checked: HashSet::default(),
                 plan_answers: HashMap::default(),
                 agent_edits_to_save: HashSet::default(),
@@ -7019,6 +7024,7 @@ impl BlueprintPanel {
         self.first_shares_checked.clear();
         self.plan_answers.clear();
         self.peer_agent_activity.clear();
+        self.blocked_on_files.clear();
         self.peer_track.clear();
         self.peer_commits.clear();
         self.sent_track = None;
@@ -8949,6 +8955,7 @@ impl BlueprintPanel {
                                     }
                                     file_claims::ClaimAnswer::Taken(conflict) => {
                                         let holder = conflict.describe();
+                                        this.update(cx, |panel, _| panel.blocked_on_files.insert(path.clone(), panel.active_chat.clone()))?;
                                         Some(AgentToolResult::failure(
                                             format!(
                                                 "{path} is being edited right now by {holder}, who asked first. Don't change \
@@ -10327,6 +10334,7 @@ impl BlueprintPanel {
                     },
                     cx,
                 );
+                self.blocked_on_files.insert(path.clone(), self.active_chat.clone());
             }
             let holder = conflict.describe();
             return Some(AgentToolResult::failure(
@@ -10339,6 +10347,8 @@ impl BlueprintPanel {
             ));
         }
         file_claims::claim_locally_in(cx, path.clone(), symbols, file_claims::LocalAgent::TeamAgent);
+        // It got the file after all: nothing left to come back for.
+        self.blocked_on_files.remove(&path);
         let editor = editor?;
         let current = editor.read(cx).text(cx);
         let updated = match tool_name {
@@ -10514,6 +10524,33 @@ impl BlueprintPanel {
             }
         }
         file_claims::set_team_claims(cx, others);
+        // Work this person's AI left because a teammate's AI had the file:
+        // once the file is free and that AI has stopped, the person is told,
+        // in the chat where it was asked. An AI still running hears it in its
+        // own live update.
+        let free_now: Vec<(String, String)> = self
+            .blocked_on_files
+            .iter()
+            .filter(|(path, _)| {
+                !claims
+                    .iter()
+                    .any(|claim| claim.path == **path && claim.user_id.as_deref().is_some_and(|user_id| !self.is_own_sender(user_id)))
+            })
+            .map(|(path, chat)| (path.clone(), chat.clone()))
+            .collect();
+        for (path, chat) in free_now {
+            self.blocked_on_files.remove(&path);
+            if self.ai_running_in(&chat) {
+                continue;
+            }
+            let back = self.enter_chat(&chat);
+            self.push_notice(
+                NoticeTone::NeedsYou,
+                format!("{path} is free now. Say \u{201c}continue\u{201d} and your AI finishes there.").into(),
+                cx,
+            );
+            self.leave_chat(back, cx);
+        }
         // What teammates' agents let go of, for "just freed up".
         for old in &self.team_claims {
             let Some(user_id) = old.user_id.as_deref() else { continue };
@@ -26918,6 +26955,32 @@ mod tests {
         assert!(looks_like_join_code("k7q f3m"));
         assert!(!looks_like_join_code("K7QF3-MXP2A"), "the old long kind is an invite no more");
         assert!(short_invite_link("K7Q-F3M").ends_with("/j/K7QF3M"));
+    }
+
+    #[gpui::test]
+    async fn a_file_a_teammates_ai_let_go_of_is_announced_to_the_person_who_was_turned_away(cx: &mut gpui::TestAppContext) {
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        let said_free = |panel: &BlueprintPanel| {
+            panel
+                .conversation
+                .iter()
+                .any(|entry| matches!(entry, ConversationEntry::Notice { text, .. } if text.contains("shop/cart.py is free now")))
+        };
+        panel.update(cx, |panel, cx| {
+            panel.connection = ConnectionState::Connected;
+            // This person's AI was turned away from the file and has stopped.
+            panel.blocked_on_files.insert("shop/cart.py".to_string(), String::new());
+            panel.handle_incoming_text(
+                r#"{"type":"claims","claims":[{"path":"shop/cart.py","holder":"I-mode agent","user_id":"alice","symbols":[]}]}"#.to_string(),
+                cx,
+            );
+            assert!(!said_free(panel), "still held: nothing to say yet");
+            assert!(panel.blocked_on_files.contains_key("shop/cart.py"));
+            panel.handle_incoming_text(r#"{"type":"claims","claims":[]}"#.to_string(), cx);
+            assert!(said_free(panel), "the person is told once it's free");
+            assert!(panel.blocked_on_files.is_empty(), "and only once");
+        });
     }
 
     #[test]
