@@ -383,6 +383,10 @@ fn step_look(step: &AgentStep) -> (IconName, String) {
 fn command_look(command: &str) -> String {
     let command = first_line_plain(command);
     let lowered = command.to_lowercase();
+    // The person said no to the command: it never ran.
+    if lowered.trim() == "command declined" {
+        return "You declined a command".to_string();
+    }
     if ["unittest", "pytest", "cargo test", "npm test", "yarn test", "go test", "jest", "vitest"]
         .iter()
         .any(|runner| lowered.contains(runner))
@@ -2976,6 +2980,8 @@ pub struct BlueprintPanel {
     /// Files in Team activity whose list of actions is open (a click on the
     /// arrow at the end of the file's line).
     expanded_files: HashSet<String>,
+    /// Team activity shows only this person's work while set.
+    focused_person: Option<String>,
     // Whether this person's two AIs (the Agent panel on the left, I-mode on
     // the right) know what the other is doing. They never edit the same
     // function at once either way; see `file_claims`.
@@ -3505,6 +3511,7 @@ impl BlueprintPanel {
                 agent_runs: VecDeque::new(),
                 expanded_runs: HashSet::new(),
                 expanded_files: HashSet::new(),
+                focused_person: None,
                 ais_together: db::kvp::KeyValueStore::global(cx)
                     .read_kvp(AIS_TOGETHER_KEY)
                     .log_err()
@@ -3786,8 +3793,18 @@ impl BlueprintPanel {
                 index -= 1;
             }
         }
+        // An older card about the same file loses its buttons once this
+        // one lands, so it is measured again.
+        let older = match &entry {
+            ConversationEntry::FileSync { path, .. } => self.newest_sync_card(path),
+            _ => None,
+        };
         self.conversation.insert(index, entry);
         self.conversation_list.splice(index..index, 1);
+        if let Some(older) = older {
+            let older = if older >= index { older + 1 } else { older };
+            self.conversation_list.splice(older..older + 1, 1);
+        }
     }
 
     /// Starts showing an AI reply as it's written. Returns its id.
@@ -9532,9 +9549,9 @@ impl BlueprintPanel {
         self.show_toast(NoticeTone::Progress, format!("Asking your AI to update the calls to {}…", known.change.name).into(), cx);
         self.ask_ai(
             format!(
-                "{who} {what}. My code calls it here:\n{places}\nUpdate each of these calls to work with the new version. \
+                "Update my calls to {}\n{who} {what}. My code calls it here:\n{places}\nUpdate each of these calls to work with the new version. \
                  Don't change {} itself: it's {who}'s. Run the tests afterwards if there are any.",
-                known.path
+                known.change.name, known.path
             ),
             window,
             cx,
@@ -10764,9 +10781,10 @@ impl BlueprintPanel {
         self.show_toast(NoticeTone::Progress, format!("Asking your AI to update the calls to {}…", known.change.name).into(), cx);
         self.ask_ai(
             format!(
-                "{what}. Code still calls the old version here:\n{places}\nUpdate each call so it works with the new version. \
+                "Update the calls to {}\n{what}. Code still calls the old version here:\n{places}\nUpdate each call so it works with the new version. \
                  Some of these files are teammates' (named in brackets): change only the calls, nothing else. \
-                 Run the tests afterwards if there are any."
+                 Run the tests afterwards if there are any.",
+                known.change.name
             ),
             window,
             cx,
@@ -11201,7 +11219,7 @@ impl BlueprintPanel {
         };
         self.ask_ai(
             format!(
-                "After {} to {}, these tests fail: {}.\nOutput:\n{}\nFind out why and fix it.{caution} Run the tests again when done.",
+                "Fix the failing tests\nAfter {} to {}, these tests fail: {}.\nOutput:\n{}\nFind out why and fix it.{caution} Run the tests again when done.",
                 self.change_by_in_sentence(&run.sender, run.origin.as_deref()),
                 run.paths.join(", "),
                 run.files.join(", "),
@@ -11271,10 +11289,19 @@ impl BlueprintPanel {
 
     /// The card in the chat for a teammate's version of `path` that hasn't
     /// been taken yet, if there is one.
+    /// The newest card in the chat about `path`, whoever sent it.
+    fn newest_sync_card(&self, path: &str) -> Option<usize> {
+        self.conversation
+            .iter()
+            .rposition(|entry| matches!(entry, ConversationEntry::FileSync { path: card_path, .. } if card_path == path))
+    }
+
+    /// The card holding a teammate's version of `path` that this person
+    /// hasn't taken yet. An older card doesn't count once a newer version of
+    /// the file has come in: taking it would put back out-of-date code.
     fn pending_sync_card(&self, path: &str) -> Option<usize> {
-        self.conversation.iter().rposition(|entry| {
-            matches!(entry, ConversationEntry::FileSync { path: card_path, applied: false, .. } if card_path == path)
-        })
+        let index = self.newest_sync_card(path)?;
+        matches!(self.conversation.get(index), Some(ConversationEntry::FileSync { applied: false, .. })).then_some(index)
     }
 
     /// Every file saved here that the team doesn't have yet.
@@ -14484,6 +14511,10 @@ impl BlueprintPanel {
                 // their additions shown as removals.
                 let review_kept = !*applied;
                 let differs = previous.as_deref() != Some(content.as_ref());
+                // A newer version of this file came in after this card: what
+                // it holds is no longer the team's, so it can't be taken or
+                // undone from here (the file's Versions list still can).
+                let outdated = self.newest_sync_card(path) != Some(index);
                 // One Sync of several files arrives as a run of entries from
                 // the same person; the first is the card, the rest are rows
                 // under it rather than a card each.
@@ -14587,9 +14618,17 @@ impl BlueprintPanel {
                             .when(*created, |this| {
                                 this.child(Label::new("new file").size(LabelSize::XSmall).color(Color::Muted))
                             })
-                            .child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
-                            .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
-                            .when(!applied, |this| {
+                            .when(differs, |this| {
+                                this.child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
+                                    .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
+                            })
+                            .when(!differs, |this| {
+                                this.child(Label::new("same as your copy").size(LabelSize::XSmall).color(Color::Muted))
+                            })
+                            .when(outdated && !applied, |this| {
+                                this.child(Label::new("a newer version came in").size(LabelSize::XSmall).color(Color::Muted))
+                            })
+                            .when(!applied && !outdated, |this| {
                                 this.child(
                                     Label::new(if *review {
                                         "waiting for you to review"
@@ -14618,7 +14657,7 @@ impl BlueprintPanel {
                                         }
                                     })),
                             )
-                            .when(!applied, |this| {
+                            .when(!applied && !outdated, |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!("blueprint_sync_merge_{index}")), "Merge both")
                                         .label_size(LabelSize::Small)
@@ -14639,7 +14678,7 @@ impl BlueprintPanel {
                                         })),
                                 )
                             })
-                            .when(*applied && !is_own && previous.is_some() && differs && self.confirm_restore != Some(index), |this| {
+                            .when(*applied && !is_own && !outdated && previous.is_some() && differs && self.confirm_restore != Some(index), |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!("blueprint_sync_restore_{index}")), "Restore mine")
                                         .label_size(LabelSize::Small)
@@ -17098,26 +17137,36 @@ impl BlueprintPanel {
         let mut items: Vec<AnyElement> = Vec::new();
         items.extend(self.render_notifications(cx));
         items.extend(self.render_project_history(cx));
-        items.push(self.feed_people(cx));
-        items.extend(self.render_pending_plan(cx));
-        // What needs doing now comes first.
-        items.extend(self.render_breaking_changes(cx));
-        items.extend(self.render_outgoing_impacts(cx));
-        items.extend(self.render_intents(cx));
+        items.extend(self.feed_people(cx));
+        // With one person picked, only their branch shows: their AI's
+        // work, their files, their tasks.
+        let everyone = self.focused_person.is_none();
+        if everyone {
+            items.extend(self.render_pending_plan(cx));
+            // What needs doing now comes first.
+            items.extend(self.render_breaking_changes(cx));
+            items.extend(self.render_outgoing_impacts(cx));
+            items.extend(self.render_intents(cx));
+        }
         items.extend(self.feed_runs(cx));
         items.push(self.render_files_section(true, cx).into_any_element());
-        items.extend(self.feed_tests(cx));
+        if everyone || self.test_runs.last().is_some_and(|run| self.in_focus(&run.sender)) {
+            items.extend(self.feed_tests(cx));
+        }
         items.extend(
             self.task_board
                 .tasks
                 .iter()
                 .filter(|task| task.status != "done")
+                .filter(|task| everyone || task.assignee.as_deref().is_some_and(|assignee| self.in_focus(assignee)))
                 .map(|task| self.render_task_card(task, window, cx)),
         );
-        items.extend(self.render_branches(cx));
-        items.extend(self.render_decisions(cx));
-        items.push(self.feed_finished(cx));
-        items.extend(self.feed_reading(window, cx));
+        if everyone {
+            items.extend(self.render_branches(cx));
+            items.extend(self.render_decisions(cx));
+            items.push(self.feed_finished(cx));
+            items.extend(self.feed_reading(window, cx));
+        }
         v_flex()
             .id("blueprint_activity")
             .size_full()
@@ -17202,6 +17251,17 @@ impl BlueprintPanel {
                         .on_click(cx.listener(|panel, _, _, cx| panel.toggle_project_history(cx))),
                 )
             })
+            .when(connected, |this| {
+                let board_open = self.team_board_open(cx);
+                this.child(
+                    IconButton::new("blueprint_team_board", IconName::Layout)
+                        .icon_size(IconSize::Small)
+                        .icon_color(if board_open { Color::Accent } else { Color::Muted })
+                        .toggle_state(board_open)
+                        .tooltip(Tooltip::text("Team board: everyone side by side, with the main line on top"))
+                        .on_click(cx.listener(|panel, _, window, cx| panel.toggle_team_board(window, cx))),
+                )
+            })
             .child(
                 IconButton::new("blueprint_bell", IconName::Bell)
                     .icon_size(IconSize::Small)
@@ -17231,72 +17291,384 @@ impl BlueprintPanel {
             .into_any_element()
     }
 
-    /// Who's here, as one item; a branch per teammate who has a file open.
-    fn feed_people(&self, cx: &Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors();
-        let mut others: Vec<&String> = self.connected_peers.iter().filter(|peer| !self.is_own_sender(peer) && peer.as_str() != "agent").collect();
-        others.sort_by_key(|peer| self.display_name(peer));
-        let names = if others.is_empty() {
-            "Just you".to_string()
-        } else {
-            others.iter().map(|peer| self.display_name(peer)).collect::<Vec<_>>().join(", ")
+    /// Whether two ids name the same person ("you" and this person's own
+    /// server id are one).
+    fn same_person(&self, a: &str, b: &str) -> bool {
+        a == b || (self.is_own_sender(a) && self.is_own_sender(b))
+    }
+
+    /// Whether `user_id`'s work shows: always, unless one person is picked.
+    fn in_focus(&self, user_id: &str) -> bool {
+        self.focused_person.as_deref().map_or(true, |person| self.same_person(person, user_id))
+    }
+
+    /// A click on a person shows only their branch; a second click, or a
+    /// click on the main line, shows everyone again.
+    fn toggle_person_focus(&mut self, user_id: &str, cx: &mut Context<Self>) {
+        self.focused_person = match self.focused_person.as_deref() {
+            Some(person) if self.same_person(person, user_id) => None,
+            _ => Some(user_id.to_string()),
         };
-        let i_lead = self.has_leader
-            && matches!((&self.auth, self.leader_id.as_deref()), (AuthState::LoggedIn { user_id, .. }, Some(leader)) if user_id == leader);
-        let leader = (self.has_leader && !i_lead).then(|| self.leader_id.as_deref().map(|id| self.display_name(id))).flatten();
-        v_flex()
-            .id("blueprint_feed_people")
-            .relative()
-            .gap_0p5()
-            .child(rail_dot(colors.text_accent, true, colors.panel_background))
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .child(Icon::new(IconName::UserGroup).size(IconSize::XSmall).color(Color::Muted))
-                    .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(names).size(LabelSize::Small).truncate()))
-                    .when(i_lead, |this| {
-                        this.child(
-                            div()
-                                .id("blueprint_feed_you_lead")
-                                .child(Icon::new(IconName::Star).size(IconSize::XSmall).color(Color::Warning))
-                                .tooltip(Tooltip::text("You lead this session")),
-                        )
-                    })
-                    .when_some(leader, |this, leader| {
-                        this.child(
-                            div()
-                                .id("blueprint_feed_leader")
-                                .child(Icon::new(IconName::Star).size(IconSize::XSmall).color(Color::Muted))
-                                .tooltip(Tooltip::text(format!("{leader} leads this session"))),
-                        )
-                    }),
-            )
-            .children(others.into_iter().filter_map(|peer| {
-                let agent = self.peer_agent_activity.get(peer.as_str());
-                let path = self.presence.get(peer.as_str());
-                if agent.is_none() && path.is_none() {
-                    return None;
-                }
-                let editing = self.presence_activity.get(peer.as_str()).is_some_and(|last| last.elapsed() < PRESENCE_ACTIVE_WINDOW);
-                let (icon, color) = if agent.is_some() {
-                    (IconName::Sparkle, Color::Accent)
-                } else if editing {
-                    (IconName::Pencil, Color::Warning)
-                } else {
-                    (IconName::File, Color::Muted)
-                };
-                let file = path.map(|path| path.rsplit('/').next().unwrap_or(path).to_string());
-                let name = self.display_name(peer);
-                let label = match (&file, agent.is_some()) {
-                    (Some(file), _) => format!("{name} · {file}"),
-                    (None, true) => format!("{name}'s AI is working"),
-                    (None, false) => name,
-                };
-                Some(match path {
-                    Some(path) => self.file_branch(icon, color, path, label, cx),
-                    None => feed_branch(icon, color, label, cx).into_any_element(),
+        cx.notify();
+    }
+
+    /// Everyone in the session: this person first, then teammates by name.
+    fn team_people(&self) -> Vec<String> {
+        let mut others: Vec<String> = self
+            .connected_peers
+            .iter()
+            .filter(|peer| !self.is_own_sender(peer) && peer.as_str() != "agent")
+            .cloned()
+            .collect();
+        others.sort_by_key(|peer| self.display_name(peer));
+        let mut people = vec![self.own_user_id().unwrap_or(LOCAL_SENDER_ID).to_string()];
+        people.extend(others);
+        people
+    }
+
+    fn leads(&self, user_id: &str) -> bool {
+        self.has_leader && self.leader_id.as_deref().is_some_and(|leader| self.same_person(leader, user_id))
+    }
+
+    fn ai_is_working(&self, user_id: &str) -> bool {
+        self.peer_agent_activity.contains_key(user_id)
+            || self.agent_runs.iter().any(|run| run.status == RUN_RUNNING && self.same_person(&run.user_id, user_id))
+    }
+
+    /// Whether a file row belongs to `person`'s branch: they changed the
+    /// team's version of it, or it's this person's own unsent work.
+    fn file_is_persons(&self, path: &str, status: Option<&FileSyncStatus>, person: &str) -> bool {
+        if status.and_then(|status| status.by.as_deref()).is_some_and(|by| self.same_person(by, person)) {
+            return true;
+        }
+        if self.is_own_sender(person)
+            && status.is_some_and(|status| matches!(status.state, FileSyncState::NotSent | FileSyncState::HeldBack))
+        {
+            return true;
+        }
+        self.session_changes
+            .iter()
+            .any(|change| change.path == path && change.authors.iter().any(|author| self.same_person(&author.user_id, person)))
+    }
+
+    /// The main line (what the whole team has) and one row per person, each
+    /// a branch off it. A click on a person shows only their branch.
+    fn feed_people(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let colors = cx.theme().colors();
+        let synced = self.files_in_state(FileSyncState::InSync);
+        let total = self.task_board.tasks.len();
+        let done = self.task_board.tasks.iter().filter(|task| task.status == "done").count();
+        let mut main = format!("Main · {synced} in sync");
+        if total > 0 {
+            main.push_str(&format!(" · {done}/{total} tasks"));
+        }
+        let focused = self.focused_person.is_some();
+        let mut items = vec![
+            h_flex()
+                .id("blueprint_feed_main")
+                .relative()
+                .gap_1p5()
+                .rounded_sm()
+                .when(focused, |this| {
+                    this.cursor_pointer()
+                        .hover(|style| style.bg(colors.ghost_element_hover))
+                        .tooltip(Tooltip::text("Show everyone again"))
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.focused_person = None;
+                            cx.notify();
+                        }))
                 })
-            }))
+                .when(!focused, |this| this.tooltip(Tooltip::text("Main: what the whole team has. Each person below is a branch off it.")))
+                .child(rail_dot(cx.theme().status().success, true, colors.panel_background))
+                .child(Icon::new(IconName::GitBranch).size(IconSize::XSmall).color(Color::Success))
+                .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(main).size(LabelSize::Small).truncate()))
+                .into_any_element(),
+        ];
+        for person in self.team_people() {
+            let own = self.is_own_sender(&person);
+            let name = self.display_name(&person);
+            let color = self.person_color(&person, cx);
+            let picked = self.focused_person.as_deref().is_some_and(|focus| self.same_person(focus, &person));
+            let working = self.ai_is_working(&person);
+            let path = if own { None } else { self.presence.get(person.as_str()) };
+            let editing = self.presence_activity.get(person.as_str()).is_some_and(|last| last.elapsed() < PRESENCE_ACTIVE_WINDOW);
+            let leads = self.leads(&person);
+            let focus_id = person.clone();
+            items.push(
+                v_flex()
+                    .id(SharedString::from(format!("blueprint_feed_person_{person}")))
+                    .relative()
+                    .gap_0p5()
+                    .child(rail_dot(color, true, colors.panel_background))
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("blueprint_feed_person_head_{person}")))
+                            .gap_1p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(picked, |this| this.bg(colors.ghost_element_selected))
+                            .hover(|style| style.bg(colors.ghost_element_hover))
+                            .tooltip(Tooltip::text(if picked {
+                                "Show everyone again".to_string()
+                            } else if own {
+                                "Show only your work".to_string()
+                            } else {
+                                format!("Show only {name}'s work")
+                            }))
+                            .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_person_focus(&focus_id, cx)))
+                            .child(Icon::new(IconName::Person).size(IconSize::XSmall).color(Color::Muted))
+                            .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(name.clone()).size(LabelSize::Small).truncate()))
+                            .when(working, |this| this.child(Icon::new(IconName::Sparkle).size(IconSize::XSmall).color(Color::Accent)))
+                            .when(leads, |this| {
+                                this.child(Icon::new(IconName::Star).size(IconSize::XSmall).color(if own { Color::Warning } else { Color::Muted }))
+                            }),
+                    )
+                    .when_some(path, |this, path| {
+                        let file = path.rsplit('/').next().unwrap_or(path).to_string();
+                        let (icon, icon_color) = if editing { (IconName::Pencil, Color::Warning) } else { (IconName::File, Color::Muted) };
+                        this.child(self.file_branch(icon, icon_color, path, file, cx))
+                    })
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
+    fn team_board_open(&self, cx: &App) -> bool {
+        self.workspace
+            .read_with(cx, |workspace, cx| workspace.item_of_type::<TeamBoard>(cx).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Opens the Team board as a tab beside the code, or closes it.
+    fn toggle_team_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let blueprint = cx.entity();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                if let Some(board) = workspace.item_of_type::<TeamBoard>(cx) {
+                    let id = board.entity_id();
+                    if let Some(pane) = workspace.pane_for(&board) {
+                        pane.update(cx, |pane, cx| {
+                            pane.close_item_by_id(id, workspace::SaveIntent::Skip, window, cx).detach_and_log_err(cx)
+                        });
+                    }
+                    return;
+                }
+                let board = cx.new(|cx| TeamBoard::new(blueprint, cx));
+                workspace.activate_code_pane(window, cx);
+                workspace.add_item_to_active_pane(Box::new(board), None, true, window, cx);
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// One row on the Team board: an icon and a few words.
+    fn board_row(icon: IconName, color: Color, text: impl Into<SharedString>, muted: bool) -> Div {
+        h_flex()
+            .gap_1p5()
+            .py_0p5()
+            .rounded_sm()
+            .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+            .child(
+                div().flex_1().min_w(gpui::px(0.)).child(
+                    Label::new(text)
+                        .size(LabelSize::Small)
+                        .color(if muted { Color::Muted } else { Color::Default })
+                        .single_line()
+                        .truncate(),
+                ),
+            )
+    }
+
+    /// The Team board: the main line across the top and one column per
+    /// person under it, the same for everyone in the session.
+    fn render_team_board(&self, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        if self.connection != ConnectionState::Connected {
+            return v_flex()
+                .size_full()
+                .p_4()
+                .child(Label::new("Not in a session").color(Color::Muted))
+                .into_any_element();
+        }
+        let may_lead = self.may_lead();
+        let synced = self.files_in_state(FileSyncState::InSync);
+        let to_review = self.files_in_state(FileSyncState::ToReview);
+        let total = self.task_board.tasks.len();
+        let done = self.task_board.tasks.iter().filter(|task| task.status == "done").count();
+        let tests = self.test_runs.last().map(|run| match run.state {
+            TestRunState::Running => (IconName::LoadCircle, Color::Muted, "tests running"),
+            TestRunState::Passed => (IconName::Check, Color::Success, "tests passed"),
+            TestRunState::Failed => (IconName::XCircle, Color::Error, "tests failed"),
+        });
+        let main = h_flex()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().status().success)
+            .child(Icon::new(IconName::GitBranch).size(IconSize::Small).color(Color::Success))
+            .child(Label::new("Main"))
+            .child(Label::new(format!("{synced} file{} in sync", if synced == 1 { "" } else { "s" })).size(LabelSize::Small).color(Color::Muted))
+            .when(to_review > 0, |this| {
+                this.child(Label::new(format!("{to_review} for you to review")).size(LabelSize::Small).color(Color::Warning))
+            })
+            .when_some(tests, |this, (icon, color, text)| {
+                this.child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                        .child(Label::new(text).size(LabelSize::Small).color(color)),
+                )
+            })
+            .when(total > 0, |this| {
+                this.child(Label::new(format!("{done} of {total} tasks done")).size(LabelSize::Small).color(Color::Muted))
+            });
+
+        let task_row = |task: &TeamTask, can_update: bool| {
+            let (icon, color, now, next, next_label) = match task.status.as_str() {
+                "done" => (IconName::Check, Color::Success, "Done", "todo", "reopen"),
+                "in_progress" => (IconName::LoadCircle, Color::Accent, "Doing", "done", "mark done"),
+                _ => (IconName::Circle, Color::Muted, "To do", "in_progress", "start"),
+            };
+            let id = task.id.clone();
+            let row = Self::board_row(icon, color, task.title.clone(), task.status == "done")
+                .id(SharedString::from(format!("blueprint_board_task_{}", task.id)));
+            if can_update {
+                row.cursor_pointer()
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .tooltip(Tooltip::text(format!("{now} · click to {next_label}")))
+                    .on_click(cx.listener(move |panel, _, _, cx| panel.set_task_status(id.clone(), next, cx)))
+                    .into_any_element()
+            } else {
+                row.tooltip(Tooltip::text(now)).into_any_element()
+            }
+        };
+        let file_row = |key: String, icon: IconName, color: Color, path: &str, note: &str| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let open_path = path.to_string();
+            Self::board_row(icon, color, format!("{name} · {note}"), false)
+                .id(SharedString::from(key))
+                .cursor_pointer()
+                .hover(|style| style.bg(colors.ghost_element_hover))
+                .tooltip(Tooltip::text(format!("Open {path}")))
+                .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx)))
+                .into_any_element()
+        };
+
+        let mut columns: Vec<AnyElement> = Vec::new();
+        for person in self.team_people() {
+            let own = self.is_own_sender(&person);
+            let name = self.display_name(&person);
+            let color = self.person_color(&person, cx);
+            let mut rows: Vec<AnyElement> = Vec::new();
+            let tasks: Vec<&TeamTask> = self
+                .task_board
+                .tasks
+                .iter()
+                .filter(|task| task.assignee.as_deref().is_some_and(|assignee| self.same_person(assignee, &person)))
+                .collect();
+            if tasks.is_empty() {
+                rows.push(Self::board_row(IconName::Circle, Color::Muted, "No task yet", true).into_any_element());
+            }
+            rows.extend(tasks.into_iter().map(|task| task_row(task, own || may_lead)));
+            if !own && let Some(path) = self.presence.get(person.as_str()) {
+                rows.push(file_row(format!("blueprint_board_open_{person}"), IconName::File, Color::Muted, path, "open now"));
+            }
+            for run in self.agent_runs.iter().rev().filter(|run| self.same_person(&run.user_id, &person)).take(2) {
+                let (icon, icon_color, label) = run_status_look(&run.status);
+                let focus_id = person.clone();
+                rows.push(
+                    Self::board_row(icon, icon_color, format!("AI · {}", run_title(&run.goal).replace('`', "")), run.is_finished())
+                        .id(SharedString::from(format!("blueprint_board_run_{}_{}", run.user_id, run.run_id)))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors.ghost_element_hover))
+                        .tooltip(Tooltip::text(format!("{label} · click to see its steps in Team activity")))
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.focused_person = Some(focus_id.clone());
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+            // Their files: what they put into main, and whether it's in
+            // this person's copy yet. For this person: what isn't sent.
+            let mut paths: Vec<&String> = Vec::new();
+            if own {
+                for (path, status) in sorted_sync_rows(&self.file_sync) {
+                    match status.state {
+                        FileSyncState::NotSent => rows.push(file_row(format!("blueprint_board_file_{person}_{path}"), IconName::ArrowUp, Color::Accent, path, "not sent")),
+                        FileSyncState::HeldBack => rows.push(file_row(format!("blueprint_board_file_{person}_{path}"), IconName::Warning, Color::Warning, path, "held back")),
+                        FileSyncState::InSync if status.by.as_deref().is_none_or(|by| self.is_own_sender(by)) => paths.push(path),
+                        _ => {}
+                    }
+                }
+            } else {
+                for change in self.team_changes.iter().rev().filter(|change| self.same_person(&change.sender, &person)) {
+                    if !paths.contains(&&change.path) {
+                        paths.push(&change.path);
+                    }
+                }
+            }
+            for path in paths.into_iter().take(4) {
+                let key = format!("blueprint_board_file_{person}_{path}");
+                rows.push(match self.file_sync.get(path).map(|status| status.state) {
+                    Some(FileSyncState::ToReview) => file_row(key, IconName::Eye, Color::Warning, path, "for you to review"),
+                    _ => file_row(key, IconName::Check, Color::Success, path, "in main"),
+                });
+            }
+            let focus_id = person.clone();
+            columns.push(
+                v_flex()
+                    .flex_1()
+                    .min_w(gpui::px(170.))
+                    .pl_3()
+                    .gap_0p5()
+                    .border_l_2()
+                    .border_color(color)
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("blueprint_board_person_{person}")))
+                            .gap_1p5()
+                            .pb_1()
+                            .cursor_pointer()
+                            .tooltip(Tooltip::text("Show only this person in Team activity"))
+                            .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_person_focus(&focus_id, cx)))
+                            .child(Label::new(name))
+                            .when(self.ai_is_working(&person), |this| {
+                                this.child(Icon::new(IconName::Sparkle).size(IconSize::XSmall).color(Color::Accent))
+                                    .child(Label::new("AI working").size(LabelSize::XSmall).color(Color::Accent))
+                            })
+                            .when(self.leads(&person), |this| this.child(Icon::new(IconName::Star).size(IconSize::XSmall).color(Color::Warning))),
+                    )
+                    .children(rows)
+                    .into_any_element(),
+            );
+        }
+        let unassigned: Vec<&TeamTask> = self.task_board.tasks.iter().filter(|task| task.assignee.is_none()).collect();
+        if !unassigned.is_empty() {
+            columns.push(
+                v_flex()
+                    .flex_1()
+                    .min_w(gpui::px(170.))
+                    .pl_3()
+                    .gap_0p5()
+                    .border_l_2()
+                    .border_color(colors.border)
+                    .child(div().pb_1().child(Label::new("Unassigned").color(Color::Muted)))
+                    .children(unassigned.into_iter().map(|task| task_row(task, may_lead)))
+                    .into_any_element(),
+            );
+        }
+        v_flex()
+            .id("blueprint_team_board")
+            .size_full()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_4()
+            .child(main)
+            .child(h_flex().items_start().flex_wrap().gap_4().children(columns))
             .into_any_element()
     }
 
@@ -17308,6 +17680,7 @@ impl BlueprintPanel {
         self.agent_runs
             .iter()
             .rev()
+            .filter(|run| self.in_focus(&run.user_id))
             .take(5)
             .map(|run| {
                 let own = run.user_id == LOCAL_SENDER_ID;
@@ -17957,6 +18330,9 @@ impl BlueprintPanel {
         others.dedup();
         rows.extend(others.into_iter().map(|path| (path, None)));
 
+        if let Some(person) = self.focused_person.as_deref() {
+            rows.retain(|(path, status)| self.file_is_persons(path, *status, person));
+        }
         // Conflicts come before everything else, for everyone.
         rows.sort_by_key(|(path, _)| !self.conflicts.contains_key(path));
         let conflict_count = self.conflicts.len();
@@ -22412,6 +22788,53 @@ impl Render for BlueprintPanel {
 /// The session at a glance, beside your files: who's here and what each is
 /// editing, the tasks and who owns them, and what changed. I-mode on the
 /// right stays the conversation.
+/// The Team board: a tab beside the code showing the main line and one
+/// column per person. It draws from the chat panel's state, like Team
+/// activity does.
+pub struct TeamBoard {
+    blueprint: Entity<BlueprintPanel>,
+    focus_handle: FocusHandle,
+    _observe: Subscription,
+}
+
+impl TeamBoard {
+    fn new(blueprint: Entity<BlueprintPanel>, cx: &mut Context<Self>) -> Self {
+        let _observe = cx.observe(&blueprint, |_, _, cx| cx.notify());
+        Self { blueprint, focus_handle: cx.focus_handle(), _observe }
+    }
+}
+
+impl Focusable for TeamBoard {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<()> for TeamBoard {}
+
+impl workspace::item::Item for TeamBoard {
+    type Event = ();
+
+    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        "Team board".into()
+    }
+
+    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::Layout))
+    }
+}
+
+impl Render for TeamBoard {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self.blueprint.update(cx, |panel, cx| panel.render_team_board(cx));
+        div()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(cx.theme().colors().editor_background)
+            .child(content)
+    }
+}
+
 pub struct TeamActivityPanel {
     blueprint: Entity<BlueprintPanel>,
     focus_handle: FocusHandle,
