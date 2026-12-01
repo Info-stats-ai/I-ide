@@ -63,7 +63,11 @@ pub fn init(cx: &mut App) {
                 }
             });
             workspace.register_action(|workspace, _: &Toggle, window, cx| {
-                if is_enabled_in_workspace(workspace, cx) {
+                if let Some(direction) = terminal_place(cx) {
+                    if is_enabled_in_workspace(workspace, cx) {
+                        TerminalPanel::toggle_beside_editor(workspace, direction, window, cx);
+                    }
+                } else if is_enabled_in_workspace(workspace, cx) {
                     if !workspace.toggle_panel_focus::<TerminalPanel>(window, cx) {
                         workspace.close_panel::<TerminalPanel>(window, cx);
                     }
@@ -72,6 +76,46 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+const TERMINAL_PLACE_KEY: &str = "i_terminal_place";
+
+/// Where the person keeps the terminal, remembered across projects and
+/// restarts, the same in Solo and I-mode.
+struct TerminalPlace(Option<SplitDirection>);
+impl gpui::Global for TerminalPlace {}
+
+/// `None` keeps the terminal in the bottom panel; a direction keeps it
+/// beside the code, on that side.
+pub fn terminal_place(cx: &App) -> Option<SplitDirection> {
+    if let Some(place) = cx.try_global::<TerminalPlace>() {
+        return place.0;
+    }
+    match KeyValueStore::global(cx)
+        .read_kvp(TERMINAL_PLACE_KEY)
+        .ok()
+        .flatten()
+        .as_deref()
+    {
+        Some("right") => Some(SplitDirection::Right),
+        Some("left") => Some(SplitDirection::Left),
+        _ => None,
+    }
+}
+
+pub fn set_terminal_place(place: Option<SplitDirection>, cx: &mut App) {
+    cx.set_global(TerminalPlace(place));
+    let value = match place {
+        Some(SplitDirection::Left) => "left",
+        Some(_) => "right",
+        None => "bottom",
+    };
+    let kvp = KeyValueStore::global(cx);
+    cx.background_spawn(async move {
+        kvp.write_kvp(TERMINAL_PLACE_KEY.to_string(), value.to_string())
+            .await
+    })
+    .detach_and_log_err(cx);
 }
 
 pub struct TerminalPanel {
@@ -887,22 +931,130 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let beside_something = workspace.active_pane().read(cx).items_len() > 0;
+        Self::open_beside_editor_and_focus(workspace, direction, true, window, cx);
+    }
+
+    /// Like `open_beside_editor`; with `focus_terminal` false the code side
+    /// keeps the focus, so files opened next land there, not among the
+    /// terminal's tabs. An empty editor area is split too, so the terminal
+    /// always sits at its side, waiting for the code.
+    fn open_beside_editor_and_focus(
+        workspace: &mut Workspace,
+        direction: SplitDirection,
+        focus_terminal: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let code_pane = workspace.activate_code_pane(window, cx);
         let working_directory = default_working_directory(workspace, cx);
         let opened = Self::add_center_terminal(workspace, window, cx, move |project, cx| {
             project.create_terminal_shell(working_directory, cx)
         });
         cx.spawn_in(window, async move |workspace, cx| {
             opened.await?;
-            if beside_something {
-                workspace.update_in(cx, |workspace, window, cx| {
-                    let pane = workspace.active_pane().clone();
-                    workspace.split_and_move(pane, direction, window, cx);
-                })?;
-            }
+            workspace.update_in(cx, |workspace, window, cx| {
+                let pane = workspace.active_pane().clone();
+                workspace.split_and_move(pane, direction, window, cx);
+                workspace.make_room_in_center(gpui::px(2. * BESIDE_EDITOR_MIN_WIDTH), window, cx);
+                if !focus_terminal && workspace.panes().contains(&code_pane) {
+                    window.focus(&code_pane.focus_handle(cx), cx);
+                }
+            })?;
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    pub fn has_terminal_beside_code(workspace: &Workspace, cx: &App) -> bool {
+        Self::terminal_beside_code(workspace, cx).is_some()
+    }
+
+    /// The terminal open in the editor area, if there is one.
+    fn terminal_beside_code(
+        workspace: &Workspace,
+        cx: &App,
+    ) -> Option<(Entity<Pane>, Entity<TerminalView>)> {
+        workspace.panes().iter().find_map(|pane| {
+            let view = pane.read(cx).items_of_type::<TerminalView>().next()?;
+            Some((pane.clone(), view))
+        })
+    }
+
+    /// The terminal shortcut when the terminal lives beside the code: it
+    /// opens one there the first time, then moves between the terminal and
+    /// the code. It never closes the terminal, so its shell keeps running.
+    fn toggle_beside_editor(
+        workspace: &mut Workspace,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some((pane, view)) = Self::terminal_beside_code(workspace, cx) else {
+            Self::move_beside_editor(workspace, direction, window, cx);
+            return;
+        };
+        if view.focus_handle(cx).contains_focused(window, cx) {
+            if let Some(code) = workspace.panes().iter().find(|other| **other != pane) {
+                window.focus(&code.focus_handle(cx), cx);
+            }
+            return;
+        }
+        pane.update(cx, |pane, cx| {
+            if let Some(ix) = pane.index_for_item(&view) {
+                pane.activate_item(ix, true, true, window, cx);
+            }
+        });
+        window.focus(&view.focus_handle(cx), cx);
+    }
+
+    /// Puts the terminal where the person keeps it, once a project has
+    /// opened (Solo or I-mode alike): beside the code if that's their
+    /// choice, reusing a terminal that came back with the project.
+    pub fn restore_beside_editor(
+        _workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(direction) = terminal_place(cx) else {
+            return;
+        };
+        cx.spawn_in(window, async move |workspace, cx| {
+            // Let the project's own tabs come back first, so a terminal
+            // that was beside the code last time is reused, not doubled.
+            cx.background_executor().timer(Duration::from_millis(800)).await;
+            workspace.update_in(cx, |workspace, window, cx| {
+                if Self::terminal_beside_code(workspace, cx).is_some()
+                    || !is_enabled_in_workspace(workspace, cx)
+                {
+                    return;
+                }
+                let bottom_terminal = workspace
+                    .panel::<TerminalPanel>(cx)
+                    .and_then(|panel| panel.read(cx).active_pane.read(cx).active_item());
+                if bottom_terminal.is_some() {
+                    Self::move_beside_editor(workspace, direction, window, cx);
+                } else {
+                    Self::open_beside_editor_and_focus(workspace, direction, false, window, cx);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Takes the terminal from beside the code back to the bottom panel,
+    /// keeping its shell and history.
+    pub fn move_to_bottom(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        let Some((pane, view)) = Self::terminal_beside_code(workspace, cx) else {
+            workspace.focus_panel::<TerminalPanel>(window, cx);
+            return;
+        };
+        let Some(panel) = workspace.panel::<TerminalPanel>(cx) else {
+            return;
+        };
+        let destination = panel.read(cx).active_pane.clone();
+        let index = destination.read(cx).items_len();
+        workspace::move_item(&pane, &destination, view.entity_id(), index, true, window, cx);
+        workspace.focus_panel::<TerminalPanel>(window, cx);
     }
 
     /// Moves the terminal shown in the bottom panel out of it and
@@ -923,7 +1075,7 @@ impl TerminalPanel {
             Self::open_beside_editor(workspace, direction, window, cx);
             return;
         };
-        let center = workspace.active_pane().clone();
+        let center = workspace.activate_code_pane(window, cx);
         if center == source_pane {
             return;
         }

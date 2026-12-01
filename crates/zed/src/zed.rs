@@ -830,6 +830,8 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             // Solo or I-mode, with no side panels around it.
             if workspace.project().read(cx).visible_worktrees(cx).next().is_none() {
                 workspace.close_all_docks(window, cx);
+            } else {
+                TerminalPanel::restore_beside_editor(workspace, window, cx);
             }
             blueprint_panel::hide_when_solo(workspace, window, cx);
         })?;

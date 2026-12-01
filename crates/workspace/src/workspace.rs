@@ -4762,6 +4762,23 @@ impl Workspace {
         did_focus_panel
     }
 
+    /// Makes a pane in the editor area the active one and returns it. While
+    /// a panel such as the bottom terminal has focus, the active pane is that
+    /// panel's, so anything meant for the code side would land in the panel.
+    pub fn activate_code_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
+        if self.panes.contains(&self.active_pane) {
+            return self.active_pane.clone();
+        }
+        let pane = self
+            .last_active_center_pane
+            .as_ref()
+            .and_then(|pane| pane.upgrade())
+            .filter(|pane| self.panes.contains(pane))
+            .unwrap_or_else(|| self.center.first_pane());
+        self.set_active_pane(&pane, window, cx);
+        pane
+    }
+
     pub fn focus_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = self.active_item(cx) {
             item.item_focus_handle(cx).focus(window, cx);

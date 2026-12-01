@@ -8,6 +8,7 @@ use gpui::{
 };
 use settings::{BottomDockLayout, Settings as _, TerminalDockPosition, update_settings_file};
 use terminal::terminal_settings::TerminalSettings;
+use terminal_view::terminal_panel::{TerminalPanel, set_terminal_place, terminal_place};
 use ui::{
     Color, Context, Icon, IconName, IconSize, KeyBinding, Label, LabelSize, ListItem,
     ListItemSpacing, ListSubHeader, prelude::*, v_flex,
@@ -27,8 +28,9 @@ enum Choice {
     StatusBar,
     Align(BottomDockLayout),
     TerminalAtBottom,
-    // Opens a terminal beside the editor as a split, so it's tall without
+    // Keeps the terminal beside the code as a split, so it's tall without
     // taking a side bar's place (I-mode on the right, files on the left).
+    // Remembered, in Solo and I-mode alike.
     TerminalBeside(SplitDirection),
     FullScreen,
     ZoomPane,
@@ -84,8 +86,8 @@ impl Choice {
             Choice::Align(BottomDockLayout::Contained) => "Center",
             Choice::Align(BottomDockLayout::Full) => "Full width",
             Choice::TerminalAtBottom => "At the bottom",
-            Choice::TerminalBeside(SplitDirection::Right) => "Beside the editor, right",
-            Choice::TerminalBeside(_) => "Beside the editor, left",
+            Choice::TerminalBeside(SplitDirection::Right) => "Beside the code, right",
+            Choice::TerminalBeside(_) => "Beside the code, left",
             Choice::FullScreen => "Full screen",
             Choice::ZoomPane => "Zoom the current pane",
             Choice::Centered => "Centered layout",
@@ -154,9 +156,11 @@ impl CustomizeLayout {
             Choice::BottomDock => workspace.bottom_dock().read(cx).is_open(),
             Choice::StatusBar => StatusBarSettings::get_global(cx).show,
             Choice::Align(layout) => WorkspaceSettings::get_global(cx).bottom_dock_layout == layout,
-            Choice::TerminalAtBottom => TerminalSettings::get_global(cx).dock == TerminalDockPosition::Bottom,
-            // An action, not a state: it opens another terminal each time.
-            Choice::TerminalBeside(_) => false,
+            Choice::TerminalAtBottom => {
+                terminal_place(cx).is_none()
+                    && TerminalSettings::get_global(cx).dock == TerminalDockPosition::Bottom
+            }
+            Choice::TerminalBeside(direction) => terminal_place(cx) == Some(direction),
             Choice::FullScreen => window.is_fullscreen() || window.is_simple_fullscreen(),
             Choice::ZoomPane => workspace.active_pane().read(cx).is_zoomed(),
             Choice::Centered => workspace.centered_layout,
@@ -181,6 +185,7 @@ impl CustomizeLayout {
                 });
             }
             Choice::TerminalAtBottom => {
+                set_terminal_place(None, cx);
                 if TerminalSettings::get_global(cx).dock != TerminalDockPosition::Bottom {
                     let fs = workspace.read(cx).project().read(cx).fs().clone();
                     update_settings_file(fs, cx, move |content, _| {
@@ -188,14 +193,18 @@ impl CustomizeLayout {
                     });
                 }
                 workspace.update(cx, |workspace, cx| {
-                    workspace.focus_panel::<terminal_view::terminal_panel::TerminalPanel>(window, cx);
+                    TerminalPanel::move_to_bottom(workspace, window, cx);
                 });
             }
             Choice::TerminalBeside(direction) => {
+                let already_beside = terminal_place(cx).is_some();
+                set_terminal_place(Some(direction), cx);
                 workspace.update(cx, |workspace, cx| {
-                    terminal_view::terminal_panel::TerminalPanel::open_beside_editor(
-                        workspace, direction, window, cx,
-                    );
+                    // Reuse the terminal at the bottom (or beside the code,
+                    // when only its side changes) instead of starting another.
+                    if !already_beside || !TerminalPanel::has_terminal_beside_code(workspace, cx) {
+                        TerminalPanel::move_beside_editor(workspace, direction, window, cx);
+                    }
                 });
                 // The terminal takes focus; the menu has done its job.
                 cx.emit(DismissEvent);
