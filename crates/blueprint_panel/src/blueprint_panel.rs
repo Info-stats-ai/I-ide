@@ -7709,11 +7709,15 @@ impl BlueprintPanel {
                             let raw = input["url"].as_str().unwrap_or_default().to_string();
                             match this.update(cx, |panel, _| panel.site_needing_approval(&raw))? {
                                 Some(site) => {
-                                    this.update(cx, |panel, cx| panel.set_live_status(live_id, "Waiting for your OK to open a site", cx))?;
+                                    this.update(cx, |panel, cx| panel.set_live_status(live_id, "Needs your OK to open a site", cx))?;
                                     let approval = this.update(cx, |panel, cx| {
                                         panel.request_command_approval(ApprovalAsk::Site(site.into()), cx)
                                     })?;
-                                    approval.await.unwrap_or(false)
+                                    let allowed = approval.await.unwrap_or(false);
+                                    if allowed {
+                                        this.update(cx, |panel, cx| panel.set_live_status(live_id, "Opening the page…", cx))?;
+                                    }
+                                    allowed
                                 }
                                 None => true,
                             }
