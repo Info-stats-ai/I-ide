@@ -385,7 +385,7 @@ fn command_look(command: &str) -> String {
     let lowered = command.to_lowercase();
     // The person said no to the command: it never ran.
     if lowered.trim() == "command declined" {
-        return "You declined a command".to_string();
+        return "Declined a command".to_string();
     }
     if ["unittest", "pytest", "cargo test", "npm test", "yarn test", "go test", "jest", "vitest"]
         .iter()
@@ -14630,19 +14630,19 @@ impl BlueprintPanel {
                                     .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
                             })
                             .when(!differs, |this| {
-                                this.child(Label::new("same as your copy").size(LabelSize::XSmall).color(Color::Muted))
+                                this.child(Label::new("same as yours").size(LabelSize::XSmall).color(Color::Muted))
                             })
                             .when(outdated && !applied, |this| {
-                                this.child(Label::new("a newer version came in").size(LabelSize::XSmall).color(Color::Muted))
+                                this.child(Label::new("outdated").size(LabelSize::XSmall).color(Color::Muted))
                             })
                             .when(!applied && !outdated, |this| {
                                 this.child(
                                     Label::new(if *review {
-                                        "waiting for you to review"
+                                        "to review"
                                     } else {
                                         // Only what is certain: the two copies differ. An
                                         // older copy can look like one with edits.
-                                        "kept your version — it differs from theirs"
+                                        "kept yours"
                                     })
                                     .size(LabelSize::XSmall)
                                     .color(Color::Warning),
@@ -14653,7 +14653,7 @@ impl BlueprintPanel {
                         h_flex()
                             .gap_1()
                             .child(
-                                Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View changes")
+                                Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View")
                                     .label_size(LabelSize::Small)
                                     .disabled(!differs)
                                     .on_click(cx.listener(move |panel, _, window, cx| {
@@ -14666,7 +14666,7 @@ impl BlueprintPanel {
                             )
                             .when(!applied && !outdated, |this| {
                                 this.child(
-                                    Button::new(SharedString::from(format!("blueprint_sync_merge_{index}")), "Merge both")
+                                    Button::new(SharedString::from(format!("blueprint_sync_merge_{index}")), "Merge")
                                         .label_size(LabelSize::Small)
                                         .style(ButtonStyle::Filled)
                                         .tooltip(Tooltip::text(
@@ -14677,7 +14677,7 @@ impl BlueprintPanel {
                                         })),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(format!("blueprint_sync_take_{index}")), "Use theirs")
+                                    Button::new(SharedString::from(format!("blueprint_sync_take_{index}")), "Take")
                                         .label_size(LabelSize::Small)
                                         .tooltip(Tooltip::text("Replace your version with theirs"))
                                         .on_click(cx.listener(move |panel, _, _window, cx| {
@@ -14687,8 +14687,9 @@ impl BlueprintPanel {
                             })
                             .when(*applied && !is_own && !outdated && previous.is_some() && differs && self.confirm_restore != Some(index), |this| {
                                 this.child(
-                                    Button::new(SharedString::from(format!("blueprint_sync_restore_{index}")), "Restore mine")
+                                    Button::new(SharedString::from(format!("blueprint_sync_restore_{index}")), "Undo")
                                         .label_size(LabelSize::Small)
+                                        .tooltip(Tooltip::text("Put your version back"))
                                         .on_click(cx.listener(move |panel, _, _window, cx| {
                                             // Auto sharing sends it on to everyone: ask first.
                                             if panel.share_mode == Some(ShareMode::EverySave) {
@@ -17367,7 +17368,7 @@ impl BlueprintPanel {
         let done = self.task_board.tasks.iter().filter(|task| task.status == "done").count();
         let mut main = format!("Main · {synced} in sync");
         if total > 0 {
-            main.push_str(&format!(" · {done}/{total} tasks"));
+            main.push_str(&format!(" · {done}/{total}"));
         }
         let focused = self.focused_person.is_some();
         let mut items = vec![
@@ -17517,9 +17518,9 @@ impl BlueprintPanel {
             .border_color(cx.theme().status().success)
             .child(Icon::new(IconName::GitBranch).size(IconSize::Small).color(Color::Success))
             .child(Label::new("Main"))
-            .child(Label::new(format!("{synced} file{} in sync", if synced == 1 { "" } else { "s" })).size(LabelSize::Small).color(Color::Muted))
+            .child(Label::new(format!("{synced} in sync")).size(LabelSize::Small).color(Color::Muted))
             .when(to_review > 0, |this| {
-                this.child(Label::new(format!("{to_review} for you to review")).size(LabelSize::Small).color(Color::Warning))
+                this.child(Label::new(format!("{to_review} to review")).size(LabelSize::Small).color(Color::Warning))
             })
             .when_some(tests, |this, (icon, color, text)| {
                 this.child(
@@ -17530,7 +17531,7 @@ impl BlueprintPanel {
                 )
             })
             .when(total > 0, |this| {
-                this.child(Label::new(format!("{done} of {total} tasks done")).size(LabelSize::Small).color(Color::Muted))
+                this.child(Label::new(format!("{done}/{total} tasks")).size(LabelSize::Small).color(Color::Muted))
             });
 
         let people = self.team_people();
@@ -17635,11 +17636,11 @@ impl BlueprintPanel {
                 .filter(|task| task.assignee.as_deref().is_some_and(|assignee| self.same_person(assignee, &person)))
                 .collect();
             if tasks.is_empty() {
-                rows.push(Self::board_row(IconName::Circle, Color::Muted, "No task yet", true).into_any_element());
+                rows.push(Self::board_row(IconName::Circle, Color::Muted, "No task", true).into_any_element());
             }
             rows.extend(tasks.into_iter().map(|task| task_row(task, own || may_lead)));
             if !own && let Some(path) = self.presence.get(person.as_str()) {
-                rows.push(file_row(format!("blueprint_board_open_{person}"), IconName::File, Color::Muted, path, "open now"));
+                rows.push(file_row(format!("blueprint_board_open_{person}"), IconName::File, Color::Muted, path, "open"));
             }
             for run in self.agent_runs.iter().rev().filter(|run| self.same_person(&run.user_id, &person)).take(2) {
                 let (icon, icon_color, label) = run_status_look(&run.status);
@@ -17679,7 +17680,7 @@ impl BlueprintPanel {
             for path in paths.into_iter().take(4) {
                 let key = format!("blueprint_board_file_{person}_{path}");
                 rows.push(match self.file_sync.get(path).map(|status| status.state) {
-                    Some(FileSyncState::ToReview) => file_row(key, IconName::Eye, Color::Warning, path, "for you to review"),
+                    Some(FileSyncState::ToReview) => file_row(key, IconName::Eye, Color::Warning, path, "to review"),
                     _ => file_row(key, IconName::Check, Color::Success, path, "in main"),
                 });
             }
@@ -17703,7 +17704,6 @@ impl BlueprintPanel {
                             .child(Label::new(name))
                             .when(self.ai_is_working(&person), |this| {
                                 this.child(Icon::new(IconName::Sparkle).size(IconSize::XSmall).color(Color::Accent))
-                                    .child(Label::new("AI working").size(LabelSize::XSmall).color(Color::Accent))
                             })
                             .when(self.leads(&person), |this| this.child(Icon::new(IconName::Star).size(IconSize::XSmall).color(Color::Warning))),
                     )
@@ -18068,7 +18068,7 @@ impl BlueprintPanel {
         synced.sort();
         let open = self.show_done_tasks;
         let text = match (done.len(), synced.len()) {
-            (0, 0) => "Nothing finished yet".to_string(),
+            (0, 0) => "Nothing yet".to_string(),
             (d, 0) => format!("{d} done"),
             (0, f) => format!("{f} in sync"),
             (d, f) => format!("{d} done · {f} in sync"),
@@ -18718,11 +18718,10 @@ impl BlueprintPanel {
                             );
                         }
                         if state == Some(FileSyncState::ToReview) {
-                            let who = by.as_ref().map(|(name, _)| name.clone()).unwrap_or_else(|| "the team".to_string());
                             if let Some(base) = review_base.clone() {
                                 let (review_path, review_label) = (path.clone(), review_label.clone());
                                 actions.push(
-                                    file_action(format!("review_{index}"), IconName::Eye, &format!("See {who}'s version"), counts, cx)
+                                    file_action(format!("review_{index}"), IconName::Eye, "View", counts, cx)
                                         .tooltip(Tooltip::text("Their new lines in green, beside your copy"))
                                         .on_click(cx.listener(move |panel, _, window, cx| {
                                             panel.open_their_version(review_path.clone(), base.clone(), review_label.clone(), window, cx);
@@ -18732,7 +18731,7 @@ impl BlueprintPanel {
                             }
                             let (merge_path, take_path) = (path.clone(), path.clone());
                             actions.push(
-                                file_action(format!("merge_{index}"), IconName::PullRequest, "Merge both", None, cx)
+                                file_action(format!("merge_{index}"), IconName::PullRequest, "Merge", None, cx)
                                     .tooltip(Tooltip::text("Keep your changes and theirs"))
                                     .on_click(cx.listener(move |panel, _, window, cx| {
                                         if let Some(card) = panel.pending_sync_card(&merge_path) {
@@ -18742,7 +18741,7 @@ impl BlueprintPanel {
                                     .into_any_element(),
                             );
                             actions.push(
-                                file_action(format!("take_{index}"), IconName::Download, "Use theirs", None, cx)
+                                file_action(format!("take_{index}"), IconName::Download, "Take", None, cx)
                                     .tooltip(Tooltip::text("Replace your version with the team's"))
                                     .on_click(cx.listener(move |panel, _, _, cx| {
                                         if let Some(card) = panel.pending_sync_card(&take_path) {
@@ -18755,7 +18754,7 @@ impl BlueprintPanel {
                         if state == Some(FileSyncState::NotSent) && !holds_conflict {
                             let send_path = action_path.clone();
                             actions.push(
-                                file_action(format!("send_{index}"), IconName::ArrowCircle, "Send to the team", counts, cx)
+                                file_action(format!("send_{index}"), IconName::ArrowCircle, "Send", counts, cx)
                                     .tooltip(Tooltip::text("Sync: send this file to the team, as it is in your editor"))
                                     .on_click(cx.listener(move |panel, _, window, cx| panel.send_file_as_edited(&send_path, window, cx)))
                                     .into_any_element(),
@@ -18764,7 +18763,7 @@ impl BlueprintPanel {
                         {
                             let open_file_path = path.clone();
                             actions.push(
-                                file_action(format!("open_{index}"), IconName::File, "Open the file", None, cx)
+                                file_action(format!("open_{index}"), IconName::File, "Open", None, cx)
                                     .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_file_path, window, cx)))
                                     .into_any_element(),
                             );
@@ -18773,7 +18772,7 @@ impl BlueprintPanel {
                                 file_action(
                                     format!("history_{index}"),
                                     IconName::HistoryRerun,
-                                    if history_shown { "Hide versions" } else { "Versions" },
+                                    "Versions",
                                     None,
                                     cx,
                                 )
@@ -20022,7 +20021,7 @@ impl BlueprintPanel {
                         .border_b_1()
                         .border_color(cx.theme().colors().border)
                         .child(
-                            Label::new(format!("{count} files from your team are waiting for you"))
+                            Label::new(format!("{count} files to review"))
                                 .size(LabelSize::Small)
                                 .into_any_element(),
                         )
@@ -22238,11 +22237,11 @@ fn plain_size(bytes: i64) -> String {
 fn usage_line(usage: &HistoryUsage) -> String {
     let versions = if usage.versions == 1 { "1 version".to_string() } else { format!("{} versions", usage.versions) };
     let saving = if usage.stored_bytes > 0 && usage.text_bytes > usage.stored_bytes * 2 {
-        format!(" · {:.0}× smaller than the text", usage.text_bytes as f64 / usage.stored_bytes as f64)
+        format!(" · {:.0}× smaller", usage.text_bytes as f64 / usage.stored_bytes as f64)
     } else {
         String::new()
     };
-    format!("Session history: {versions} · {} stored, encrypted{saving}", plain_size(usage.stored_bytes))
+    format!("{versions} · {}, encrypted{saving}", plain_size(usage.stored_bytes))
 }
 
 /// Before a whole-project restore: each file it changed and what the file
@@ -23137,9 +23136,9 @@ mod tests {
     #[test]
     fn the_history_footprint_reads_plainly() {
         let usage = HistoryUsage { versions: 1300, text_bytes: 262_144_000, stored_bytes: 18_423_000 };
-        assert_eq!(usage_line(&usage), "Session history: 1300 versions · 17.6 MB stored, encrypted · 14× smaller than the text");
+        assert_eq!(usage_line(&usage), "1300 versions · 17.6 MB, encrypted · 14× smaller");
         let one = HistoryUsage { versions: 1, text_bytes: 2_000, stored_bytes: 1_500 };
-        assert_eq!(usage_line(&one), "Session history: 1 version · 1 KB stored, encrypted");
+        assert_eq!(usage_line(&one), "1 version · 1 KB, encrypted");
         assert_eq!(plain_size(0), "0 KB");
         assert_eq!(plain_size(5 * 1024 * 1024 * 1024), "5.00 GB");
     }
