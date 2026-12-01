@@ -1825,6 +1825,9 @@ enum BlueprintMessage {
     TaskUpdate { id: String, status: String },
     // Gives a task to a teammate, or to nobody.
     TaskAssign { id: String, assignee: Option<String> },
+    // How this person's copy compares with main: files not in main yet,
+    // and files in main not taken here yet. Counts only.
+    Track { ahead: u32, behind: u32 },
     // What this user's AI agent is doing; no status means it's idle.
     AgentActivity {
         status: Option<String>,
@@ -2153,6 +2156,8 @@ enum ServerNotice {
         #[serde(default)]
         agent_activity: HashMap<String, AgentActivity>,
         #[serde(default)]
+        track: HashMap<String, [u32; 2]>,
+        #[serde(default)]
         agent_steps: Vec<AgentStep>,
         #[serde(default)]
         agent_runs: Vec<AgentRunRecord>,
@@ -2216,6 +2221,13 @@ enum ServerNotice {
     },
     FileChange {
         change: FileChangeSummary,
+    },
+    Track {
+        user_id: String,
+        #[serde(default)]
+        ahead: u32,
+        #[serde(default)]
+        behind: u32,
     },
     AgentActivity {
         user_id: String,
@@ -3154,6 +3166,10 @@ pub struct BlueprintPanel {
     task_planning: bool,
     session_changes: Vec<FileChangeSummary>,
     peer_agent_activity: HashMap<String, AgentActivity>,
+    // How each teammate's copy compares with main (not in main yet, in main
+    // not taken yet), and what this person last told the session of theirs.
+    peer_track: HashMap<String, (u32, u32)>,
+    sent_track: Option<(u32, u32)>,
     // What this person shares of their agents' work; see `SharingLevel`.
     sharing_level: SharingLevel,
     sharing_paused: bool,
@@ -3416,6 +3432,9 @@ impl BlueprintPanel {
         workspace.update_in(&mut cx, |workspace, window, cx| {
             let panel = Self::new(workspace, window, cx);
             panel.update(cx, |panel, cx| panel.check_disk_encryption(cx));
+            // Track compares each person's copy with main: this person's
+            // side of it is told whenever it changes.
+            cx.observe(&panel, |_, panel, cx| panel.update(cx, |panel, cx| panel.report_track(cx))).detach();
             // Team activity reads the same session, beside the files.
             if workspace.panel::<TeamActivityPanel>(cx).is_none() {
                 let activity = cx.new(|cx| TeamActivityPanel::new(panel.clone(), cx));
@@ -3711,6 +3730,8 @@ impl BlueprintPanel {
                 task_planning: false,
                 session_changes: Vec::new(),
                 peer_agent_activity: HashMap::default(),
+                peer_track: HashMap::default(),
+                sent_track: None,
                 sharing_level: SharingLevel::default(),
                 sharing_paused: false,
                 stay_awake: None,
@@ -6839,6 +6860,8 @@ impl BlueprintPanel {
         self.first_shares_checked.clear();
         self.plan_answers.clear();
         self.peer_agent_activity.clear();
+        self.peer_track.clear();
+        self.sent_track = None;
         self.team_agent_steps.clear();
         // Teammates' runs belong to the session; this person's stay with them.
         self.agent_runs.retain(|run| run.user_id == LOCAL_SENDER_ID);
@@ -7363,15 +7386,15 @@ impl BlueprintPanel {
         };
         if self.reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
             self.reconnect_attempts = 0;
-            self.push_system_message(
-                format!("Couldn't reconnect ({reason}). Join the session again from the people menu.").into(),
-                cx,
-            );
+            // The technical reason goes to the log; the person gets plain words.
+            log::warn!("blueprint: gave up reconnecting: {reason}");
+            self.push_system_message("Couldn't reconnect. Join the session again from the people menu.".into(), cx);
             return;
         }
         let delay = std::time::Duration::from_secs((1u64 << (self.reconnect_attempts + 1)).min(MAX_BACKOFF_SECONDS));
         if self.reconnect_attempts == 0 {
-            self.push_system_message(format!("Connection lost ({reason}) — reconnecting…").into(), cx);
+            log::warn!("blueprint: connection lost: {reason}");
+            self.push_system_message("Connection lost. Reconnecting…".into(), cx);
         }
         self.reconnect_attempts += 1;
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -7971,10 +7994,11 @@ impl BlueprintPanel {
         (!words.is_empty()).then(|| words.join(" "))
     }
 
-    /// Commands the AI may run without asking: ones that only read, alone or
-    /// chained, plus any start this person chose "Always run" for.
-    fn always_runs(&self, command: &str, sandboxed: bool) -> bool {
-        if is_read_only_command(command)
+    /// Commands the AI may run without asking: ones that only read inside
+    /// the project, alone or chained, plus any start this person chose
+    /// "Always run" for. Reading anywhere else on the computer asks first.
+    fn always_runs(&self, command: &str, sandboxed: bool, root: Option<&std::path::Path>) -> bool {
+        if (is_read_only_command(command) && !reads_outside_project(command, root))
             || Self::command_prefix(command).is_some_and(|prefix| self.always_run_commands.contains(&prefix))
         {
             return true;
@@ -8009,13 +8033,14 @@ impl BlueprintPanel {
             return;
         }
         let sandboxed = command_sandbox_rules(cx).is_some();
+        let root = self.project_root(cx).map(|(_, root)| root);
         // Commands already waiting go ahead too, where the new mode covers them.
         let waiting: Vec<usize> = self
             .conversation
             .iter()
             .filter_map(|entry| match entry {
                 ConversationEntry::CommandApproval { id, ask: ApprovalAsk::Command(command), decision: None }
-                    if self.always_runs(command, sandboxed) =>
+                    if self.always_runs(command, sandboxed, root.as_deref()) =>
                 {
                     Some(*id)
                 }
@@ -8535,7 +8560,10 @@ impl BlueprintPanel {
                         })?;
                         let approved = if tool_use.name.as_ref() == "run_command" {
                             let command = input["command"].as_str().unwrap_or_default().to_string();
-                            let always = this.update(cx, |panel, cx| panel.always_runs(&command, command_sandbox_rules(cx).is_some()))?;
+                            let always = this.update(cx, |panel, cx| {
+                                let root = panel.project_root(cx).map(|(_, root)| root);
+                                panel.always_runs(&command, command_sandbox_rules(cx).is_some(), root.as_deref())
+                            })?;
                             if always {
                                 true
                             } else {
@@ -14357,6 +14385,7 @@ impl BlueprintPanel {
                     tasks,
                     changes,
                     agent_activity,
+                    track,
                     agent_steps,
                     agent_runs,
                     decisions,
@@ -14444,6 +14473,9 @@ impl BlueprintPanel {
                     self.publish_teammate_tasks(cx);
                     self.session_changes = changes;
                     self.peer_agent_activity = agent_activity;
+                    self.peer_track = track.into_iter().map(|(user_id, [ahead, behind])| (user_id, (ahead, behind))).collect();
+                    // This person's own side is told again after joining.
+                    self.sent_track = None;
                     let mut agent_steps: Vec<AgentStep> = agent_steps
                         .into_iter()
                         .filter(|step| !self.is_own_sender(&step.user_id))
@@ -14642,6 +14674,7 @@ impl BlueprintPanel {
                 ServerNotice::PeerLeft { user_id } => {
                     self.presence.remove(&user_id);
                     self.peer_agent_activity.remove(&user_id);
+                    self.peer_track.remove(&user_id);
                     self.clear_remote_cursors(Some(&user_id), cx);
                     let was_present = self.connected_peers.remove(&user_id);
                     self.peer_count = self.connected_peers.len().max(1);
@@ -14973,6 +15006,10 @@ impl BlueprintPanel {
                         cx.notify();
                     }
                 }
+                ServerNotice::Track { user_id, ahead, behind } => {
+                    self.peer_track.insert(user_id, (ahead, behind));
+                    cx.notify();
+                }
                 ServerNotice::AgentActivity { user_id, activity } => {
                     match activity {
                         Some(activity) => {
@@ -15282,6 +15319,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::ChatClose { .. })
             | Ok(BlueprintMessage::ChatReopen { .. })
             | Ok(BlueprintMessage::ChatSince { .. })
+            | Ok(BlueprintMessage::Track { .. })
             | Ok(BlueprintMessage::AgentActivity { .. })
             | Ok(BlueprintMessage::AgentStep { .. })
             | Ok(BlueprintMessage::AgentRun { .. })
@@ -18255,14 +18293,14 @@ impl BlueprintPanel {
                 )
             })
             .when(connected, |this| {
-                let board_open = self.team_board_open(cx);
+                let board_open = self.track_open(cx);
                 this.child(
-                    IconButton::new("blueprint_team_board", IconName::Layout)
+                    IconButton::new("blueprint_track_button", IconName::Track)
                         .icon_size(IconSize::Small)
                         .icon_color(if board_open { Color::Accent } else { Color::Muted })
                         .toggle_state(board_open)
-                        .tooltip(Tooltip::text("Team board: everyone side by side, with the main line on top"))
-                        .on_click(cx.listener(|panel, _, window, cx| panel.toggle_team_board(window, cx))),
+                        .tooltip(Tooltip::text("Track: who is doing what, each branch against main"))
+                        .on_click(cx.listener(|panel, _, window, cx| panel.toggle_track(window, cx))),
                 )
             })
             .child(
@@ -18437,18 +18475,18 @@ impl BlueprintPanel {
         items
     }
 
-    fn team_board_open(&self, cx: &App) -> bool {
+    fn track_open(&self, cx: &App) -> bool {
         self.workspace
-            .read_with(cx, |workspace, cx| workspace.item_of_type::<TeamBoard>(cx).is_some())
+            .read_with(cx, |workspace, cx| workspace.item_of_type::<TrackView>(cx).is_some())
             .unwrap_or(false)
     }
 
-    /// Opens the Team board as a tab beside the code, or closes it.
-    fn toggle_team_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens Track as a tab beside the code, or closes it.
+    fn toggle_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let blueprint = cx.entity();
         self.workspace
             .update(cx, |workspace, cx| {
-                if let Some(board) = workspace.item_of_type::<TeamBoard>(cx) {
+                if let Some(board) = workspace.item_of_type::<TrackView>(cx) {
                     let id = board.entity_id();
                     if let Some(pane) = workspace.pane_for(&board) {
                         pane.update(cx, |pane, cx| {
@@ -18457,7 +18495,7 @@ impl BlueprintPanel {
                     }
                     return;
                 }
-                let board = cx.new(|cx| TeamBoard::new(blueprint, cx));
+                let board = cx.new(|cx| TrackView::new(blueprint, cx));
                 workspace.activate_code_pane(window, cx);
                 workspace.add_item_to_active_pane(Box::new(board), None, true, window, cx);
             })
@@ -18465,7 +18503,7 @@ impl BlueprintPanel {
         cx.notify();
     }
 
-    /// One row on the Team board: an icon and a few words.
+    /// One row in Track: an icon and a few words.
     fn board_row(icon: IconName, color: Color, text: impl Into<SharedString>, muted: bool) -> Div {
         h_flex()
             .gap_1p5()
@@ -18483,9 +18521,29 @@ impl BlueprintPanel {
             )
     }
 
-    /// The Team board: the main line across the top and one column per
-    /// person under it, the same for everyone in the session.
-    fn render_team_board(&self, cx: &Context<Self>) -> AnyElement {
+    /// How this person's copy compares with main: files saved here that
+    /// main doesn't have yet, and files in main not taken here yet.
+    fn own_track(&self) -> (u32, u32) {
+        (self.files_in_state(FileSyncState::NotSent) as u32, self.files_in_state(FileSyncState::ToReview) as u32)
+    }
+
+    /// Tells the session when that changed, so Track shows the same to
+    /// everyone.
+    fn report_track(&mut self, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        let now = self.own_track();
+        if self.sent_track != Some(now) {
+            self.sent_track = Some(now);
+            self.send_wire_message(BlueprintMessage::Track { ahead: now.0, behind: now.1 }, cx);
+        }
+    }
+
+    /// Track: main as one straight line, and each person's branch forking
+    /// off it as a line of its own, compared with main. The same for
+    /// everyone in the session.
+    fn render_track(&self, cx: &Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
         if self.connection != ConnectionState::Connected {
             return v_flex()
@@ -18504,15 +18562,30 @@ impl BlueprintPanel {
             TestRunState::Passed => (IconName::Check, Color::Success, "tests passed"),
             TestRunState::Failed => (IconName::XCircle, Color::Error, "tests failed"),
         });
+        let background = colors.editor_background;
+        let main_color = cx.theme().status().success;
+        // Where a line starts: main's, or a branch's.
+        let head_dot = |color: gpui::Hsla, filled: bool| {
+            div()
+                .flex_none()
+                .size(gpui::px(12.))
+                .rounded_full()
+                .border_2()
+                .border_color(color)
+                .bg(if filled { color } else { background })
+        };
+        let main_branch = self.main_branch.clone().unwrap_or_default();
         let main = h_flex()
-            .gap_3()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().status().success)
-            .child(Icon::new(IconName::GitBranch).size(IconSize::Small).color(Color::Success))
+            .relative()
+            .h(gpui::px(24.))
+            .gap_2()
+            // Main's line sets off from its dot.
+            .child(div().absolute().left(gpui::px(5.)).top(gpui::px(18.)).bottom_0().w(gpui::px(2.)).bg(main_color))
+            .child(head_dot(main_color, true))
             .child(Label::new("Main"))
+            .when(!main_branch.is_empty() && !main_branch.eq_ignore_ascii_case("main"), |this| {
+                this.child(Label::new(main_branch.clone()).size(LabelSize::Small).color(Color::Muted))
+            })
             .child(Label::new(format!("{synced} in sync")).size(LabelSize::Small).color(Color::Muted))
             .when(to_review > 0, |this| {
                 this.child(Label::new(format!("{to_review} to review")).size(LabelSize::Small).color(Color::Warning))
@@ -18618,8 +18691,91 @@ impl BlueprintPanel {
                 .into_any_element()
         };
 
-        let mut columns: Vec<AnyElement> = Vec::new();
-        for person in self.team_people() {
+        // One stop on a branch's line.
+        let stop = |row: AnyElement, dot: gpui::Hsla| {
+            div()
+                .relative()
+                .child(div().absolute().left(gpui::px(-20.5)).top(gpui::px(8.)).size(gpui::px(7.)).rounded_full().bg(dot))
+                .child(row)
+                .into_any_element()
+        };
+        // A branch off main: a straight line of its own, joined to main's.
+        let branch = |color: gpui::Hsla, last: bool, head: AnyElement, rows: Vec<AnyElement>| {
+            v_flex()
+                .relative()
+                .pt_3()
+                // Main's line runs on past this branch, and ends at the last.
+                .child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(-26.))
+                        .top_0()
+                        .w(gpui::px(2.))
+                        .map(|this| if last { this.h(gpui::px(25.)) } else { this.bottom_0() })
+                        .bg(main_color),
+                )
+                .child(div().absolute().left(gpui::px(-24.)).top(gpui::px(23.)).w(gpui::px(24.)).h(gpui::px(2.)).bg(color))
+                .child(head)
+                .child(
+                    v_flex()
+                        .ml(gpui::px(5.))
+                        .pl_4()
+                        .pt_1()
+                        .border_l_2()
+                        .border_color(color)
+                        .children(rows.into_iter().map(|row| stop(row, color))),
+                )
+                .into_any_element()
+        };
+        // A branch against main: what it has that main doesn't, and what
+        // main has that it doesn't.
+        let compare = |key: String, ahead: u32, behind: u32| {
+            let files = |count: u32| if count == 1 { "1 file".to_string() } else { format!("{count} files") };
+            let tip = match (ahead, behind) {
+                (0, 0) => "Same as main".to_string(),
+                (ahead, 0) => format!("{} not in main yet", files(ahead)),
+                (0, behind) => format!("{} in main, not taken yet", files(behind)),
+                (ahead, behind) => format!("{} not in main yet · {} in main, not taken yet", files(ahead), files(behind)),
+            };
+            h_flex()
+                .id(SharedString::from(key))
+                .gap_1p5()
+                .tooltip(Tooltip::text(tip))
+                .when(ahead == 0 && behind == 0, |this| this.child(Icon::new(IconName::Check).size(IconSize::XSmall).color(Color::Success)))
+                .when(ahead > 0, |this| {
+                    this.child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(Icon::new(IconName::ArrowUp).size(IconSize::XSmall).color(Color::Accent))
+                            .child(Label::new(ahead.to_string()).size(LabelSize::Small).color(Color::Accent)),
+                    )
+                })
+                .when(behind > 0, |this| {
+                    this.child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(Icon::new(IconName::ArrowDown).size(IconSize::XSmall).color(Color::Warning))
+                            .child(Label::new(behind.to_string()).size(LabelSize::Small).color(Color::Warning)),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let unassigned: Vec<&TeamTask> = self.task_board.tasks.iter().filter(|task| task.assignee.is_none()).collect();
+        // Someone who holds a task but isn't here right now keeps their
+        // branch, so no task drops out of sight.
+        let mut away: Vec<String> = Vec::new();
+        for task in &self.task_board.tasks {
+            if let Some(assignee) = &task.assignee
+                && !people.iter().chain(away.iter()).any(|person| self.same_person(person, assignee))
+            {
+                away.push(assignee.clone());
+            }
+        }
+        let branch_count = people.len() + away.len() + usize::from(!unassigned.is_empty());
+        let mut branches: Vec<AnyElement> = Vec::new();
+        for (index, person) in people.iter().cloned().chain(away.iter().cloned()).enumerate() {
+            let here = index < people.len();
             let own = self.is_own_sender(&person);
             let name = self.display_name(&person);
             let color = self.person_color(&person, cx);
@@ -18679,56 +18835,47 @@ impl BlueprintPanel {
                     _ => file_row(key, IconName::Check, Color::Success, path, "in main"),
                 });
             }
+            let git_branch = if own { self.my_branch.clone() } else { self.member_branches.get(&person).cloned().unwrap_or_default() };
+            let compared = if own { Some(self.own_track()) } else { self.peer_track.get(&person).copied() };
+            let compare_key = format!("blueprint_track_compare_{person}");
             let focus_id = person.clone();
-            columns.push(
-                v_flex()
-                    .flex_1()
-                    .min_w(gpui::px(170.))
-                    .pl_3()
-                    .gap_0p5()
-                    .border_l_2()
-                    .border_color(color)
-                    .child(
-                        h_flex()
-                            .id(SharedString::from(format!("blueprint_board_person_{person}")))
-                            .gap_1p5()
-                            .pb_1()
-                            .cursor_pointer()
-                            .tooltip(Tooltip::text("Show only this person in Team activity"))
-                            .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_person_focus(&focus_id, cx)))
-                            .child(Label::new(name))
-                            .when(self.ai_is_working(&person), |this| {
-                                this.child(Icon::new(IconName::Sparkle).size(IconSize::XSmall).color(Color::Accent))
-                            })
-                            .when(self.leads(&person), |this| this.child(Icon::new(IconName::Star).size(IconSize::XSmall).color(Color::Warning))),
-                    )
-                    .children(rows)
-                    .into_any_element(),
-            );
+            let head = h_flex()
+                .id(SharedString::from(format!("blueprint_board_person_{person}")))
+                .h(gpui::px(24.))
+                .gap_2()
+                .cursor_pointer()
+                .tooltip(Tooltip::text("Show only this person in Team activity"))
+                .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_person_focus(&focus_id, cx)))
+                .child(head_dot(color, here))
+                .child(Label::new(name).color(if here { Color::Default } else { Color::Muted }))
+                .when(!here, |this| this.child(Label::new("away").size(LabelSize::Small).color(Color::Muted)))
+                // Their own git branch, when it isn't main's.
+                .when(here && !git_branch.is_empty() && git_branch != main_branch, |this| {
+                    this.child(Label::new(git_branch.clone()).size(LabelSize::Small).color(Color::Muted))
+                })
+                .when_some(compared.filter(|_| here), |this, (ahead, behind)| this.child(compare(compare_key.clone(), ahead, behind)))
+                .when(self.ai_is_working(&person), |this| this.child(Icon::new(IconName::Sparkle).size(IconSize::XSmall).color(Color::Accent)))
+                .when(self.leads(&person), |this| this.child(Icon::new(IconName::Star).size(IconSize::XSmall).color(Color::Warning)))
+                .into_any_element();
+            branches.push(branch(color, index + 1 == branch_count, head, rows));
         }
-        let unassigned: Vec<&TeamTask> = self.task_board.tasks.iter().filter(|task| task.assignee.is_none()).collect();
         if !unassigned.is_empty() {
-            columns.push(
-                v_flex()
-                    .flex_1()
-                    .min_w(gpui::px(170.))
-                    .pl_3()
-                    .gap_0p5()
-                    .border_l_2()
-                    .border_color(colors.border)
-                    .child(div().pb_1().child(Label::new("Unassigned").color(Color::Muted)))
-                    .children(unassigned.into_iter().map(|task| task_row(task, may_lead)))
-                    .into_any_element(),
-            );
+            let head = h_flex()
+                .h(gpui::px(24.))
+                .gap_2()
+                .child(head_dot(colors.border, false))
+                .child(Label::new("Unassigned").color(Color::Muted))
+                .into_any_element();
+            let rows = unassigned.into_iter().map(|task| task_row(task, may_lead)).collect();
+            branches.push(branch(colors.border, true, head, rows));
         }
         v_flex()
-            .id("blueprint_team_board")
+            .id("blueprint_track")
             .size_full()
             .overflow_y_scroll()
             .p_4()
-            .gap_4()
             .child(main)
-            .child(h_flex().items_start().flex_wrap().gap_4().children(columns))
+            .child(v_flex().ml(gpui::px(5.)).pl(gpui::px(26.)).max_w(gpui::px(760.)).children(branches))
             .into_any_element()
     }
 
@@ -22679,6 +22826,67 @@ fn is_read_only_segment(segment: &str) -> bool {
     }
 }
 
+/// Whether a command names files outside the project (`root`): a path from
+/// the top of the disk or the home folder, one that climbs out with `..`,
+/// or anything the shell would fill in itself. Reading there asks first,
+/// even when the command only reads: the rest of the computer isn't the
+/// project's business until its person says so.
+fn reads_outside_project(command: &str, root: Option<&std::path::Path>) -> bool {
+    // What the shell expands (`$HOME`, `$(...)`, backticks) can point anywhere.
+    let bytes = command.as_bytes();
+    if command.contains('`')
+        || bytes
+            .windows(2)
+            .any(|pair| pair[0] == b'$' && (matches!(pair[1], b'(' | b'{' | b'_') || pair[1].is_ascii_alphabetic()))
+    {
+        return true;
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '='))
+        .map(|word| word.trim_matches(|c| c == '"' || c == '\''))
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            let climbs = word.split('/').any(|part| part == "..");
+            let path = if word == "~" || word.starts_with("~/") {
+                match &home {
+                    Some(home) => home.join(word.trim_start_matches('~').trim_start_matches('/')),
+                    None => return true,
+                }
+            } else if word.starts_with('~') {
+                // Someone else's home folder.
+                return true;
+            } else if word.starts_with('/') {
+                std::path::PathBuf::from(word)
+            } else if climbs {
+                match root {
+                    Some(root) => root.join(word),
+                    None => return true,
+                }
+            } else {
+                return false;
+            };
+            // Tidied without touching the disk: `a/../b` is `b`.
+            let mut tidy = std::path::PathBuf::new();
+            for part in path.components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        tidy.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    part => tidy.push(part),
+                }
+            }
+            if root.is_some_and(|root| tidy.starts_with(root)) {
+                return false;
+            }
+            // Text that only looks like a path (a search for "/api/") isn't
+            // one: it counts when it climbs out, could match anything, or
+            // is really there.
+            climbs || word.contains(['*', '?', '[']) || tidy.exists()
+        })
+}
+
 /// A command the AI may run without asking: every part of it only reads.
 /// Anything that writes, deletes, installs or runs project code still asks.
 fn is_read_only_command(command: &str) -> bool {
@@ -23942,45 +24150,45 @@ impl Render for BlueprintPanel {
 /// The session at a glance, beside your files: who's here and what each is
 /// editing, the tasks and who owns them, and what changed. I-mode on the
 /// right stays the conversation.
-/// The Team board: a tab beside the code showing the main line and one
-/// column per person. It draws from the chat panel's state, like Team
-/// activity does.
-pub struct TeamBoard {
+/// Track: a tab beside the code showing main as one straight line and each
+/// person's branch forking off it. It draws from the chat panel's state,
+/// like Team activity does.
+pub struct TrackView {
     blueprint: Entity<BlueprintPanel>,
     focus_handle: FocusHandle,
     _observe: Subscription,
 }
 
-impl TeamBoard {
+impl TrackView {
     fn new(blueprint: Entity<BlueprintPanel>, cx: &mut Context<Self>) -> Self {
         let _observe = cx.observe(&blueprint, |_, _, cx| cx.notify());
         Self { blueprint, focus_handle: cx.focus_handle(), _observe }
     }
 }
 
-impl Focusable for TeamBoard {
+impl Focusable for TrackView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl EventEmitter<()> for TeamBoard {}
+impl EventEmitter<()> for TrackView {}
 
-impl workspace::item::Item for TeamBoard {
+impl workspace::item::Item for TrackView {
     type Event = ();
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "Team board".into()
+        "Track".into()
     }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::Layout))
+        Some(Icon::new(IconName::Track))
     }
 }
 
-impl Render for TeamBoard {
+impl Render for TrackView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = self.blueprint.update(cx, |panel, cx| panel.render_team_board(cx));
+        let content = self.blueprint.update(cx, |panel, cx| panel.render_track(cx));
         div()
             .track_focus(&self.focus_handle)
             .size_full()

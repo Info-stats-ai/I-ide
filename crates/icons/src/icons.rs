@@ -287,6 +287,7 @@ pub enum IconName {
     ToolTerminal,
     ToolThink,
     ToolWeb,
+    Track,
     Trash,
     Triangle,
     TriangleRight,
