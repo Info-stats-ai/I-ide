@@ -833,7 +833,7 @@ impl ShareMode {
     fn label(self) -> &'static str {
         match self {
             ShareMode::EverySave => "On every save",
-            ShareMode::AgentsFinished => "When an agent finishes",
+            ShareMode::AgentsFinished => "When my AI finishes",
             ShareMode::Manual => "When I press Sync",
         }
     }
@@ -2973,6 +2973,9 @@ pub struct BlueprintPanel {
     agent_runs: VecDeque<AgentRunRecord>,
     // Runs whose steps are shown in full in the Team tab.
     expanded_runs: HashSet<String>,
+    /// Files in Team activity whose list of actions is open (a click on the
+    /// arrow at the end of the file's line).
+    expanded_files: HashSet<String>,
     // Whether this person's two AIs (the Agent panel on the left, I-mode on
     // the right) know what the other is doing. They never edit the same
     // function at once either way; see `file_claims`.
@@ -3501,6 +3504,7 @@ impl BlueprintPanel {
                 own_agent_steps: VecDeque::new(),
                 agent_runs: VecDeque::new(),
                 expanded_runs: HashSet::new(),
+                expanded_files: HashSet::new(),
                 ais_together: db::kvp::KeyValueStore::global(cx)
                     .read_kvp(AIS_TOGETHER_KEY)
                     .log_err()
@@ -11726,7 +11730,13 @@ impl BlueprintPanel {
             }
             this.update(cx, |panel, cx| {
                 panel.show_toast(NoticeTone::Info, format!("Restored {path} to {who}'s version. Undo or pick another version to go back.").into(), cx);
-                panel.set_file_sync(&path, FileSyncState::NotSent, None, cx);
+                // Back on the version the team has: nothing of yours to send.
+                let same_as_team = panel
+                    .team_versions
+                    .get(&path)
+                    .is_some_and(|team| team.replace("\r\n", "\n") == content.replace("\r\n", "\n"));
+                let state = if same_as_team { FileSyncState::InSync } else { FileSyncState::NotSent };
+                panel.set_file_sync(&path, state, None, cx);
             })?;
             anyhow::Ok(())
         })
@@ -12011,6 +12021,7 @@ impl BlueprintPanel {
             }
         };
         let path = path.clone();
+        let theirs = content.clone();
         let Some((fs, root)) = self.project_root(cx) else {
             return;
         };
@@ -12050,7 +12061,11 @@ impl BlueprintPanel {
             self.set_file_sync(&path, FileSyncState::InSync, None, cx);
             self.acknowledge_file(&path, true, cx);
         } else {
-            self.set_file_sync(&path, FileSyncState::NotSent, None, cx);
+            // Their version is waiting again, so the file is "to review"
+            // (see, merge, use theirs). Showing it as a change of yours to
+            // send would invite undoing their work for the whole team.
+            self.mirror_team_version(&path, Some(theirs), cx);
+            self.set_file_sync(&path, FileSyncState::ToReview, None, cx);
         }
         if let Some(change) = self.team_changes.iter_mut().rev().find(|change| change.path == path) {
             change.in_local_copy = use_theirs;
@@ -17155,7 +17170,27 @@ impl BlueprintPanel {
                     } else {
                         "Re-plan the tasks"
                     }))
-                    .on_click(cx.listener(|panel, _, _window, cx| panel.assign_tasks(cx))),
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        // The first split just happens. A re-plan replaces
+                        // tasks people may already be working on, so it asks.
+                        if panel.task_board.tasks.is_empty() {
+                            panel.assign_tasks(cx);
+                            return;
+                        }
+                        let answer = window.prompt(
+                            gpui::PromptLevel::Warning,
+                            "Re-plan the tasks?",
+                            Some("The current tasks are replaced with a new split made from the team chat. This can't be undone."),
+                            &["Re-plan", "Cancel"],
+                            cx,
+                        );
+                        cx.spawn(async move |panel, cx| {
+                            if answer.await == Ok(0) {
+                                panel.update(cx, |panel, cx| panel.assign_tasks(cx)).ok();
+                            }
+                        })
+                        .detach();
+                    })),
                 )
                 .children(self.render_files_button(cx))
                 .child(
@@ -17626,11 +17661,49 @@ impl BlueprintPanel {
                     })),
             )
             .when(open, |this| {
-                this.children(done.iter().map(|task| feed_branch(IconName::Check, Color::Success, task.title.clone(), cx)))
-                    .children(synced.iter().map(|path| {
-                        let name = path.rsplit('/').next().unwrap_or(path).to_string();
-                        self.file_branch(IconName::File, Color::Muted, path, name, cx)
-                    }))
+                let may_lead = self.may_lead();
+                // A finished task can be reopened: marking it done by mistake
+                // must not be a one-way door.
+                this.children(done.iter().map(|task| {
+                    let is_mine = task.assignee.as_deref().is_some_and(|assignee| self.is_own_sender(assignee));
+                    let can_reopen = is_mine || may_lead;
+                    let id = task.id.clone();
+                    feed_branch(IconName::Check, Color::Success, task.title.clone(), cx)
+                        .id(SharedString::from(format!("blueprint_done_task_{}", task.id)))
+                        .when(can_reopen, |row| {
+                            row.cursor_pointer()
+                                .hover(|style| style.bg(colors.ghost_element_hover))
+                                .tooltip(Tooltip::text("Done · click to reopen"))
+                                .on_click(cx.listener(move |panel, _, _, cx| panel.set_task_status(id.clone(), "todo", cx)))
+                        })
+                        .when(!can_reopen, |row| row.tooltip(Tooltip::text("Done")))
+                }))
+                // A file in sync still has its versions: the arrow opens them.
+                .children(synced.iter().map(|path| {
+                    let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                    let versions_open = self.history_open.as_deref() == Some(path.as_str());
+                    let (open_path, history_path) = (path.to_string(), path.to_string());
+                    v_flex()
+                        .child(
+                            feed_branch(IconName::File, Color::Muted, name, cx)
+                                .id(SharedString::from(format!("blueprint_synced_file_{path}")))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(colors.ghost_element_hover))
+                                .tooltip(Tooltip::text(format!("Open {path}")))
+                                .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx)))
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_synced_versions_{path}")), IconName::HistoryRerun)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(if versions_open { Color::Accent } else { Color::Muted })
+                                        .tooltip(Tooltip::text(if versions_open { "Hide versions" } else { "Versions: see or restore an earlier one" }))
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            cx.stop_propagation();
+                                            panel.toggle_file_history(&history_path, cx)
+                                        })),
+                                ),
+                        )
+                        .when(versions_open, |this| this.child(div().ml_5().child(self.render_file_history(path, cx))))
+                }))
             })
             .into_any_element()
     }
@@ -18060,6 +18133,8 @@ impl BlueprintPanel {
                 let open_path = path.clone();
                 let action_path = path.clone();
                 let history_shown = self.history_open.as_deref() == Some(path.as_str());
+                // A conflict needs you now, so its list starts open.
+                let actions_open = self.expanded_files.contains(&path) || history_shown || holds_conflict;
                 let review_base = self.team_versions.get(&path).cloned();
                 let review_label = by.as_ref().map(|(name, _)| format!("{name}'s version")).unwrap_or_else(|| "The team's version".to_string());
                 let dot = match (held.contains_key(&path), state) {
@@ -18120,6 +18195,9 @@ impl BlueprintPanel {
                                 let who = held
                                     .get(&path)
                                     .map(|(who, _)| who.clone())
+                                    // A change waiting to be sent is yours,
+                                    // whoever changed the file before you.
+                                    .or_else(|| (state == Some(FileSyncState::NotSent)).then(|| "You".to_string()))
                                     .or_else(|| by.as_ref().map(|(name, _)| name.clone()))
                                     .or_else(|| {
                                         change
@@ -18149,11 +18227,38 @@ impl BlueprintPanel {
                                         .single_line()
                                         .truncate(),
                                     )
+                            })
+                            .when_some(change, |this, change| {
+                                this.child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
+                                    .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
+                            })
+                            // The arrow opens what can be done with the file,
+                            // as a list under it; another click folds it away.
+                            .child({
+                                let toggle_path = path.clone();
+                                IconButton::new(
+                                    SharedString::from(format!("blueprint_file_more_{index}")),
+                                    if actions_open { IconName::ChevronDown } else { IconName::ChevronRight },
+                                )
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(if actions_open { Color::Accent } else { Color::Muted })
+                                .tooltip(Tooltip::text(if actions_open { "Hide what you can do with this file" } else { "What you can do with this file" }))
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !panel.expanded_files.remove(&toggle_path) {
+                                        panel.expanded_files.insert(toggle_path.clone());
+                                    } else if panel.history_open.as_deref() == Some(toggle_path.as_str()) {
+                                        // Folding the list folds its versions too.
+                                        panel.history_open = None;
+                                        panel.history_versions = None;
+                                    }
+                                    cx.notify();
+                                }))
                             }),
                     )
                     // What can be done with it, as a list under it: one action
                     // per branch, each its icon and a few words.
-                    .children({
+                    .children(if !actions_open { Vec::new() } else {
                         let counts = change.map(|change| (change.added as i64, change.removed as i64));
                         let mut actions: Vec<AnyElement> = Vec::new();
                         if holds_conflict {
@@ -18215,7 +18320,13 @@ impl BlueprintPanel {
                                     .into_any_element(),
                             );
                         }
-                        if !actions.is_empty() || history_shown {
+                        {
+                            let open_file_path = path.clone();
+                            actions.push(
+                                file_action(format!("open_{index}"), IconName::File, "Open the file", None, cx)
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_file_path, window, cx)))
+                                    .into_any_element(),
+                            );
                             let history_path = path.clone();
                             actions.push(
                                 file_action(
@@ -18951,7 +19062,8 @@ impl BlueprintPanel {
                         "More sharing choices: your AI's work, private paths, pause"
                     }),
                 )
-                .anchor(gpui::Anchor::BottomRight)
+                // The gear sits in the panel's top bar: the menu drops down from it.
+                .anchor(gpui::Anchor::TopRight)
                 .menu(move |window, cx| {
                     let weak_panel = weak_panel.clone();
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
