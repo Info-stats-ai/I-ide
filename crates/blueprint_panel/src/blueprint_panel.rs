@@ -2770,6 +2770,8 @@ pub struct BlueprintPanel {
     task_markdown: HashMap<String, (String, Entity<Markdown>)>,
     connection: ConnectionState,
     current_session_id: Option<SharedString>,
+    /// The session this window left when it went Solo, to rejoin on the way back.
+    session_left_for_solo: Option<SharedString>,
     // The session Team activity was last opened for automatically; closing
     // the panel afterwards sticks until the next session.
     activity_opened_for: Option<SharedString>,
@@ -3445,6 +3447,7 @@ impl BlueprintPanel {
                 task_markdown: HashMap::default(),
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
+                session_left_for_solo: None,
                 activity_opened_for: None,
                 held_back: HashSet::new(),
                 file_sync: HashMap::default(),
@@ -4345,6 +4348,9 @@ impl BlueprintPanel {
         if currently_multi_user {
             // Solo promises nothing is shared, so leave the session. It stays
             // remembered: turning I-mode back on rejoins it.
+            // Remembered here too, so a click back lands in the same
+            // session even where nothing is saved between runs.
+            self.session_left_for_solo = self.current_session_id.clone();
             if self.connection != ConnectionState::Disconnected {
                 self.disconnect(cx);
             }
@@ -4353,7 +4359,12 @@ impl BlueprintPanel {
             self.set_solo_placeholder(window, cx);
             self.hide_panel(window, cx);
         } else {
-            self.restore_previous_session(true, window, cx);
+            match self.session_left_for_solo.take() {
+                Some(session_id) if matches!(self.auth, AuthState::LoggedIn { .. }) => {
+                    self.join_session_by_id(session_id.to_string(), window, cx)
+                }
+                _ => self.restore_previous_session(true, window, cx),
+            }
             self.show_panel(window, cx);
         }
         cx.notify();
@@ -22998,16 +23009,6 @@ impl Render for BlueprintPanel {
                         h_flex()
                             .gap_1()
                             .when(i_mode_on, |this| this.child(self.render_session_menu(cx)))
-                            // One icon says which way you're working and a
-                            // click switches: a person for Solo, a group for I-mode.
-                            .child(
-                                IconButton::new("blueprint_toggle_i_mode", if i_mode_on { IconName::ModeTeam } else { IconName::ModeSolo })
-                                    .icon_size(IconSize::Medium)
-                                    .icon_color(if i_mode_on { Color::Accent } else { Color::Muted })
-                                    .toggle_state(i_mode_on)
-                                    .tooltip(Tooltip::text(if i_mode_on { "I-mode · click for Solo" } else { "Solo · click for I-mode" }))
-                                    .on_click(cx.listener(|panel, _, window, cx| panel.toggle_i_mode(window, cx))),
-                            ),
                     ),
             )
             .child(div().flex_1().min_h(gpui::px(0.)).child(content))
