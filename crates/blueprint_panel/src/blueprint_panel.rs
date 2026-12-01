@@ -2035,6 +2035,8 @@ enum ServerNotice {
         #[serde(default)]
         invite_token: Option<String>,
         #[serde(default)]
+        join_code: Option<String>,
+        #[serde(default)]
         join_requests: Vec<JoinRequest>,
         #[serde(default)]
         has_more_history: bool,
@@ -2729,6 +2731,8 @@ pub struct BlueprintPanel {
     // Whether the team agent follows the chat and speaks up on its own.
     agent_listens: bool,
     invite_token: Option<String>,
+    /// The session's short code, "K7QF3-MXP2A": what people type to join.
+    join_code: Option<String>,
     join_requests: Vec<JoinRequest>,
     // The localhost port this user is sharing as a live preview, if any.
     sharing_preview: Option<u16>,
@@ -3283,7 +3287,7 @@ impl BlueprintPanel {
 
             let join_session_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Invite link…", window, cx);
+                editor.set_placeholder_text("Join code or invite link…", window, cx);
                 editor
             });
 
@@ -3417,6 +3421,7 @@ impl BlueprintPanel {
                 github_repo: None,
                 agent_listens: false,
                 invite_token: None,
+                join_code: None,
                 join_requests: Vec::new(),
                 sharing_preview: None,
                 _preview_watch: None,
@@ -6161,6 +6166,7 @@ impl BlueprintPanel {
         self.github_repo = None;
         self.agent_listens = false;
         self.invite_token = None;
+        self.join_code = None;
         self.join_requests.clear();
         self.team_previews.clear();
         self.pending_plan = None;
@@ -6414,7 +6420,7 @@ impl BlueprintPanel {
             .trim_end_matches('/')
             .to_string();
         if invite.is_empty() {
-            self.push_system_message("Enter an invite link to join.".into(), cx);
+            self.push_system_message("Enter a join code or an invite link.".into(), cx);
             return;
         }
         self.join_session_by_id(invite, window, cx);
@@ -6428,6 +6434,22 @@ impl BlueprintPanel {
             return;
         };
         let task = cx.spawn_in(window, async move |this, cx| {
+            // A short join code stands for an invite: ask the server which.
+            let invite = if looks_like_join_code(&invite) {
+                match resolve_join_code(cx, token.clone(), &invite).await {
+                    Ok(invite) => invite,
+                    Err(error) => {
+                        this.update_in(cx, |panel, _window, cx| {
+                            panel.session_task = None;
+                            panel.push_system_message(format!("Couldn't join: {error}").into(), cx);
+                        })
+                        .log_err();
+                        return;
+                    }
+                }
+            } else {
+                invite
+            };
             let (session_id, invite_token) = split_invite(&invite);
             let session_id = session_id.to_string();
             let mut told_waiting = false;
@@ -13611,6 +13633,7 @@ impl BlueprintPanel {
                     owner_id,
                     agent_listens,
                     invite_token,
+                    join_code,
                     join_requests,
                 } => {
                     self.server_takes_patches = features.iter().any(|feature| feature == "file_patch");
@@ -13626,6 +13649,7 @@ impl BlueprintPanel {
                     self.member_branches = branches.into_iter().map(|member| (member.user_id, member.branch)).collect();
                     self.peer_names.extend(peer_names);
                     self.invite_token = invite_token;
+                    self.join_code = join_code;
                     self.join_requests = join_requests;
                     self.github_repo = github_repo;
                     self.agent_listens = agent_listens;
@@ -15348,6 +15372,7 @@ impl BlueprintPanel {
         let github_repo = self.github_repo.clone();
         let agent_listens = self.agent_listens;
         let invite_token = self.invite_token.clone();
+        let join_code = self.join_code.clone();
         let ais_together = self.ais_together;
         let peer_count = self.peer_count.max(1);
         let open_tasks = self.task_board.tasks.iter().filter(|task| task.status != "done").count();
@@ -15363,6 +15388,7 @@ impl BlueprintPanel {
                 let session_id = session_id.clone();
                 let github_repo = github_repo.clone();
                 let invite_token = invite_token.clone();
+                let join_code = join_code.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
                     let action = |form: SessionForm| {
                         let weak_panel = weak_panel.clone();
@@ -15451,6 +15477,11 @@ impl BlueprintPanel {
                                 );
                             }
                             menu = menu.separator();
+                            if let Some(code) = join_code.clone() {
+                                menu = menu.entry(format!("Copy join code · {code}"), None, move |_window, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
+                                });
+                            }
                             if let Some(session_id) = session_id.clone() {
                                 let invite_token = invite_token.clone();
                                 menu = menu.entry("Copy invite link", None, move |_window, cx| {
@@ -22671,6 +22702,24 @@ async fn create_and_join_session(
     join_session_request(cx, token, &session_id, None).await?;
 
     Ok(session_id)
+}
+
+/// Ten letters or digits, with or without a dash or spaces: a join code
+/// rather than an invite (which is far longer and has a dot).
+fn looks_like_join_code(text: &str) -> bool {
+    let code: String = text.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
+    code.len() == 10 && code.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+async fn resolve_join_code(cx: &mut AsyncWindowContext, token: String, code: &str) -> anyhow::Result<String> {
+    #[derive(Deserialize)]
+    struct Resolved {
+        invite: String,
+    }
+    let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let resolved: Resolved =
+        blueprint_request(cx, reqwest::Method::POST, format!("/join-codes/{code}"), Some(token), None).await?;
+    Ok(resolved.invite)
 }
 
 async fn join_session_request(
