@@ -971,7 +971,7 @@ const JOIN_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1
 
 /// What sync means for someone's code, shown before they create or join.
 const SYNC_DATA_NOTICE: &str = "This session's chat, plans and synced code are stored on I-IDE's server. \
-     Text sent to shared AI features, including chat when the team agent is on, goes to the AI provider.";
+     Text sent to shared AI features, including chat when the team AI is listening, goes to the AI provider.";
 
 /// One chat inside the session, besides the first ("Main").
 #[derive(Clone, Debug, Deserialize)]
@@ -3431,13 +3431,13 @@ fn count_of(count: i64, singular: &str, plural: &str) -> String {
 #[allow(dead_code)]
 fn weekly_summary_text(summary: &WeeklySummary) -> String {
     let mut text = format!(
-        "Last {} days in I: {} caught before they landed ({}, {} from the shared reference, {}), and {} merged live with nothing overwritten.",
+        "Last {} days in I: {} stopped in time ({} between AIs, {} against the plan, {} outside someone's task), and {} made at the same moment merged with nothing lost.",
         summary.days,
-        count_of(summary.conflicts_caught, "conflict", "conflicts"),
-        count_of(summary.agent_collisions, "agent collision", "agent collisions"),
-        count_of(summary.divergences, "divergence", "divergences"),
-        count_of(summary.lane_warnings, "out-of-lane edit", "out-of-lane edits"),
-        count_of(summary.live_merges, "concurrent edit", "concurrent edits"),
+        count_of(summary.conflicts_caught, "clash", "clashes"),
+        summary.agent_collisions,
+        summary.divergences,
+        summary.lane_warnings,
+        count_of(summary.live_merges, "edit", "edits"),
     );
     if let Some(top) = summary.sessions.first() {
         text.push_str(&format!(" Most active: {} ({}).", top.name, top.count));
@@ -8675,6 +8675,9 @@ impl BlueprintPanel {
                 let mut total_usage = TokenUsage::default();
                 let mut full_reply = String::new();
                 let mut written_this_run: Vec<String> = Vec::new();
+                // The last live update this run was given, without its "new"
+                // marks: the same news isn't sent again step after step.
+                let mut last_brief = String::new();
                 // The last thing the agent said with no tool call: its answer,
                 // which is what a run's summary shows.
                 let mut final_answer = String::new();
@@ -8690,7 +8693,9 @@ impl BlueprintPanel {
                     // before and the provider's prompt cache covers the rest.
                     if turn > 0
                         && let Some(brief) = this.update(cx, |panel, _| panel.live_brief(I_MODE_AGENT, None, run_id.as_deref(), true))?
+                        && brief.replace("NEW ", "") != last_brief
                     {
+                        last_brief = brief.replace("NEW ", "");
                         messages.push(LanguageModelRequestMessage {
                             role: Role::User,
                             content: vec![MessageContent::Text(format!(
@@ -8719,6 +8724,10 @@ impl BlueprintPanel {
                         compact_at_tokens: None,
                         max_output_tokens: None,
                     };
+                    // Timed, for the log: how long this step waited for the
+                    // model's first word, and how long the whole step took.
+                    let step_started = std::time::Instant::now();
+                    let mut first_word_after: Option<std::time::Duration> = None;
                     let stream = provider
                         .stream_completion(&model, request, cx)
                         .await
@@ -8729,7 +8738,13 @@ impl BlueprintPanel {
                     let mut turn_usage = TokenUsage::default();
                     pin_mut!(stream);
                     while let Some(event) = stream.next().await {
-                        match event.map_err(|error| anyhow::anyhow!("{error}"))? {
+                        let event = event.map_err(|error| anyhow::anyhow!("{error}"))?;
+                        if first_word_after.is_none()
+                            && matches!(event, LanguageModelCompletionEvent::Text(_) | LanguageModelCompletionEvent::ToolUse(_))
+                        {
+                            first_word_after = Some(step_started.elapsed());
+                        }
+                        match event {
                             LanguageModelCompletionEvent::Text(chunk) => {
                                 this.update(cx, |panel, cx| panel.append_live_text(live_id, &chunk, cx))?;
                                 turn_text.push_str(&chunk);
@@ -8756,12 +8771,14 @@ impl BlueprintPanel {
                         }
                     }
                     log::info!(
-                        "I-mode AI step {}: {} input tokens new, {} read from cache, {} written to cache, {} output",
+                        "I-mode AI step {}: {} input tokens new, {} read from cache, {} written to cache, {} output; first word after {} ms, done in {} ms",
                         turn + 1,
                         turn_usage.input_tokens,
                         turn_usage.cache_read_input_tokens,
                         turn_usage.cache_creation_input_tokens,
                         turn_usage.output_tokens,
+                        first_word_after.unwrap_or_default().as_millis(),
+                        step_started.elapsed().as_millis(),
                     );
                     total_usage = total_usage + turn_usage;
 
@@ -10856,13 +10873,13 @@ impl BlueprintPanel {
             BlueprintMessage::SetBranch { branch: branch.clone(), share_across: Some(self.share_across_branches) },
             cx,
         );
-        let now = if branch.is_empty() { "no branch".to_string() } else { branch };
-        let before = if previous.is_empty() { "no branch".to_string() } else { previous };
-        self.show_toast(
-            NoticeTone::Info,
-            format!("You switched from {before} to {now}. Files now sync with teammates on {now}; others' changes come as context.").into(),
-            cx,
-        );
+        let _ = previous;
+        let message = if branch.is_empty() {
+            "You're off any branch now. Your files sync with people on main.".to_string()
+        } else {
+            format!("You're on {branch} now. Your files sync with people on {branch}.")
+        };
+        self.show_toast(NoticeTone::Info, message.into(), cx);
         cx.notify();
     }
 
@@ -10880,9 +10897,9 @@ impl BlueprintPanel {
             self.branch_activity.clear();
         }
         let message = if self.share_across_branches {
-            "Across branches: share context. Teammates on other branches see your changes as context, never in their files, and you see theirs."
+"Changes are shown between branches, never added to files."
         } else {
-            "Across branches: share nothing. Only people on your branch see your changes."
+"Nothing is shared between branches."
         };
         self.push_notice(NoticeTone::Setting, message.into(), cx);
     }
@@ -11192,14 +11209,13 @@ impl BlueprintPanel {
         }
         let colors = cx.theme().colors();
         let mine = if self.my_branch.is_empty() { "your copy".to_string() } else { self.my_branch.clone() };
-        let who: Vec<String> = elsewhere.iter().map(|(user_id, branch)| format!("{} is on {branch}", self.display_name(user_id))).collect();
+        let who: Vec<String> = elsewhere.iter().map(|(user_id, branch)| format!("{}: {branch}", self.display_name(user_id))).collect();
+        // Plain words: who is where, and what that means for this person's files.
+        let _ = &mine;
         let note = if self.share_across_branches {
-            format!(
-                "{}. You see their changes as context; your files only sync with people on {mine}.",
-                who.join(", ")
-            )
+            format!("{}. You can see what they change. It isn't added to your files.", who.join(" · "))
         } else {
-            format!("{}. Across branches you share nothing (your choice).", who.join(", "))
+            format!("{}. Nothing is shared between branches.", who.join(" · "))
         };
         Some(
             self.activity_section(IconName::GitBranch, Color::Accent, "Other branches", cx)
@@ -11212,11 +11228,11 @@ impl BlueprintPanel {
                             .child(
                                 Button::new(
                                     "blueprint_branches_share_toggle",
-                                    if self.share_across_branches { "Share nothing" } else { "Share context" },
+                                    if self.share_across_branches { "Hide" } else { "Show" },
                                 )
                                 .label_size(LabelSize::XSmall)
                                 .style(ButtonStyle::Subtle)
-                                .tooltip(Tooltip::text("Your choice: whether changes cross branches as context"))
+                                .tooltip(Tooltip::text("Show or hide changes between branches"))
                                 .on_click(cx.listener(|panel, _, _, cx| panel.toggle_share_across_branches(cx))),
                             ),
                     )
@@ -11226,7 +11242,7 @@ impl BlueprintPanel {
                     let who = self.display_name(&note.sender);
                     let (title, detail, calls) = match &note.kind {
                         BranchNoteKind::Conflict => (
-                            format!("Merge forecast: {} will conflict", note.path),
+                            format!("{} will clash when merged", note.path),
                             format!("You and {who} (on {}) changed the same lines.", note.branch),
                             None,
                         ),
@@ -14959,9 +14975,9 @@ impl BlueprintPanel {
                         self.agent_listens = on;
                         self.push_system_message(
                             if on {
-                                "The team agent is now following the chat. It speaks up when it can help, and writes the shared reference when you agree on a plan."
+                                "The team AI is listening. It speaks up when it can help, and writes down the plan when you agree on one."
                             } else {
-                                "The team agent now only answers when someone writes @agent."
+                                "The team AI stopped listening. It answers when someone writes @agent."
                             }
                             .into(),
                             cx,
@@ -16925,7 +16941,7 @@ impl BlueprintPanel {
                     )
                     .child(heading("Teammates on other branches"))
                     .child(
-                        Button::new("blueprint_toggle_share_across_branches", "Share changes with them as context (never in their files)")
+                        Button::new("blueprint_toggle_share_across_branches", "Show them my changes (never added to their files)")
                             .label_size(LabelSize::XSmall)
                             .style(ButtonStyle::Subtle)
                             .toggle_state(self.share_across_branches)
@@ -19809,18 +19825,18 @@ impl BlueprintPanel {
                             .items_baseline()
                             .child(Label::new(summary.conflicts_caught.to_string()).size(LabelSize::Large))
                             .child(
-                                Label::new(if summary.conflicts_caught == 1 { "conflict caught" } else { "conflicts caught" })
+                                Label::new(if summary.conflicts_caught == 1 { "clash stopped" } else { "clashes stopped" })
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             ),
                     )
                     .child(
                         Label::new(format!(
-                            "{} · {} · {} · {}",
-                            count_of(summary.agent_collisions, "agent collision", "agent collisions"),
-                            count_of(summary.divergences, "divergence", "divergences"),
-                            count_of(summary.lane_warnings, "lane warning", "lane warnings"),
-                            count_of(summary.live_merges, "live merge", "live merges"),
+                            "{} between AIs · {} against the plan · {} outside a task · {} merged",
+                            summary.agent_collisions,
+                            summary.divergences,
+                            summary.lane_warnings,
+                            summary.live_merges,
                         ))
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
@@ -20461,9 +20477,9 @@ impl BlueprintPanel {
                     .children(
                         [
                             ("Merges", self.metrics.merges_applied),
-                            ("Divergences", self.metrics.divergences_caught),
-                            ("Lane warnings", self.metrics.lane_warnings),
-                            ("Agent collisions", self.metrics.agent_collisions),
+                            ("Against the plan", self.metrics.divergences_caught),
+                            ("Outside a task", self.metrics.lane_warnings),
+                            ("Between AIs", self.metrics.agent_collisions),
                         ]
                         .into_iter()
                         .filter(|(_, count)| *count > 0)
@@ -23929,16 +23945,31 @@ fn estimate_local_cost_usd(model: &LanguageModel, usage: &TokenUsage) -> Option<
             input_token_cost_per_1m,
             output_token_cost_per_1m,
         } => Some(
-            // Roughly: a cache read costs a tenth of a new input token and a
-            // cache write a quarter more (providers vary a little).
+            // A cache write costs a quarter more than a new input token. A
+            // cache read costs a fraction of one, and the fraction depends
+            // on the model.
             ((usage.input_tokens as f64
-                + usage.cache_read_input_tokens as f64 * 0.1
+                + usage.cache_read_input_tokens as f64 * cache_read_fraction(model.id.0.as_ref())
                 + usage.cache_creation_input_tokens as f64 * 1.25)
                 / 1_000_000.0)
                 * input_token_cost_per_1m
                 + (usage.output_tokens as f64 / 1_000_000.0) * output_token_cost_per_1m,
         ),
         LanguageModelCostInfo::RequestCost { cost_per_request } => Some(*cost_per_request),
+    }
+}
+
+/// What a token read from the prompt cache costs, as a fraction of a new
+/// input token, by model id. From Anthropic's price list; a model not named
+/// here is counted at the usual tenth.
+fn cache_read_fraction(model_id: &str) -> f64 {
+    let id = model_id.to_ascii_lowercase();
+    if ["fable-5-2", "mythos-5-2", "fable-5-1", "mythos-5-1"].iter().any(|name| id.contains(name)) {
+        0.025
+    } else if id.contains("opus-5-5") || id.contains("sonnet-5-5") {
+        0.05
+    } else {
+        0.1
     }
 }
 
@@ -24019,6 +24050,14 @@ struct ErrorResponse {
     error: String,
 }
 
+/// One web client for every call to the session server. A client keeps its
+/// connections open, so calls after the first skip the handshake: tens to
+/// hundreds of milliseconds each on a real network.
+fn http_client() -> reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(reqwest::Client::new);
+    CLIENT.clone()
+}
+
 async fn blueprint_request<Response>(
     cx: &mut AsyncWindowContext,
     method: reqwest::Method,
@@ -24030,7 +24069,7 @@ where
     Response: serde::de::DeserializeOwned + Send + 'static,
 {
     Tokio::spawn_result(cx, async move {
-        let client = reqwest::Client::new();
+        let client = http_client();
         let base_url = blueprint_http_base_url();
         let mut request = client.request(method, format!("{base_url}{path}"));
         if let Some(token) = bearer_token {
@@ -24061,11 +24100,12 @@ async fn search_team_memory(cx: &gpui::AsyncApp, token: String, session_id: Stri
     let query: String = query.chars().take(400).collect();
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/memory", blueprint_http_base_url());
-        let response = reqwest::Client::new()
+        let response = http_client()
             .get(url)
             .bearer_auth(token)
             .query(&[("q", query.as_str()), ("limit", "5")])
-            .timeout(std::time::Duration::from_secs(4))
+            // Memory is a help, not a gate: past this the AI starts without it.
+            .timeout(std::time::Duration::from_millis(1500))
             .send()
             .await?
             .error_for_status()?;
@@ -24107,7 +24147,7 @@ async fn fetch_file_versions(
 ) -> anyhow::Result<Vec<FileVersion>> {
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/history", blueprint_http_base_url());
-        let response = reqwest::Client::new()
+        let response = http_client()
             .get(url)
             .bearer_auth(token)
             .query(&[("path", path.as_str()), ("limit", "30"), ("branch", branch.as_str())])
@@ -24130,7 +24170,7 @@ struct HistoryUsage {
 async fn fetch_history_usage(cx: &gpui::AsyncApp, token: String, session_id: String) -> anyhow::Result<HistoryUsage> {
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/history/usage", blueprint_http_base_url());
-        let response = reqwest::Client::new()
+        let response = http_client()
             .get(url)
             .bearer_auth(token)
             .timeout(std::time::Duration::from_secs(8))
@@ -24155,7 +24195,7 @@ enum HistoryDeletion {
 async fn delete_history(cx: &gpui::AsyncApp, token: String, session_id: String, deletion: HistoryDeletion) -> anyhow::Result<()> {
     Tokio::spawn_result(cx, async move {
         let base = format!("{}/sessions/{session_id}/history", blueprint_http_base_url());
-        let client = reqwest::Client::new();
+        let client = http_client();
         let request = match &deletion {
             HistoryDeletion::Version(version) => client.delete(format!("{base}/{version}")),
             HistoryDeletion::OlderThan { path, branch, version } => {
@@ -24237,7 +24277,7 @@ struct ProjectAt {
 async fn fetch_project_timeline(cx: &gpui::AsyncApp, token: String, session_id: String, branch: String) -> anyhow::Result<Vec<FileVersion>> {
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/history", blueprint_http_base_url());
-        let response = reqwest::Client::new()
+        let response = http_client()
             .get(url)
             .bearer_auth(token)
             .query(&[("limit", "40"), ("branch", branch.as_str())])
@@ -24254,7 +24294,7 @@ async fn fetch_project_timeline(cx: &gpui::AsyncApp, token: String, session_id: 
 async fn fetch_project_at(cx: &gpui::AsyncApp, token: String, session_id: String, version: i64, branch: String) -> anyhow::Result<ProjectAt> {
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/history/project/{version}", blueprint_http_base_url());
-        let response = reqwest::Client::new()
+        let response = http_client()
             .get(url)
             .bearer_auth(token)
             .query(&[("branch", branch.as_str())])
@@ -24270,7 +24310,7 @@ async fn fetch_project_at(cx: &gpui::AsyncApp, token: String, session_id: String
 async fn fetch_file_version_content(cx: &gpui::AsyncApp, token: String, session_id: String, version: i64) -> anyhow::Result<String> {
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/history/{version}", blueprint_http_base_url());
-        let response = reqwest::Client::new()
+        let response = http_client()
             .get(url)
             .bearer_auth(token)
             .timeout(std::time::Duration::from_secs(8))
@@ -25937,7 +25977,7 @@ mod tests {
         };
         assert_eq!(
             weekly_summary_text(&summary),
-            "Last 7 days in I: 5 conflicts caught before they landed (2 agent collisions, 3 divergences from the shared reference, 0 out-of-lane edits), and 40 concurrent edits merged live with nothing overwritten. Most active: Tiny Tasks (5)."
+            "Last 7 days in I: 5 clashes stopped in time (2 between AIs, 3 against the plan, 0 outside someone's task), and 40 edits made at the same moment merged with nothing lost. Most active: Tiny Tasks (5)."
         );
         let single = WeeklySummary {
             days: 7,
@@ -25946,7 +25986,7 @@ mod tests {
             live_merges: 1,
             ..WeeklySummary::default()
         };
-        assert!(weekly_summary_text(&single).starts_with("Last 7 days in I: 1 conflict caught before they landed (1 agent collision,"));
+        assert!(weekly_summary_text(&single).starts_with("Last 7 days in I: 1 clash stopped in time (1 between AIs,"));
     }
 
     #[test]
@@ -26813,5 +26853,79 @@ mod tests {
         assert!(!cx.has_pending_prompt(), "only the home screen asks");
         assert!(panel_is_open(&workspace, cx));
         assert_eq!(saved_work_mode(&fs).await, None, "the setting is left alone");
+    }
+
+    #[test]
+    fn reading_outside_the_project_is_noticed_and_search_text_is_not() {
+        let root = std::path::Path::new("/tmp/project-under-test");
+        // Inside the project: fine, however it's written.
+        assert!(!reads_outside_project("cat shop/cart.py", Some(root)));
+        assert!(!reads_outside_project("grep -rn \"/api/users\" src", Some(root)), "a search for text that looks like a path");
+        assert!(!reads_outside_project("ls /tmp/project-under-test/shop", Some(root)));
+        assert!(!reads_outside_project("cat shop/../README.md", Some(root)), "up and back down stays inside");
+        // Outside it: asked about first.
+        assert!(reads_outside_project("ls /", Some(root)));
+        assert!(reads_outside_project("cat /etc/hosts", Some(root)));
+        assert!(reads_outside_project("cat ~/.ssh/id_rsa", Some(root)));
+        assert!(reads_outside_project("cat ../other/secret.txt", Some(root)));
+        assert!(reads_outside_project("cat $HOME/notes.txt", Some(root)));
+        assert!(reads_outside_project("cat `which python3`", Some(root)));
+        assert!(reads_outside_project("cat \"/etc/My Documents/plan.pdf\"", Some(root)), "a path with a space in it");
+        assert!(reads_outside_project("cat shop/cart.py", None) == false, "no absolute path, nothing to notice");
+        assert!(reads_outside_project("cat /etc/hosts", None));
+
+        assert!(path_outside_project("/etc/hosts", Some(root)));
+        assert!(path_outside_project("~/Documents/plan.pdf", Some(root)));
+        assert!(path_outside_project("../plan.pdf", Some(root)));
+        assert!(!path_outside_project("docs/plan.pdf", Some(root)));
+        assert!(!path_outside_project("/tmp/project-under-test/docs/plan.pdf", Some(root)));
+    }
+
+    #[test]
+    fn a_search_results_page_becomes_titles_links_and_summaries() {
+        let page = r#"<div class="result results_links"><h2 class="result__title">
+            <a rel="nofollow" class="result__a" href="https://example.com/coupons">Coupon <b>code</b> rules &amp; tips</a></h2>
+            <a class="result__snippet" href="https://example.com/coupons">How to check a <b>coupon</b> code.</a></div>
+            <div class="result result--ad"><a rel="nofollow" class="result__a" href="https://duckduckgo.com/y.js?ad=1">An ad</a></div>
+            <div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fshop.example%2Fguide%3Fa%3D1&amp;rut=abc">Shop guide</a>
+            <a class="result__snippet" href="x">Second   summary</a></div>"#;
+        let results = parse_search_results(page, 8);
+        assert_eq!(results.len(), 2, "the paid placement is left out");
+        assert_eq!(results[0].title, "Coupon code rules & tips");
+        assert_eq!(results[0].url, "https://example.com/coupons");
+        assert_eq!(results[0].snippet, "How to check a coupon code.");
+        assert_eq!(results[1].url, "https://shop.example/guide?a=1", "a wrapped link is unwrapped");
+        assert_eq!(results[1].snippet, "Second summary");
+        assert_eq!(parse_search_results(page, 1).len(), 1);
+        assert!(parse_search_results("<html>nothing here</html>", 8).is_empty());
+    }
+
+    #[test]
+    fn document_text_helpers_keep_words_and_line_breaks() {
+        assert_eq!(xml_text("<w:p><w:r><w:t>Launch on 14 March</w:t></w:r></w:p><w:p><w:t>Tom &amp; Ana</w:t></w:p>"), "Launch on 14 March\nTom & Ana\n");
+        assert_eq!(xml_text("no tags at all"), "no tags at all");
+        assert_eq!(text_between("a <v>42</v> b", "<v>", "</v>"), Some("42"));
+        assert_eq!(text_between("nothing", "<v>", "</v>"), None);
+    }
+
+    #[test]
+    fn what_someone_pastes_to_join_comes_down_to_the_code_or_invite() {
+        assert_eq!(invite_from_text("  K7QF3M "), "K7QF3M");
+        assert_eq!(invite_from_text("https://i-ide.dev/j/K7QF3M"), "K7QF3M");
+        assert_eq!(invite_from_text("https://i-ide.dev/j/K7QF3M/"), "K7QF3M");
+        assert_eq!(invite_from_text("i-ide://i-mode/join/abc.s3"), "abc.s3");
+        assert_eq!(invite_from_text("abc.s3"), "abc.s3");
+        assert!(looks_like_join_code("k7q f3m"));
+        assert!(!looks_like_join_code("K7QF3-MXP2A"), "the old long kind is an invite no more");
+        assert!(short_invite_link("K7Q-F3M").ends_with("/j/K7QF3M"));
+    }
+
+    #[test]
+    fn a_cache_read_is_priced_by_model() {
+        assert_eq!(cache_read_fraction("claude-sonnet-5-5"), 0.05);
+        assert_eq!(cache_read_fraction("claude-opus-5-5"), 0.05);
+        assert_eq!(cache_read_fraction("claude-fable-5-2"), 0.025);
+        assert_eq!(cache_read_fraction("claude-sonnet-4-6"), 0.1);
+        assert_eq!(cache_read_fraction("some-other-model"), 0.1);
     }
 }
