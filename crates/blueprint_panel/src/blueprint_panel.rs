@@ -9397,9 +9397,13 @@ impl BlueprintPanel {
                     None => match load_shared(&fs, &root.join(&path)).await {
                         Ok(content) => content,
                         Err(error) => {
-                            this.update(cx, |panel, cx| {
-                                panel.push_system_message(format!("Couldn't read {path} to sync it: {error}").into(), cx)
-                            })?;
+                            // A file that's gone (a branch switch took it
+                            // away, or it was deleted) has nothing to send.
+                            if !root.join(&path).exists() {
+                                continue;
+                            }
+                            log::warn!("blueprint: couldn't read {path} to sync it: {error:#}");
+                            this.update(cx, |panel, cx| panel.push_system_message(format!("Couldn't read {path} to sync it.").into(), cx))?;
                             continue;
                         }
                     },
@@ -9520,6 +9524,10 @@ impl BlueprintPanel {
             self.push_system_message("Join a session to sync files with your team.".into(), cx);
             return;
         }
+        // A file saved right after a branch switch belongs to the new
+        // branch: the switch is looked for now, not at the next two-second
+        // check, so the file doesn't go to the branch just left.
+        self.check_branch(cx);
         if let Some(reason) = self.sharing_refusal(&path, Some(&content)) {
             if automatic {
                 self.note_held_back(&path, reason, cx);
@@ -19128,6 +19136,13 @@ impl BlueprintPanel {
         for (index, person) in people.iter().cloned().chain(away.iter().cloned()).enumerate() {
             let here = index < people.len();
             let own = self.is_own_sender(&person);
+            // Someone on a git branch of their own syncs on that branch,
+            // not on main: their files say so.
+            let on_own_branch = {
+                let branch = if own { self.my_branch.as_str() } else { self.member_branches.get(&person).map(String::as_str).unwrap_or_default() };
+                !branch.is_empty() && branch != main_branch
+            };
+            let in_note = if on_own_branch { "on branch" } else { "in main" };
             let name = self.display_name(&person);
             let color = self.person_color(&person, cx);
             let mut rows: Vec<AnyElement> = Vec::new();
@@ -19183,7 +19198,7 @@ impl BlueprintPanel {
                 let key = format!("blueprint_board_file_{person}_{path}");
                 rows.push(match self.file_sync.get(path).map(|status| status.state) {
                     Some(FileSyncState::ToReview) => file_row(key, IconName::Eye, Color::Warning, path, "to review"),
-                    _ => file_row(key, IconName::Check, Color::Success, path, "in main"),
+                    _ => file_row(key, IconName::Check, Color::Success, path, in_note),
                 });
             }
             let git_branch = if own { self.my_branch.clone() } else { self.member_branches.get(&person).cloned().unwrap_or_default() };
