@@ -2471,6 +2471,68 @@ enum ApprovalAsk {
     TeammateFile(SharedString, SharedString),
 }
 
+/// How this person's AI runs terminal commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    /// Each command waits for a yes (ones that only read still run).
+    Ask,
+    /// Commands run on their own inside the sandbox: they can write only in
+    /// the project and reach only the allowed sites.
+    Sandbox,
+    /// Commands run on their own with this person's full access.
+    Everything,
+}
+
+impl RunMode {
+    fn key(self) -> &'static str {
+        match self {
+            RunMode::Ask => "ask",
+            RunMode::Sandbox => "sandbox",
+            RunMode::Everything => "everything",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "sandbox" => RunMode::Sandbox,
+            "everything" => RunMode::Everything,
+            _ => RunMode::Ask,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RunMode::Ask => "Ask every time",
+            RunMode::Sandbox => "Run in sandbox",
+            RunMode::Everything => "Run everything",
+        }
+    }
+}
+
+/// Where the AI permissions are kept between restarts.
+const AI_PERMISSIONS_KEY: &str = "i_ai_permissions";
+
+/// What this person has let their AI do without asking, as saved.
+#[derive(Default, Serialize, Deserialize)]
+struct SavedAiPermissions {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    commands: Vec<String>,
+    #[serde(default)]
+    sites: Vec<String>,
+}
+
+/// What this person let their AI do without asking, from last time.
+fn load_ai_permissions(cx: &App) -> SavedAiPermissions {
+    db::kvp::KeyValueStore::global(cx)
+        .read_kvp(AI_PERMISSIONS_KEY)
+        .log_err()
+        .flatten()
+        .and_then(|saved| serde_json::from_str(&saved).ok())
+        .unwrap_or_default()
+}
+
 /// An image or file that the user has staged to attach to their next message.
 #[derive(Clone)]
 enum PendingAttachment {
@@ -3004,13 +3066,14 @@ pub struct BlueprintPanel {
     i_mode_turns: VecDeque<IModeTurn>,
     next_i_mode_turn: u64,
     i_mode_turns_seen: std::cell::RefCell<HashMap<String, u64>>,
-    // Command prefixes this person chose to always run for their AI here,
-    // e.g. "python3 -m unittest"; for this window only.
+    // Command prefixes this person chose to always run for their AI,
+    // e.g. "python3 -m unittest". Saved between restarts.
     always_run_commands: HashSet<String>,
-    // "Allow all this session": commands run without asking until the window
-    // closes, except ones that delete, push or need admin rights.
-    allow_all_commands: bool,
-    // Sites this person let their AI open in the page check; for this window only.
+    // Whether commands wait for a yes, run on their own in the sandbox, or
+    // run on their own with full access. Deleting, pushing and admin
+    // commands ask in every mode. Saved between restarts.
+    run_mode: RunMode,
+    // Sites this person let their AI open in the page check. Saved between restarts.
     allowed_sites: HashSet<String>,
     // An Agent panel thread waiting for this person's approval: its number
     // and what it wants to do.
@@ -3528,9 +3591,9 @@ impl BlueprintPanel {
                 i_mode_turns: VecDeque::new(),
                 next_i_mode_turn: 1,
                 i_mode_turns_seen: Default::default(),
-                always_run_commands: HashSet::new(),
-                allow_all_commands: false,
-                allowed_sites: HashSet::new(),
+                always_run_commands: load_ai_permissions(cx).commands.into_iter().collect(),
+                run_mode: RunMode::from_key(&load_ai_permissions(cx).mode),
+                allowed_sites: load_ai_permissions(cx).sites.into_iter().collect(),
                 partner_waiting: None,
                 decisions: Vec::new(),
                 freed_claims: VecDeque::new(),
@@ -7182,7 +7245,8 @@ impl BlueprintPanel {
 
     fn allow_site(&mut self, id: usize, site: &str, cx: &mut Context<Self>) {
         self.allowed_sites.insert(site.to_string());
-        self.push_system_message(format!("Your AI here can open {site} without asking, until you close this window.").into(), cx);
+        self.save_ai_permissions(cx);
+        self.push_system_message(format!("Your AI can open {site} without asking. The shield takes it back.").into(), cx);
         self.resolve_command_approval(id, true, cx);
     }
 
@@ -7205,26 +7269,49 @@ impl BlueprintPanel {
 
     /// Commands the AI may run without asking: ones that only read, alone or
     /// chained, plus any start this person chose "Always run" for.
-    fn always_runs(&self, command: &str) -> bool {
-        is_read_only_command(command)
+    fn always_runs(&self, command: &str, sandboxed: bool) -> bool {
+        if is_read_only_command(command)
             || Self::command_prefix(command).is_some_and(|prefix| self.always_run_commands.contains(&prefix))
-            || (self.allow_all_commands && !is_risky_command(command))
+        {
+            return true;
+        }
+        match self.run_mode {
+            RunMode::Ask => false,
+            // Without a working sandbox there's nothing to contain the
+            // command, so it asks.
+            RunMode::Sandbox => sandboxed && !is_risky_command(command),
+            RunMode::Everything => !is_risky_command(command),
+        }
     }
 
-    fn allow_all_commands(&mut self, id: usize, cx: &mut Context<Self>) {
-        self.allow_all_commands = true;
-        self.push_system_message(
-            "Your AI here will run commands without asking until you close this window. It still asks before deleting files, pushing, or using admin rights.".into(),
-            cx,
-        );
-        self.resolve_command_approval(id, true, cx);
-        // Other commands already waiting go ahead too, unless they're risky.
+    fn save_ai_permissions(&self, cx: &mut Context<Self>) {
+        let mut commands: Vec<String> = self.always_run_commands.iter().cloned().collect();
+        commands.sort();
+        let mut sites: Vec<String> = self.allowed_sites.iter().cloned().collect();
+        sites.sort();
+        let saved = SavedAiPermissions { mode: self.run_mode.key().to_string(), commands, sites };
+        let Ok(value) = serde_json::to_string(&saved) else {
+            return;
+        };
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        db::write_and_log(cx, move || async move { kvp.write_kvp(AI_PERMISSIONS_KEY.to_string(), value).await });
+        cx.notify();
+    }
+
+    fn set_run_mode(&mut self, mode: RunMode, cx: &mut Context<Self>) {
+        self.run_mode = mode;
+        self.save_ai_permissions(cx);
+        if mode == RunMode::Ask {
+            return;
+        }
+        let sandboxed = command_sandbox_rules(cx).is_some();
+        // Commands already waiting go ahead too, where the new mode covers them.
         let waiting: Vec<usize> = self
             .conversation
             .iter()
             .filter_map(|entry| match entry {
                 ConversationEntry::CommandApproval { id, ask: ApprovalAsk::Command(command), decision: None }
-                    if !is_risky_command(command) =>
+                    if self.always_runs(command, sandboxed) =>
                 {
                     Some(*id)
                 }
@@ -7238,8 +7325,9 @@ impl BlueprintPanel {
 
     fn always_run(&mut self, id: usize, command: &str, cx: &mut Context<Self>) {
         if let Some(prefix) = Self::command_prefix(command) {
-            self.push_system_message(format!("Your AI here will run `{prefix} …` without asking, until you close this window.").into(), cx);
+            self.push_system_message(format!("Your AI will run `{prefix} …` without asking. The shield takes it back.").into(), cx);
             self.always_run_commands.insert(prefix);
+            self.save_ai_permissions(cx);
         }
         self.resolve_command_approval(id, true, cx);
     }
@@ -7403,8 +7491,9 @@ impl BlueprintPanel {
             })
             .ok()
             .flatten();
-        // The AI's commands follow the same sandbox rules as the Agent panel's.
-        let sandbox_rules = command_sandbox_rules(cx);
+        // The AI's commands follow the same sandbox rules as the Agent panel's,
+        // unless this person chose to run everything with full access.
+        let sandbox_rules = if self.run_mode == RunMode::Everything { None } else { command_sandbox_rules(cx) };
         // The system message is what the provider caches across steps and
         // requests, so it holds only what changes slowly: the rules, what the
         // team has settled, and the shared reference. Everything live goes
@@ -7694,7 +7783,7 @@ impl BlueprintPanel {
                         })?;
                         let approved = if tool_use.name.as_ref() == "run_command" {
                             let command = input["command"].as_str().unwrap_or_default().to_string();
-                            let always = this.update(cx, |panel, _| panel.always_runs(&command))?;
+                            let always = this.update(cx, |panel, cx| panel.always_runs(&command, command_sandbox_rules(cx).is_some()))?;
                             if always {
                                 true
                             } else {
@@ -14879,27 +14968,16 @@ impl BlueprintPanel {
                             .gap_1()
                             .justify_end()
                             .child(
-                                Button::new(SharedString::from(format!("blueprint_deny_{approval_id}")), "Deny")
+                                Button::new(SharedString::from(format!("blueprint_deny_{approval_id}")), "Skip")
                                     .on_click(cx.listener(move |panel, _, _window, cx| {
                                         panel.resolve_command_approval(approval_id, false, cx);
                                     })),
                             )
-                            .when(!is_risky_command(command), |this| {
-                                this.child(
-                                    Button::new(SharedString::from(format!("blueprint_allow_all_{approval_id}")), "Allow all this session")
-                                        .tooltip(Tooltip::text(
-                                            "Run this and later commands without asking until you close this window. Deleting files, pushing and admin commands still ask.",
-                                        ))
-                                        .on_click(cx.listener(move |panel, _, _window, cx| {
-                                            panel.allow_all_commands(approval_id, cx);
-                                        })),
-                                )
-                            })
                             .when_some(Self::command_prefix(command), |this, prefix| {
                                 let command = command.to_string();
                                 this.child(
                                     Button::new(SharedString::from(format!("blueprint_always_{approval_id}")), "Always run")
-                                        .tooltip(Tooltip::text(format!("Run commands starting with `{prefix}` without asking, until you close this window")))
+                                        .tooltip(Tooltip::text(format!("Run commands starting with `{prefix}` without asking")))
                                         .on_click(cx.listener(move |panel, _, _window, cx| {
                                             panel.always_run(approval_id, &command, cx);
                                         })),
@@ -19409,17 +19487,22 @@ impl BlueprintPanel {
                 // What this person has let their AI do without asking; a
                 // click on a line takes it back.
                 let weak_panel = cx.entity().downgrade();
-                let allow_all = self.allow_all_commands;
+                let run_mode = self.run_mode;
+                let sandboxed = command_sandbox_rules(cx).is_some();
                 let mut always_run: Vec<String> = self.always_run_commands.iter().cloned().collect();
                 always_run.sort();
                 let mut sites: Vec<String> = self.allowed_sites.iter().cloned().collect();
                 sites.sort();
-                let any = allow_all || !always_run.is_empty() || !sites.is_empty();
+                let any = run_mode != RunMode::Ask || !always_run.is_empty() || !sites.is_empty();
                 PopoverMenu::new("blueprint_permissions")
                     .trigger_with_tooltip(
                         IconButton::new("blueprint_permissions_trigger", IconName::ShieldCheck)
                             .icon_size(IconSize::Small)
-                            .icon_color(if any { Color::Accent } else { Color::Muted }),
+                            .icon_color(match run_mode {
+                                RunMode::Everything => Color::Warning,
+                                _ if any => Color::Accent,
+                                _ => Color::Muted,
+                            }),
                         Tooltip::text("What your AI may do without asking"),
                     )
                     .anchor(gpui::Anchor::BottomLeft)
@@ -19427,45 +19510,44 @@ impl BlueprintPanel {
                         let weak_panel = weak_panel.clone();
                         let (always_run, sites) = (always_run.clone(), sites.clone());
                         Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                            // A tick is something the AI may do without asking;
-                            // a click takes it back.
-                            menu = menu.header("My AI may, without asking");
-                            menu = menu.label("Read and change files in this project");
-                            if allow_all {
+                            menu = menu.header("Commands");
+                            for mode in [RunMode::Ask, RunMode::Sandbox, RunMode::Everything] {
+                                // No sandbox on this computer (or it's off in
+                                // settings): that level can't be offered.
+                                if mode == RunMode::Sandbox && !sandboxed {
+                                    continue;
+                                }
                                 let weak_panel = weak_panel.clone();
-                                menu = menu.toggleable_entry("Run commands", true, ui::IconPosition::Start, None, move |_, cx| {
-                                    weak_panel
-                                        .update(cx, |panel, cx| {
-                                            panel.allow_all_commands = false;
-                                            cx.notify();
-                                        })
-                                        .ok();
+                                menu = menu.toggleable_entry(mode.label(), run_mode == mode, ui::IconPosition::Start, None, move |_, cx| {
+                                    weak_panel.update(cx, |panel, cx| panel.set_run_mode(mode, cx)).ok();
                                 });
+                            }
+                            menu = menu.label("Delete, push, admin: always ask");
+                            if !always_run.is_empty() || !sites.is_empty() {
+                                // A tick is allowed without asking; a click takes it back.
+                                menu = menu.separator().header("Allowed");
                             }
                             for prefix in always_run.clone() {
                                 let weak_panel = weak_panel.clone();
-                                menu = menu.toggleable_entry(format!("Run {prefix}"), true, ui::IconPosition::Start, None, move |_, cx| {
+                                menu = menu.toggleable_entry(prefix.clone(), true, ui::IconPosition::Start, None, move |_, cx| {
                                     weak_panel
                                         .update(cx, |panel, cx| {
                                             panel.always_run_commands.remove(&prefix);
-                                            cx.notify();
+                                            panel.save_ai_permissions(cx);
                                         })
                                         .ok();
                                 });
                             }
                             for site in sites.clone() {
                                 let weak_panel = weak_panel.clone();
-                                menu = menu.toggleable_entry(format!("Open {site}"), true, ui::IconPosition::Start, None, move |_, cx| {
+                                menu = menu.toggleable_entry(site.clone(), true, ui::IconPosition::Start, None, move |_, cx| {
                                     weak_panel
                                         .update(cx, |panel, cx| {
                                             panel.allowed_sites.remove(&site);
-                                            cx.notify();
+                                            panel.save_ai_permissions(cx);
                                         })
                                         .ok();
                                 });
-                            }
-                            if !allow_all && always_run.is_empty() && sites.is_empty() {
-                                menu = menu.label("Commands and websites: asks each time");
                             }
                             menu
                         }))
