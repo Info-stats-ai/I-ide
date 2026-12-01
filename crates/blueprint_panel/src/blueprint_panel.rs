@@ -326,6 +326,112 @@ fn run_status_look(status: &str) -> (IconName, Color, &'static str) {
     }
 }
 
+/// A run's goal as its one-line title: the task's own name rather than the
+/// "Do my task from the team plan:" prompt, and never more than one line.
+fn run_title(goal: &str) -> String {
+    let goal = goal.trim();
+    let goal = goal.strip_prefix("Do my task from the team plan:").map(str::trim).unwrap_or(goal);
+    goal.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_string()
+}
+
+/// The first non-empty line of `text`, without Markdown backticks.
+fn first_line_plain(text: &str) -> String {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().replace('`', "")
+}
+
+/// A step the way a person would say it ("Read coupons.py", "Ran the
+/// tests"), with an icon to match, instead of the tool's own wording.
+fn step_look(step: &AgentStep) -> (IconName, String) {
+    let file_name = |path: &str| {
+        let path = path.trim().trim_matches('`');
+        path.rsplit('/').next().unwrap_or(path).to_string()
+    };
+    // What a tool title quotes: `shop/coupons.py` in "Read file `shop/coupons.py`".
+    let quoted = |text: &str| text.split('`').nth(1).map(str::to_string);
+    match step.kind.as_str() {
+        // The task as given, by its name rather than the prompt around it.
+        "plan" => (IconName::ListTodo, run_title(&step.text).replace('`', "")),
+        "reasoning" => (IconName::ToolThink, first_line_plain(&step.text)),
+        "result" => (IconName::Return, first_line_plain(&step.text)),
+        _ => {
+            let (tool, rest) = step.text.split_once(": ").unwrap_or(("", step.text.as_str()));
+            let target = step.path.clone().or_else(|| quoted(rest)).unwrap_or_else(|| rest.trim().to_string());
+            match tool {
+                "read_file" | "show_code" => (IconName::FileTextOutlined, format!("Read {}", file_name(&target))),
+                "edit_file" | "write_file" | "create_file" | "streaming_edit_file" => {
+                    (IconName::Pencil, format!("Changed {}", file_name(&target)))
+                }
+                "delete_path" => (IconName::Trash, format!("Deleted {}", file_name(&target))),
+                "create_directory" => (IconName::Folder, format!("Made the folder {}", file_name(&target))),
+                "move_path" | "copy_path" => (IconName::Folder, format!("Moved {}", file_name(&target))),
+                "list_directory" | "list_files" => (IconName::Folder, "Looked through the files".to_string()),
+                "grep" | "find_path" | "find_code" | "find_references" | "go_to_definition" => {
+                    (IconName::MagnifyingGlass, "Searched the code".to_string())
+                }
+                "diagnostics" | "get_diagnostics" => (IconName::Warning, "Checked for errors".to_string()),
+                "fetch" | "web_search" | "check_page" => (IconName::ToolWeb, "Looked something up".to_string()),
+                "terminal" | "run_command" => (IconName::ToolTerminal, command_look(rest)),
+                _ if step.agent == TERMINAL_AGENT => (IconName::ToolTerminal, command_look(&step.text)),
+                _ => (IconName::ToolHammer, first_line_plain(rest)),
+            }
+        }
+    }
+}
+
+/// A command in a few words: "Ran the tests" for a test runner, otherwise
+/// "Ran" and its first part ("Ran git diff").
+fn command_look(command: &str) -> String {
+    let command = first_line_plain(command);
+    let lowered = command.to_lowercase();
+    if ["unittest", "pytest", "cargo test", "npm test", "yarn test", "go test", "jest", "vitest"]
+        .iter()
+        .any(|runner| lowered.contains(runner))
+    {
+        return "Ran the tests".to_string();
+    }
+    let first = command.split(['|', ';', '&']).next().unwrap_or(&command).trim();
+    // An inline script ("python3 -c ...", "node -e ...") is a quick check.
+    if first.contains(" -c ") || first.contains(" -e ") || first.ends_with(" -c") {
+        return "Ran a quick check".to_string();
+    }
+    let words: Vec<String> = first
+        .split_whitespace()
+        .filter(|word| !word.starts_with('-'))
+        .map(|word| word.trim_matches(['"', '\'']).to_string())
+        .filter(|word| !word.is_empty())
+        .take(3)
+        .collect();
+    if words.is_empty() { "Ran a command".to_string() } else { format!("Ran {}", words.join(" ")) }
+}
+
+/// A run's steps as branches: plain words, and a run of reads or searches
+/// folded into one line ("Read coupons.py, money.py").
+fn step_lines(steps: &[&AgentStep]) -> Vec<(IconName, String, Option<String>)> {
+    let mut lines: Vec<(IconName, String, Option<String>)> = Vec::new();
+    for step in steps {
+        let (icon, text) = step_look(step);
+        if text.is_empty() {
+            continue;
+        }
+        if let Some((last_icon, last_text, _)) = lines.last_mut()
+            && *last_icon == icon
+        {
+            if let (Some(read), Some(more)) = (text.strip_prefix("Read "), last_text.strip_prefix("Read "))
+                && !more.split(", ").any(|name| name == read)
+            {
+                *last_text = format!("Read {more}, {read}");
+                continue;
+            }
+            if *last_text == text {
+                continue;
+            }
+        }
+        let path = step.path.clone().filter(|_| icon == IconName::Pencil);
+        lines.push((icon, text, path));
+    }
+    lines
+}
+
 /// The icon for a step kind: plan, think, act, result.
 fn step_icon(agent: &str, kind: &str) -> IconName {
     match kind {
@@ -949,7 +1055,40 @@ fn feed_branch(icon: IconName, color: Color, text: impl Into<SharedString>, cx: 
         // └─ : a short tick from the branch line to the icon.
         .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(line))
         .child(Icon::new(icon).size(IconSize::XSmall).color(color))
-        .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(text).size(LabelSize::Small).color(Color::Muted).truncate()))
+        .child(
+            div()
+                .flex_1()
+                .min_w(gpui::px(0.))
+                .child(Label::new(text).size(LabelSize::Small).color(Color::Muted).single_line().truncate()),
+        )
+}
+
+/// One action under a file in Team activity: a branch with its icon and a
+/// few words, the whole row clickable (`├─ 👁 See Alice's version +1 −0`).
+fn file_action(
+    id: String,
+    icon: IconName,
+    label: &str,
+    counts: Option<(i64, i64)>,
+    cx: &App,
+) -> gpui::Stateful<Div> {
+    let line = cx.theme().colors().border_variant;
+    h_flex()
+        .id(SharedString::from(format!("blueprint_file_action_{id}")))
+        .ml_1()
+        .py_0p5()
+        .gap_1p5()
+        .border_l_1()
+        .border_color(line)
+        .cursor_pointer()
+        .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+        .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(line))
+        .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Accent))
+        .child(Label::new(label.to_string()).size(LabelSize::Small).color(Color::Muted).single_line())
+        .when_some(counts, |row, (added, removed)| {
+            row.child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
+                .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
+        })
 }
 
 fn capitalize_first(text: &str) -> String {
@@ -1319,6 +1458,8 @@ struct TestRun {
     state: TestRunState,
     // On failure, the lines that explain it.
     excerpt: String,
+    // On failure, each failing test and where to open it.
+    failures: Vec<team_code::TestFailure>,
     seconds: f32,
 }
 
@@ -2567,6 +2708,11 @@ pub struct BlueprintPanel {
     /// changes across every file, newest first. `None` while loading.
     project_history_open: bool,
     project_history: Option<Vec<FileVersion>>,
+    /// A refresh of an open Project history, a moment after the latest sync
+    /// (several files synced together refresh it once).
+    project_history_refresh: Option<Task<()>>,
+    /// The moment whose restore is waiting for a second click to confirm.
+    confirming_restore: Option<i64>,
     /// What the last whole-project restore replaced, for Undo.
     last_project_restore: Option<ProjectRestoreUndo>,
     history_usage: Option<HistoryUsage>,
@@ -3218,6 +3364,8 @@ impl BlueprintPanel {
                 history_versions: None,
                 project_history_open: false,
                 project_history: None,
+                project_history_refresh: None,
+                confirming_restore: None,
                 last_project_restore: None,
                 history_usage: None,
                 unsent_outlines: HashMap::default(),
@@ -7949,6 +8097,13 @@ impl BlueprintPanel {
         }
     }
 
+    /// Sends `path` as it is now: the editor's text, unsaved edits included,
+    /// when it's open; otherwise what's on disk.
+    fn send_file_as_edited(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.open_editor_for(path, cx).map(|editor| editor.read(cx).text(cx));
+        self.sync_file_to_team(Some((path.to_string(), text)), window, cx);
+    }
+
     /// The Sync button in the tab bar: sends the active file (`path`, and
     /// its editor text when it's open in one) to everyone in the session.
     fn sync_file_to_team(
@@ -8038,6 +8193,10 @@ impl BlueprintPanel {
     /// Records where a file now stands. A new version from this person
     /// starts a fresh count of who has received it.
     fn set_file_sync(&mut self, path: &str, state: FileSyncState, by: Option<String>, cx: &mut Context<Self>) {
+        // A sync is a new moment in the project's history.
+        if state == FileSyncState::InSync || state == FileSyncState::ToReview {
+            self.refresh_project_history_soon(cx);
+        }
         let sent_by_me = state == FileSyncState::InSync && by.as_deref().is_some_and(|by| self.is_own_sender(by));
         let status = self.file_sync.entry(path.to_string()).or_insert_with(|| FileSyncStatus {
             state,
@@ -10807,7 +10966,10 @@ impl BlueprintPanel {
         }
         let is_test = team_code::is_test_path(&path);
         let names = if is_test { Vec::new() } else { team_code::changed_functions(&before, &after) };
-        if names.is_empty() && !is_test {
+        // No function changed but the file did (a constant, an import, a
+        // class attribute): that can break tests too, so the module's tests
+        // still run. Only an identical text is skipped.
+        if names.is_empty() && !is_test && before.trim() == after.trim() {
             return;
         }
         let pending = self.pending_tests.get_or_insert_with(|| PendingTests {
@@ -10875,6 +11037,7 @@ impl BlueprintPanel {
                     files: files.clone(),
                     state: TestRunState::Running,
                     excerpt: String::new(),
+                    failures: Vec::new(),
                     seconds: 0.,
                 });
                 if panel.test_runs.len() > 3 {
@@ -10933,6 +11096,7 @@ impl BlueprintPanel {
         run.state = if passed { TestRunState::Passed } else { TestRunState::Failed };
         run.seconds = seconds;
         run.excerpt = if passed { String::new() } else { team_code::failure_excerpt(output, 6) };
+        run.failures = if passed { Vec::new() } else { team_code::test_failures(output, 6) };
         let run = run.clone();
         // This result replaces older ones for the same tests.
         self.test_runs.retain(|older| older.id == run.id || !superseded_by(older, &run));
@@ -11115,10 +11279,36 @@ impl BlueprintPanel {
         .detach();
     }
 
+    /// Reloads an open Project history shortly, keeping what it shows until
+    /// the new list arrives.
+    fn refresh_project_history_soon(&mut self, cx: &mut Context<Self>) {
+        if !self.project_history_open {
+            return;
+        }
+        let Some((token, session_id)) = self.session_credentials() else {
+            return;
+        };
+        let branch = self.lane_branch();
+        self.project_history_refresh = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+            let versions = fetch_project_timeline(cx, token, session_id, branch).await;
+            this.update(cx, |panel, cx| {
+                if panel.project_history_open
+                    && let Ok(versions) = versions
+                {
+                    panel.project_history = Some(versions);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
     fn toggle_project_history(&mut self, cx: &mut Context<Self>) {
         if self.project_history_open {
             self.project_history_open = false;
             self.project_history = None;
+            self.confirming_restore = None;
             cx.notify();
             return;
         }
@@ -11236,6 +11426,7 @@ impl BlueprintPanel {
                     panel.last_project_restore = Some(ProjectRestoreUndo { label: label.clone(), files: undo });
                 }
                 panel.show_toast(NoticeTone::Info, text.into(), cx);
+                panel.refresh_project_history_soon(cx);
                 cx.notify();
             })?;
             anyhow::Ok(())
@@ -11326,7 +11517,7 @@ impl BlueprintPanel {
                     let file = version.path.rsplit('/').next().unwrap_or(&version.path).to_string();
                     let moment = version.clone();
                     let line = colors.border_variant;
-                    h_flex()
+                    let row = h_flex()
                         .id(SharedString::from(format!("blueprint_project_moment_{}", version.id)))
                         .ml_1()
                         .py_0p5()
@@ -11344,17 +11535,53 @@ impl BlueprintPanel {
                         )
                         .child(Label::new(format!("+{}", version.added)).size(LabelSize::XSmall).color(Color::Created))
                         .child(Label::new(format!("−{}", version.removed)).size(LabelSize::XSmall).color(Color::Deleted))
-                        .child(
-                            IconButton::new(SharedString::from(format!("blueprint_project_restore_{}", version.id)), IconName::RotateCcw)
+                        .child({
+                            let id = version.id;
+                            IconButton::new(SharedString::from(format!("blueprint_project_restore_{id}")), IconName::RotateCcw)
                                 .icon_size(IconSize::XSmall)
-                                .icon_color(Color::Muted)
-                                .tooltip(Tooltip::text(
-                                    "Put the whole project back to right after this change. Newer files stay; Undo is here.",
-                                ))
-                                .on_click(cx.listener(move |panel, _, _, cx| panel.restore_project_to(moment.clone(), cx))),
-                        )
-                        .tooltip(Tooltip::text(version.path.clone()))
-                        .into_any_element()
+                                .icon_color(if self.confirming_restore == Some(id) { Color::Accent } else { Color::Muted })
+                                .toggle_state(self.confirming_restore == Some(id))
+                                .tooltip(Tooltip::text("Put the whole project back to right after this change"))
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.confirming_restore = if panel.confirming_restore == Some(id) { None } else { Some(id) };
+                                    cx.notify();
+                                }))
+                        })
+                        .tooltip(Tooltip::text(version.path.clone()));
+                    // Restoring is big, and on auto sync it reaches everyone:
+                    // a second, explicit click says which.
+                    let confirm = (self.confirming_restore == Some(version.id)).then(|| {
+                        let for_everyone = self.sync_is_automatic() == Some(true);
+                        let restore = moment.clone();
+                        v_flex()
+                            .ml_5()
+                            .child(
+                                file_action(
+                                    format!("project_restore_go_{}", version.id),
+                                    IconName::RotateCcw,
+                                    if for_everyone { "Restore for everyone" } else { "Restore my copy" },
+                                    None,
+                                    cx,
+                                )
+                                .tooltip(Tooltip::text(if for_everyone {
+                                    "Auto sync is on: every file it changes goes to the team. Newer files stay; Undo is here."
+                                } else {
+                                    "Only your copy changes; the team gets it when you sync. Newer files stay; Undo is here."
+                                }))
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.confirming_restore = None;
+                                    panel.restore_project_to(restore.clone(), cx);
+                                })),
+                            )
+                            .child(
+                                file_action(format!("project_restore_cancel_{}", version.id), IconName::Close, "Cancel", None, cx)
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.confirming_restore = None;
+                                        cx.notify();
+                                    })),
+                            )
+                    });
+                    v_flex().child(row).children(confirm).into_any_element()
                 })
                 .collect(),
         };
@@ -15958,7 +16185,7 @@ impl BlueprintPanel {
                 )
                 .children(flag_key.as_deref().and_then(|key| self.flag_status(key, cx)))
                 // Plan: the goal, in the person's own words.
-                .child(Label::new(truncate_for_prompt(&run.goal, 160)).size(LabelSize::Small))
+                .child(Label::new(run_title(&run.goal)).size(LabelSize::Small).single_line().truncate())
                 // Finish: what changed, and the agent's last answer.
                 .when_some(files_line, |this, line| {
                     this.child(Label::new(line).size(LabelSize::XSmall).color(Color::Muted).truncate())
@@ -17006,8 +17233,9 @@ impl BlueprintPanel {
                             .child(Icon::new(status_icon).size(IconSize::XSmall).color(status_color))
                             .child(
                                 div().flex_1().min_w(gpui::px(0.)).child(
-                                    Label::new(format!("{who} · {}", truncate_for_prompt(&run.goal, 60)))
+                                    Label::new(format!("{who} · {}", run_title(&run.goal)))
                                         .size(LabelSize::Small)
+                                        .single_line()
                                         .truncate(),
                                 ),
                             )
@@ -17159,12 +17387,25 @@ impl BlueprintPanel {
                             )
                         },
                     )
-                    // Its steps, when opened.
+                    // Its steps, when opened: plain words, one line each.
                     .when(expanded, |this| {
-                        this.children(steps.into_iter().map(|step| {
-                            let text = step.text.split_once(": ").map(|(_, rest)| rest).unwrap_or(&step.text).to_string();
-                            feed_branch(step_icon(&step.agent, &step.kind), Color::Muted, truncate_for_prompt(&text, 80), cx)
+                        const SHOWN_STEPS: usize = 8;
+                        let lines = step_lines(&steps);
+                        let hidden = lines.len().saturating_sub(SHOWN_STEPS);
+                        // The newest ones: how it ended matters most.
+                        this.children(lines.into_iter().skip(hidden).map(|(icon, text, path)| {
+                            let counts = path
+                                .as_deref()
+                                .and_then(|path| self.session_changes.iter().find(|change| change.path == path))
+                                .map(|change| (change.added, change.removed));
+                            feed_branch(icon, Color::Muted, text, cx).when_some(counts, |row, (added, removed)| {
+                                row.child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
+                                    .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
+                            })
                         }))
+                        .when(hidden > 0, |this| {
+                            this.child(feed_branch(IconName::Ellipsis, Color::Muted, format!("{hidden} earlier steps"), cx))
+                        })
                     })
                     .into_any_element()
             })
@@ -17213,9 +17454,45 @@ impl BlueprintPanel {
                         })
                         .tooltip(Tooltip::text(format!("After {change}\nTests: {}", run.files.join(", ")))),
                 )
-                .when(run.state == TestRunState::Failed, |this| {
-                    this.children(run.excerpt.lines().filter(|line| !line.trim().is_empty()).take(3).map(|line| {
+                // Each failing test, one line: click to open it where it failed.
+                .when(run.state == TestRunState::Failed && !run.failures.is_empty(), |this| {
+                    const SHOWN: usize = 4;
+                    let hidden = run.failures.len().saturating_sub(SHOWN);
+                    this.children(run.failures.iter().take(SHOWN).enumerate().map(|(index, failure)| {
+                        let file = failure.file.clone().or_else(|| run.files.first().cloned());
+                        let where_ = file.as_deref().map(|file| file.rsplit('/').next().unwrap_or(file).to_string());
+                        let text = match &where_ {
+                            Some(where_) => format!("{} · {where_}", failure.name),
+                            None => failure.name.clone(),
+                        };
+                        let (open_file, name, line) = (file.clone(), failure.name.clone(), failure.line);
+                        feed_branch(IconName::XCircle, Color::Error, text, cx)
+                            .id(SharedString::from(format!("blueprint_test_failure_{index}")))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+                            .tooltip(Tooltip::text("Open this test where it failed"))
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                if let Some(file) = open_file.clone() {
+                                    panel.open_test_failure(file, name.clone(), line, window, cx);
+                                }
+                            }))
+                    }))
+                    .when(hidden > 0, |this| this.child(feed_branch(IconName::XCircle, Color::Error, format!("{hidden} more failing"), cx)))
+                })
+                // Output we couldn't read test names from: its key lines, which
+                // open the test file.
+                .when(run.state == TestRunState::Failed && run.failures.is_empty(), |this| {
+                    let file = run.files.first().cloned();
+                    this.children(run.excerpt.lines().filter(|line| !line.trim().is_empty()).take(3).enumerate().map(|(index, line)| {
+                        let open_file = file.clone();
                         feed_branch(IconName::XCircle, Color::Error, line.trim().to_string(), cx)
+                            .id(SharedString::from(format!("blueprint_test_excerpt_{index}")))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                if let Some(file) = open_file.as_deref() {
+                                    panel.open_project_file(file, window, cx);
+                                }
+                            }))
                     }))
                 })
                 .into_any_element(),
@@ -17719,6 +17996,8 @@ impl BlueprintPanel {
                     .rounded_sm()
                     .child(rail_dot(dot, false, cx.theme().colors().panel_background));
                 self.selectable_row(format!("file/{path}"), path.clone(), row, cx)
+                    // One line, like the rest of the list: its state, the file,
+                    // and who changed it.
                     .child(
                         h_flex()
                             .w_full()
@@ -17749,163 +18028,129 @@ impl BlueprintPanel {
                                     ),
                                     _ => (icon, color, format!("{}: {help}", capitalize_first(pill))),
                                 };
-                                let act_path = path.clone();
-                                let act_base = review_base.clone();
-                                let act_label = review_label.clone();
-                                let act_state = state;
-                                let act_conflict = holds_conflict;
                                 div()
                                     .id(SharedString::from(format!("blueprint_file_pill_{index}")))
-                                    .cursor_pointer()
                                     .child(Icon::new(icon).size(IconSize::Small).color(color))
                                     .tooltip(Tooltip::text(tip))
-                                    .on_click(cx.listener(move |panel, _, window, cx| {
-                                        cx.stop_propagation();
-                                        if act_conflict {
-                                            panel.ask_ai_to_merge(&act_path, window, cx);
-                                        } else if act_state == Some(FileSyncState::NotSent) {
-                                            panel.share_files_from_disk(vec![act_path.clone()], false, cx);
-                                        } else if act_state == Some(FileSyncState::ToReview)
-                                            && let Some(base) = act_base.clone()
-                                        {
-                                            panel.open_their_version(act_path.clone(), base, act_label.clone(), window, cx);
-                                        } else {
-                                            panel.open_project_file(&act_path, window, cx);
-                                        }
-                                    }))
                             })
-                            .child(
+                            .child({
+                                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                                let who = held
+                                    .get(&path)
+                                    .map(|(who, _)| who.clone())
+                                    .or_else(|| by.as_ref().map(|(name, _)| name.clone()))
+                                    .or_else(|| {
+                                        change
+                                            .and_then(|change| change.authors.first())
+                                            .map(|author| self.author_label(&author.user_id, Some(author.origin.as_str())))
+                                    })
+                                    .or_else(|| (state == Some(FileSyncState::NotSent)).then(|| "You".to_string()));
+                                let tip = match (receipt.as_ref(), who.as_ref()) {
+                                    (Some((text, _)), _) => format!("{path} · {text}"),
+                                    _ => path.clone(),
+                                };
                                 div()
                                     .id(SharedString::from(format!("blueprint_file_open_{index}")))
                                     .flex_1()
                                     .min_w(gpui::px(0.))
                                     .cursor_pointer()
-                                    .tooltip(Tooltip::text(path.clone()))
+                                    .tooltip(Tooltip::text(tip))
                                     .on_click(cx.listener(move |panel, _, window, cx| {
                                         panel.open_project_file(&open_path, window, cx);
                                     }))
                                     .child(
-                                        Label::new(path.rsplit('/').next().unwrap_or(&path).to_string())
-                                            .size(LabelSize::Small)
-                                            .truncate(),
-                                    ),
-                            )
-                            .when_some(change, |this, change| {
-                                this.child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
-                                    .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
-                            })
-                            // Who changed it is a dot in their colour (name and
-                            // who has it on hover).
-                            .children(change.and_then(|change| change.authors.first()).map(|author| {
-                                let who = self.author_label(&author.user_id, Some(author.origin.as_str()));
-                                let tip = match receipt.as_ref() {
-                                    Some((text, _)) => format!("{who} changed it · {text}"),
-                                    None => format!("{who} changed it"),
-                                };
-                                div()
-                                    .id(SharedString::from(format!("blueprint_file_who_{index}")))
-                                    .child(Indicator::dot().color(Color::Custom(self.person_color(&author.user_id, cx))))
-                                    .tooltip(Tooltip::text(tip))
-                            })),
-                    )
-                    // The file's actions hang off it as a branch (└─ icons), so
-                    // its own line stays a calm name, counts and who.
-                    .child(
-                        h_flex()
-                            .ml_1()
-                            .gap_1()
-                            .border_l_1()
-                            .border_color(cx.theme().colors().border_variant)
-                            .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(cx.theme().colors().border_variant))
-                            .child({
-                                let history_path = path.clone();
-                                IconButton::new(SharedString::from(format!("blueprint_file_history_{index}")), IconName::HistoryRerun)
-                                    .icon_size(IconSize::XSmall)
-                                    .icon_color(if history_shown { Color::Accent } else { Color::Muted })
-                                    .tooltip(Tooltip::text("Versions: see or restore an earlier one"))
-                                    .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_file_history(&history_path, cx)))
-                            })
-                            .when(
-                                state == Some(FileSyncState::NotSent) || (per_file_sync && state == Some(FileSyncState::InSync)),
-                                |this| {
-                                    let unsent = state == Some(FileSyncState::NotSent);
-                                    this.child(
-                                        IconButton::new(SharedString::from(format!("blueprint_file_send_{index}")), IconName::ArrowCircle)
-                                            .icon_size(IconSize::XSmall)
-                                            .icon_color(if unsent { Color::Accent } else { Color::Muted })
-                                            .tooltip(Tooltip::text(if unsent {
-                                                "Sync: send your changes in this file to the team"
-                                            } else {
-                                                "Sync this file (the team already has this version)"
-                                            }))
-                                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                                panel.share_files_from_disk(vec![action_path.clone()], false, cx);
-                                            })),
+                                        Label::new(match who {
+                                            Some(who) => format!("{name} · {who}"),
+                                            None => name,
+                                        })
+                                        .size(LabelSize::Small)
+                                        .single_line()
+                                        .truncate(),
                                     )
-                                },
-                            )
-                            .when(holds_conflict, |this| {
-                                let (keep_path, ai_path) = (path.clone(), path.clone());
-                                this.child(
-                                    IconButton::new(SharedString::from(format!("blueprint_file_keep_{index}")), IconName::ArrowCircle)
-                                        .icon_size(IconSize::XSmall)
-                                        .icon_color(Color::Accent)
-                                        .tooltip(Tooltip::text("Keep mine: send your version to the team as the one to use"))
-                                        .on_click(cx.listener(move |panel, _, _, cx| {
-                                            panel.share_files_from_disk(vec![keep_path.clone()], false, cx);
-                                        })),
-                                )
-                                .child(
-                                    IconButton::new(SharedString::from(format!("blueprint_file_ai_{index}")), IconName::ZedAssistant)
-                                        .icon_size(IconSize::XSmall)
-                                        .icon_color(Color::Accent)
-                                        .tooltip(Tooltip::text("Ask my AI to merge the two versions"))
-                                        .on_click(cx.listener(move |panel, _, window, cx| panel.ask_ai_to_merge(&ai_path, window, cx))),
-                                )
-                            })
-                            .when(state == Some(FileSyncState::ToReview), |this| {
-                                let (merge_path, take_path, review_path) = (path.clone(), path.clone(), path.clone());
-                                this.when_some(review_base.clone(), |this, base| {
-                                    this.child(
-                                        IconButton::new(SharedString::from(format!("blueprint_file_review_{index}")), IconName::Eye)
-                                            .icon_size(IconSize::XSmall)
-                                            .icon_color(Color::Accent)
-                                            .tooltip(Tooltip::text("See what's different from your version"))
-                                            .on_click(cx.listener(move |panel, _, window, cx| {
-                                                panel.open_their_version(
-                                                    review_path.clone(),
-                                                    base.clone(),
-                                                    review_label.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    IconButton::new(SharedString::from(format!("blueprint_file_merge_{index}")), IconName::PullRequest)
-                                        .icon_size(IconSize::XSmall)
-                                        .icon_color(Color::Accent)
-                                        .tooltip(Tooltip::text("Merge both: keep your changes and theirs"))
-                                        .on_click(cx.listener(move |panel, _, window, cx| {
-                                            if let Some(card) = panel.pending_sync_card(&merge_path) {
-                                                panel.merge_synced_version(card, window, cx);
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    IconButton::new(SharedString::from(format!("blueprint_file_take_{index}")), IconName::Download)
-                                        .icon_size(IconSize::XSmall)
-                                        .icon_color(Color::Accent)
-                                        .tooltip(Tooltip::text("Use theirs: replace your version with the team's"))
-                                        .on_click(cx.listener(move |panel, _, _, cx| {
-                                            if let Some(card) = panel.pending_sync_card(&take_path) {
-                                                panel.switch_synced_version(card, true, cx);
-                                            }
-                                        })),
-                                )
                             }),
                     )
+                    // What can be done with it, as a list under it: one action
+                    // per branch, each its icon and a few words.
+                    .children({
+                        let counts = change.map(|change| (change.added as i64, change.removed as i64));
+                        let mut actions: Vec<AnyElement> = Vec::new();
+                        if holds_conflict {
+                            let (keep_path, ai_path) = (path.clone(), path.clone());
+                            actions.push(
+                                file_action(format!("keep_{index}"), IconName::ArrowCircle, "Keep mine", None, cx)
+                                    .tooltip(Tooltip::text("Send your version, as it is in your editor, as the one to use"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.send_file_as_edited(&keep_path, window, cx)))
+                                    .into_any_element(),
+                            );
+                            actions.push(
+                                file_action(format!("ai_{index}"), IconName::ZedAssistant, "Ask my AI to merge", None, cx)
+                                    .tooltip(Tooltip::text("Your AI merges the two versions"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.ask_ai_to_merge(&ai_path, window, cx)))
+                                    .into_any_element(),
+                            );
+                        }
+                        if state == Some(FileSyncState::ToReview) {
+                            let who = by.as_ref().map(|(name, _)| name.clone()).unwrap_or_else(|| "the team".to_string());
+                            if let Some(base) = review_base.clone() {
+                                let (review_path, review_label) = (path.clone(), review_label.clone());
+                                actions.push(
+                                    file_action(format!("review_{index}"), IconName::Eye, &format!("See {who}'s version"), counts, cx)
+                                        .tooltip(Tooltip::text("Their new lines in green, beside your copy"))
+                                        .on_click(cx.listener(move |panel, _, window, cx| {
+                                            panel.open_their_version(review_path.clone(), base.clone(), review_label.clone(), window, cx);
+                                        }))
+                                        .into_any_element(),
+                                );
+                            }
+                            let (merge_path, take_path) = (path.clone(), path.clone());
+                            actions.push(
+                                file_action(format!("merge_{index}"), IconName::PullRequest, "Merge both", None, cx)
+                                    .tooltip(Tooltip::text("Keep your changes and theirs"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        if let Some(card) = panel.pending_sync_card(&merge_path) {
+                                            panel.merge_synced_version(card, window, cx);
+                                        }
+                                    }))
+                                    .into_any_element(),
+                            );
+                            actions.push(
+                                file_action(format!("take_{index}"), IconName::Download, "Use theirs", None, cx)
+                                    .tooltip(Tooltip::text("Replace your version with the team's"))
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        if let Some(card) = panel.pending_sync_card(&take_path) {
+                                            panel.switch_synced_version(card, true, cx);
+                                        }
+                                    }))
+                                    .into_any_element(),
+                            );
+                        }
+                        if state == Some(FileSyncState::NotSent) && !holds_conflict {
+                            let send_path = action_path.clone();
+                            actions.push(
+                                file_action(format!("send_{index}"), IconName::ArrowCircle, "Send to the team", counts, cx)
+                                    .tooltip(Tooltip::text("Sync: send this file to the team, as it is in your editor"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.send_file_as_edited(&send_path, window, cx)))
+                                    .into_any_element(),
+                            );
+                        }
+                        if !actions.is_empty() || history_shown {
+                            let history_path = path.clone();
+                            actions.push(
+                                file_action(
+                                    format!("history_{index}"),
+                                    IconName::HistoryRerun,
+                                    if history_shown { "Hide versions" } else { "Versions" },
+                                    None,
+                                    cx,
+                                )
+                                .tooltip(Tooltip::text("See or restore an earlier version of this file"))
+                                .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_file_history(&history_path, cx)))
+                                .into_any_element(),
+                            );
+                        }
+                        let _ = per_file_sync;
+                        actions
+                    })
                     .when_some(conflict, |this, (_, text)| {
                         this.child(Label::new(text).size(LabelSize::XSmall).color(Color::Error))
                     })
@@ -18225,6 +18470,44 @@ impl BlueprintPanel {
                         ))
                     })),
             ))
+    }
+
+    /// Opens a failing test: at the line the output gave, or else at its
+    /// `def`/`fn`, or at the top.
+    fn open_test_failure(&self, file: String, name: String, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let abs_path = if std::path::Path::new(&file).is_absolute() { std::path::PathBuf::from(&file) } else { root.join(&file) };
+        let Ok(open) = self.workspace.update(cx, |workspace, cx| {
+            workspace.open_abs_path(abs_path.clone(), workspace::OpenOptions::default(), window, cx)
+        }) else {
+            return;
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let item = open.await?;
+            let row = match line {
+                Some(line) => line.saturating_sub(1),
+                None => {
+                    let text = fs.load(&abs_path).await.unwrap_or_default();
+                    text.lines()
+                        .position(|line| {
+                            let line = line.trim_start();
+                            line.starts_with(&format!("def {name}(")) || line.starts_with(&format!("fn {name}(")) || line.contains(&format!(" {name}("))
+                        })
+                        .unwrap_or(0) as u32
+                }
+            };
+            cx.update(|window, cx| {
+                if let Some(editor) = item.act_as::<Editor>(cx) {
+                    editor.update(cx, |editor, cx| {
+                        editor.go_to_singleton_buffer_point(text::Point::new(row, 0), window, cx);
+                    });
+                }
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn open_project_file(&self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -23198,6 +23481,7 @@ mod tests {
             files: files.iter().map(|file| file.to_string()).collect(),
             state,
             excerpt: String::new(),
+            failures: Vec::new(),
             seconds: 0.2,
         };
         let failed = run(1, TestRunState::Failed, &["tests/test_invoice.py"]);

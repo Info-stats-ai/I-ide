@@ -328,9 +328,107 @@ pub fn failure_excerpt(output: &str, max_lines: usize) -> String {
     chosen.into_iter().map(|line| line.chars().take(200).collect::<String>()).collect::<Vec<_>>().join("\n")
 }
 
+/// A failing test named in a test run's output, and where to open it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestFailure {
+    pub name: String,
+    /// As the output gives it: project-relative, or absolute from a traceback.
+    pub file: Option<String>,
+    /// 1-based, when the output says.
+    pub line: Option<u32>,
+}
+
+/// The failing tests in unittest or pytest output, at most `max`.
+pub fn test_failures(output: &str, max: usize) -> Vec<TestFailure> {
+    let mut failures: Vec<TestFailure> = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        // unittest: "FAIL: test_x (tests.test_pricing.QuoteTest.test_x)"
+        if let Some(rest) = line.strip_prefix("FAIL: ").or_else(|| line.strip_prefix("ERROR: ")) {
+            let (name, location) = match rest.split_once(" (") {
+                Some((name, location)) => (name.trim(), location.trim_end_matches(')')),
+                None => (rest.trim(), ""),
+            };
+            let module: Vec<&str> = location
+                .split('.')
+                .take_while(|part| part.chars().next().is_some_and(|c| c.is_lowercase()) && *part != name)
+                .collect();
+            let file = (!module.is_empty()).then(|| format!("{}.py", module.join("/")));
+            if !failures.iter().any(|failure| failure.name == name) {
+                failures.push(TestFailure { name: name.to_string(), file, line: None });
+            }
+            continue;
+        }
+        // pytest: "FAILED tests/test_x.py::TestC::test_y - AssertionError"
+        // (not unittest's closing "FAILED (failures=3)").
+        if let Some(rest) = line.strip_prefix("FAILED ")
+            && rest.contains("::")
+        {
+            let id = rest.split(" - ").next().unwrap_or(rest).trim();
+            let mut parts = id.split("::");
+            let file = parts.next().map(str::to_string);
+            let name = id.rsplit("::").next().unwrap_or(id).to_string();
+            if !failures.iter().any(|failure| failure.name == name) {
+                failures.push(TestFailure { name, file, line: None });
+            }
+            continue;
+        }
+        // A traceback frame inside a failing test gives its exact line:
+        // File "/x/tests/test_pricing.py", line 42, in test_x
+        if let Some(rest) = line.strip_prefix("File \"")
+            && let Some((path, after)) = rest.split_once("\", line ")
+        {
+            let mut after = after.split(", in ");
+            let number = after.next().and_then(|number| number.trim().parse::<u32>().ok());
+            let function = after.next().map(str::trim);
+            if let Some(failure) = failures.iter_mut().rev().find(|failure| Some(failure.name.as_str()) == function) {
+                failure.file = Some(path.to_string());
+                failure.line = number;
+            }
+        }
+    }
+    failures.truncate(max);
+    failures
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failing_tests_are_found_with_where_to_open_them() {
+        let unittest = "\
+======================================================================
+FAIL: test_coupon_comes_off_before_tax (tests.test_pricing.QuoteTest.test_coupon_comes_off_before_tax)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File \"/Users/me/shop/tests/test_pricing.py\", line 42, in test_coupon_comes_off_before_tax
+    self.assertEqual(q.total, Money(7_521))
+AssertionError: Money(cents=7469) != Money(cents=7521)
+======================================================================
+ERROR: test_refund (tests.test_store.StoreTest)
+----------------------------------------------------------------------
+Ran 50 tests in 0.007s
+
+FAILED (failures=1, errors=1)
+";
+        assert_eq!(
+            test_failures(unittest, 5),
+            [
+                TestFailure {
+                    name: "test_coupon_comes_off_before_tax".into(),
+                    file: Some("/Users/me/shop/tests/test_pricing.py".into()),
+                    line: Some(42),
+                },
+                TestFailure { name: "test_refund".into(), file: Some("tests/test_store.py".into()), line: None },
+            ]
+        );
+        let pytest = "FAILED tests/test_cart.py::CartTest::test_total - assert 3 == 4\nFAILED tests/test_money.py::test_round\n";
+        let found = test_failures(pytest, 5);
+        assert_eq!(found[0], TestFailure { name: "test_total".into(), file: Some("tests/test_cart.py".into()), line: None });
+        assert_eq!(found[1].name, "test_round");
+        assert_eq!(test_failures(pytest, 1).len(), 1);
+    }
 
     const CART: &str = "class Cart:\n    def __init__(self):\n        self.items = {}\n\n    def add_item(self, item, price):\n        self.items[item] = price\n\n    def total(self) -> int:\n        return sum(self.items.values())\n";
     const MONEY: &str = "def format_price(cents: int) -> str:\n    return f\"${cents / 100:.2f}\"\n\ndef apply_discount(cents, percent):\n    return cents * (100 - percent) // 100\n";
