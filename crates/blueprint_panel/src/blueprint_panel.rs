@@ -969,6 +969,20 @@ struct ChatInfo {
     title: String,
     #[serde(default)]
     created_by: String,
+    // The newest message in it when the server sent the list.
+    #[serde(default)]
+    last_id: Option<i64>,
+}
+
+/// One request to this person's AI that is still being worked on.
+struct AiRun {
+    // The chat it writes in: the one it was asked in, or the first chat
+    // once that one is closed.
+    chat: String,
+    live_id: u64,
+    run_id: Option<String>,
+    done: bool,
+    _task: Task<()>,
 }
 
 /// A chat this person looked at and left open in the background.
@@ -983,19 +997,11 @@ fn new_conversation_list() -> gpui::ListState {
     gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(1024.))
 }
 
-/// Takes replies still being written out of a chat that isn't on screen.
-fn drop_live_entries(parked: &mut ParkedChat) {
-    let before = parked.conversation.len();
-    parked.conversation.retain(|entry| !matches!(entry, ConversationEntry::Live(_)));
-    if parked.conversation.len() != before {
-        parked.list.reset(parked.conversation.len());
-    }
-}
-
 /// The panel as one AI run reaches it: what the run writes lands in the
 /// chat it was asked in, even while another chat is on screen.
 struct RunPanel {
     panel: WeakEntity<BlueprintPanel>,
+    live_id: u64,
     chat: String,
 }
 
@@ -1006,7 +1012,8 @@ impl RunPanel {
         update: impl FnOnce(&mut BlueprintPanel, &mut Context<BlueprintPanel>) -> R,
     ) -> anyhow::Result<R> {
         self.panel.update(cx, |panel, cx| {
-            let back = panel.enter_chat(&self.chat);
+            let chat = panel.run_chat(self.live_id, &self.chat);
+            let back = panel.enter_chat(&chat);
             let result = update(panel, cx);
             panel.leave_chat(back, cx);
             result
@@ -1019,7 +1026,8 @@ impl RunPanel {
         update: impl FnOnce(&mut BlueprintPanel, &mut Window, &mut Context<BlueprintPanel>) -> R,
     ) -> anyhow::Result<R> {
         self.panel.update_in(cx, |panel, window, cx| {
-            let back = panel.enter_chat(&self.chat);
+            let chat = panel.run_chat(self.live_id, &self.chat);
+            let back = panel.enter_chat(&chat);
             let result = update(panel, window, cx);
             panel.leave_chat(back, cx);
             result
@@ -2174,6 +2182,8 @@ enum ServerNotice {
         #[serde(default)]
         after_id: i64,
         messages: Vec<ChatHistoryEntry>,
+        #[serde(default)]
+        has_more: bool,
     },
     ChatRefused {
         #[serde(default)]
@@ -2860,8 +2870,10 @@ pub struct BlueprintPanel {
     // after a reconnect.
     chat_newest: HashMap<String, i64>,
     // Messages that arrived live while those answers were on their way.
-    catching_up: usize,
-    caught_live: HashSet<i64>,
+    // Chats whose missed messages were asked for and aren't here yet, and
+    // what arrived live in them meanwhile: shown after the missed ones.
+    catching_up: HashSet<String>,
+    held_live: Vec<(String, ChatHistoryEntry)>,
     // Set while an AI run writes into a chat that isn't on screen: the
     // chat that is.
     away_from: Option<String>,
@@ -2895,7 +2907,7 @@ pub struct BlueprintPanel {
     // "use the registry default" — an override, not a requirement.
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_effort_picker_handle: PopoverMenuHandle<ContextMenu>,
-    ask_ai_tasks: Vec<Task<()>>,
+    ask_ai_tasks: Vec<AiRun>,
     ai_replies_pending: usize,
     live_replies: std::collections::BTreeMap<u64, LiveReply>,
     next_live_reply: u64,
@@ -3564,8 +3576,8 @@ impl BlueprintPanel {
                 closed_chats: Vec::new(),
                 reopening_chat: None,
                 chat_newest: HashMap::default(),
-                catching_up: 0,
-                caught_live: HashSet::default(),
+                catching_up: HashSet::default(),
+                held_live: Vec::new(),
                 away_from: None,
                 active_chat: String::new(),
                 parked_chats: HashMap::default(),
@@ -4214,16 +4226,6 @@ impl BlueprintPanel {
         cx.notify();
     }
 
-    fn finish_all_live_replies(&mut self, cx: &mut Context<Self>) {
-        for id in self.live_replies.keys().copied().collect::<Vec<_>>() {
-            self.finish_live_reply(id, cx);
-        }
-        // Ones being written in chats that aren't on screen go too.
-        for parked in self.parked_chats.values_mut() {
-            drop_live_entries(parked);
-        }
-    }
-
     fn record_i_mode_turn(&mut self, prompt: &str, answer: &str) {
         let seq = self.next_i_mode_turn;
         self.next_i_mode_turn += 1;
@@ -4383,8 +4385,8 @@ impl BlueprintPanel {
         self.closed_chats.clear();
         self.reopening_chat = None;
         self.chat_newest.clear();
-        self.catching_up = 0;
-        self.caught_live.clear();
+        self.catching_up.clear();
+        self.held_live.clear();
         self.active_chat.clear();
         self.parked_chats.clear();
         self.chat_unread.clear();
@@ -4435,17 +4437,18 @@ impl BlueprintPanel {
             .collect();
         self.chats = chats;
         self.closed_chats = closed;
-        if !self.chat_is_open(&self.active_chat) {
+        let was_in_it = !self.chat_is_open(&self.active_chat);
+        if was_in_it {
             self.open_chat(String::new(), cx);
-            self.show_toast(NoticeTone::Info, "Chat closed.".into(), cx);
         }
-        // An AI still writing in a closed chat carries on where this person
-        // is, so nothing stays half-written in the closed one.
         for id in gone {
             self.chat_unread.remove(&id);
-            if let Some(parked) = self.parked_chats.get_mut(&id) {
-                drop_live_entries(parked);
-            }
+        }
+        let ai_moved = self.move_runs_from_closed_chats(cx);
+        if ai_moved {
+            self.show_toast(NoticeTone::Info, "Chat closed. Your AI carries on in Main.".into(), cx);
+        } else if was_in_it {
+            self.show_toast(NoticeTone::Info, "Chat closed.".into(), cx);
         }
         if let Some(id) = self.reopening_chat.clone()
             && self.chat_is_open(&id)
@@ -4455,6 +4458,77 @@ impl BlueprintPanel {
             self.show_toast(NoticeTone::Info, "Chat reopened.".into(), cx);
         }
         cx.notify();
+    }
+
+    /// The chat an AI run writes in now: the one it was asked in, or the
+    /// first chat once that one is closed.
+    fn run_chat(&self, live_id: u64, asked_in: &str) -> String {
+        match self.ask_ai_tasks.iter().find(|run| run.live_id == live_id) {
+            Some(run) => run.chat.clone(),
+            None if self.chat_is_open(asked_in) => asked_in.to_string(),
+            None => String::new(),
+        }
+    }
+
+    /// Whether this person's AI is working in a chat.
+    fn ai_running_in(&self, chat: &str) -> bool {
+        self.ask_ai_tasks.iter().any(|run| !run.done && run.chat == chat)
+    }
+
+    /// Replies being written in the chat on screen.
+    fn live_replies_here(&self) -> usize {
+        self.conversation.iter().filter(|entry| matches!(entry, ConversationEntry::Live(_))).count()
+    }
+
+    /// A chat was closed while this person's AI was working in it: the AI
+    /// carries on in the first chat, with the reply it was writing and any
+    /// card still waiting for an OK. True when an AI was moved.
+    fn move_runs_from_closed_chats(&mut self, cx: &mut Context<Self>) -> bool {
+        let open: HashSet<String> = self.chats.iter().map(|chat| chat.id.clone()).collect();
+        let mut moved: Vec<ConversationEntry> = Vec::new();
+        for (id, parked) in self.parked_chats.iter_mut() {
+            if id.is_empty() || open.contains(id) {
+                continue;
+            }
+            let carries_on = |entry: &ConversationEntry| {
+                matches!(entry, ConversationEntry::Live(_) | ConversationEntry::CommandApproval { decision: None, .. })
+            };
+            if !parked.conversation.iter().any(carries_on) {
+                continue;
+            }
+            let (going, staying): (Vec<_>, Vec<_>) = std::mem::take(&mut parked.conversation).into_iter().partition(carries_on);
+            parked.conversation = staying;
+            parked.list.reset(parked.conversation.len());
+            moved.extend(going);
+        }
+        let mut ai_moved = false;
+        for run in &mut self.ask_ai_tasks {
+            if !run.done && !run.chat.is_empty() && !open.contains(&run.chat) {
+                run.chat.clear();
+                ai_moved = true;
+            }
+        }
+        if moved.is_empty() {
+            return ai_moved;
+        }
+        match self.parked_chats.get_mut("") {
+            Some(main) if !self.active_chat.is_empty() => {
+                for entry in moved {
+                    let end = main.conversation.len();
+                    main.conversation.push(entry);
+                    main.list.splice(end..end, 1);
+                }
+                self.chat_unread.entry(String::new()).or_insert(1);
+            }
+            _ => {
+                for entry in moved {
+                    self.append_conversation(entry);
+                }
+                self.conversation_list.scroll_to_end();
+            }
+        }
+        cx.notify();
+        ai_moved
     }
 
     /// Puts a chat held in memory in place of the one on screen, which is
@@ -4541,22 +4615,31 @@ impl BlueprintPanel {
         }
     }
 
-    /// After a reconnect: asks what was said meanwhile in every chat the
-    /// session's snapshot doesn't cover. Ones never opened here only get
-    /// marked as having something new.
+    /// After a reconnect: asks what was said meanwhile in every chat that
+    /// holds something newer than what was seen here. Ones never opened
+    /// only get marked as having something new.
     fn catch_up_chats(&mut self, cx: &mut Context<Self>) {
-        let behind: Vec<String> = self
-            .chats
-            .iter()
-            .map(|chat| chat.id.clone())
-            // One never opened and never heard from has nothing to compare
-            // against: it stays as it was.
-            .filter(|id| *id == self.active_chat || self.parked_chats.contains_key(id) || self.chat_newest.contains_key(id))
-            .collect();
-        self.catching_up = behind.len();
-        self.caught_live.clear();
-        for id in behind {
-            let after_id = self.chat_newest.get(&id).copied().unwrap_or(0);
+        let mut behind: Vec<(String, i64)> = Vec::new();
+        for chat in &self.chats {
+            let known = self.chat_newest.get(&chat.id).copied();
+            let opened = chat.id == self.active_chat || self.parked_chats.contains_key(&chat.id);
+            let after_id = match (known, chat.last_id) {
+                // Nothing there that wasn't seen here.
+                (Some(known), Some(last_id)) if last_id <= known => continue,
+                (Some(known), _) => known,
+                // Started while this person was away: all of it is new.
+                (None, Some(_)) => 0,
+                // A server that doesn't say what a chat holds: one never
+                // opened here stays as it was.
+                (None, None) if opened => 0,
+                (None, None) => continue,
+            };
+            behind.push((chat.id.clone(), after_id));
+        }
+        self.catching_up = behind.iter().map(|(id, _)| id.clone()).collect();
+        self.held_live.clear();
+        for (id, after_id) in behind {
+            self.chat_newest.entry(id.clone()).or_insert(after_id);
             self.send_wire_message(BlueprintMessage::ChatSince { chat_id: Some(id), after_id }, cx);
         }
     }
@@ -4616,7 +4699,13 @@ impl BlueprintPanel {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&(self.local_sender_id(), std::process::id(), nanos), &mut hasher);
         let id = format!("c{nanos:x}-{:x}", std::hash::Hasher::finish(&hasher));
-        self.chats.push(ChatInfo { id: id.clone(), title: NEW_CHAT_TITLE.to_string(), created_by: self.local_sender_id() });
+        self.chats.push(ChatInfo {
+            id: id.clone(),
+            title: NEW_CHAT_TITLE.to_string(),
+            created_by: self.local_sender_id(),
+            last_id: Some(0),
+        });
+        self.chat_newest.insert(id.clone(), 0);
         self.new_chats.insert(id.clone());
         self.send_wire_message(BlueprintMessage::ChatNew { id: id.clone(), title: NEW_CHAT_TITLE.to_string() }, cx);
         self.open_chat(id, cx);
@@ -4654,15 +4743,21 @@ impl BlueprintPanel {
     fn render_chat_switcher(&self, cx: &Context<Self>) -> impl IntoElement {
         let weak_panel = cx.entity().downgrade();
         let active = self.active_chat.clone();
-        let mut rows: Vec<(String, SharedString, usize)> = vec![(
+        let mut rows: Vec<(String, SharedString, usize, bool)> = vec![(
             String::new(),
             MAIN_CHAT_TITLE.into(),
             self.chat_unread.get("").copied().unwrap_or(0),
+            self.ai_running_in(""),
         )];
         for chat in &self.chats {
-            rows.push((chat.id.clone(), chat.title.clone().into(), self.chat_unread.get(&chat.id).copied().unwrap_or(0)));
+            rows.push((
+                chat.id.clone(),
+                chat.title.clone().into(),
+                self.chat_unread.get(&chat.id).copied().unwrap_or(0),
+                self.ai_running_in(&chat.id),
+            ));
         }
-        let unread_elsewhere = rows.iter().any(|(id, _, unread)| *unread > 0 && *id != active);
+        let unread_elsewhere = rows.iter().any(|(id, _, unread, _)| *unread > 0 && *id != active);
         let may_close = !active.is_empty()
             && (self.is_owner
                 || self
@@ -4714,8 +4809,14 @@ impl BlueprintPanel {
                         let active = active.clone();
                         let reopenable = reopenable.clone();
                         Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
-                            for (id, title, unread) in rows.clone() {
-                                let label = if unread > 0 { format!("{title} · {unread} new") } else { title.to_string() };
+                            for (id, title, unread, ai_working) in rows.clone() {
+                                let mut label = title.to_string();
+                                if ai_working {
+                                    label.push_str(" · AI working");
+                                }
+                                if unread > 0 {
+                                    label.push_str(&format!(" · {unread} new"));
+                                }
                                 let weak_panel = weak_panel.clone();
                                 let is_open = id == active;
                                 menu = menu.toggleable_entry(label, is_open, ui::IconPosition::Start, None, move |_, cx| {
@@ -6139,11 +6240,11 @@ impl BlueprintPanel {
     }
 
     /// Marks every run still going as stopped, when the person stops the AI.
-    fn stop_agent_runs(&mut self, cx: &mut Context<Self>) {
+    fn stop_agent_runs(&mut self, run_ids: &[String], cx: &mut Context<Self>) {
         let running: Vec<(String, Vec<String>)> = self
             .agent_runs
             .iter()
-            .filter(|run| run.user_id == LOCAL_SENDER_ID && !run.is_finished())
+            .filter(|run| run.user_id == LOCAL_SENDER_ID && !run.is_finished() && run_ids.contains(&run.run_id))
             .map(|run| (run.run_id.clone(), run.files.clone()))
             .collect();
         for (run_id, files) in running {
@@ -7777,18 +7878,44 @@ impl BlueprintPanel {
             || matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if self.leader_id.as_deref() == Some(user_id.as_str()))
     }
 
+    /// Stops this person's AI in the chat on screen. One working in another
+    /// chat carries on.
     fn stop_ai(&mut self, cx: &mut Context<Self>) {
-        if self.ask_ai_tasks.is_empty() {
+        let chat = self.active_chat.clone();
+        let mut stopped: Vec<(u64, Option<String>)> = Vec::new();
+        self.ask_ai_tasks.retain(|run| {
+            let here = !run.done && run.chat == chat;
+            if here {
+                stopped.push((run.live_id, run.run_id.clone()));
+            }
+            !here
+        });
+        if stopped.is_empty() {
             return;
         }
-        self.ask_ai_tasks.clear();
-        self.ai_replies_pending = 0;
-        self.finish_all_live_replies(cx);
+        self.ai_replies_pending = self.ai_replies_pending.saturating_sub(stopped.len());
+        for (live_id, _) in &stopped {
+            self.finish_live_reply(*live_id, cx);
+        }
         self.save_pending_agent_edits(cx);
         self.release_agent_held_paths(cx);
-        self.stop_agent_runs(cx);
-        self.report_agent_activity(None, None, cx);
-        for id in self.pending_command_approvals.keys().copied().collect::<Vec<_>>() {
+        let run_ids: Vec<String> = stopped.into_iter().filter_map(|(_, run_id)| run_id).collect();
+        self.stop_agent_runs(&run_ids, cx);
+        // Cards waiting for an OK in this chat have nothing left to run;
+        // with no AI left anywhere, none of them has.
+        let waiting: Vec<usize> = if self.ai_replies_pending == 0 {
+            self.report_agent_activity(None, None, cx);
+            self.pending_command_approvals.keys().copied().collect()
+        } else {
+            self.conversation
+                .iter()
+                .filter_map(|entry| match entry {
+                    ConversationEntry::CommandApproval { id, decision: None, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+        for id in waiting {
             self.resolve_command_approval(id, false, cx);
         }
         self.push_system_message("Stopped the AI.".into(), cx);
@@ -8206,8 +8333,10 @@ impl BlueprintPanel {
         // The run belongs to the chat it was asked in, whichever chat is on
         // screen while it works.
         let run_chat = self.active_chat.clone();
+        let asked_in = run_chat.clone();
+        let kept_run_id = run_id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let this = RunPanel { panel: this, chat: run_chat };
+            let this = RunPanel { panel: this, live_id, chat: run_chat };
             let outcome: anyhow::Result<(String, TokenUsage, Vec<String>, String)> = async {
                 // Team memory relevant to this request (keyword and, with an
                 // embedding key on the server, semantic search).
@@ -8648,6 +8777,9 @@ impl BlueprintPanel {
                 // message), so only the rest is added.
                 let unshown = panel.live_replies.get(&live_id).map(|reply| reply.text.clone()).unwrap_or_default();
                 panel.finish_live_reply(live_id, cx);
+                if let Some(run) = panel.ask_ai_tasks.iter_mut().find(|run| run.live_id == live_id) {
+                    run.done = true;
+                }
                 // However the run ended, what it wrote in open editors goes
                 // to disk: the team may already have it, and tests and
                 // commands read the disk.
@@ -8734,7 +8866,7 @@ impl BlueprintPanel {
             })
             .log_err();
         });
-        self.ask_ai_tasks.push(task);
+        self.ask_ai_tasks.push(AiRun { chat: asked_in, live_id, run_id: kept_run_id, done: false, _task: task });
     }
 
     /// The agent wrote `path`: the team doesn't have it until it's synced,
@@ -14273,6 +14405,13 @@ impl BlueprintPanel {
                         self.new_chats.clear();
                         self.chat_newest.clear();
                         self.reopening_chat = None;
+                        // What each chat already holds isn't news to someone
+                        // who just joined.
+                        for chat in &self.chats {
+                            if let Some(last_id) = chat.last_id {
+                                self.chat_newest.insert(chat.id.clone(), last_id);
+                            }
+                        }
                     }
                     // The snapshot's history is the first chat's. Back in
                     // another chat after a reconnect, what's on screen stays.
@@ -14398,6 +14537,10 @@ impl BlueprintPanel {
                             self.newest_chat_id = self.newest_chat_id.max(Some(newest.id));
                         }
                         self.add_missed_messages("", main_since, cx);
+                        // A chat closed meanwhile: an AI working in it moves on.
+                        if self.move_runs_from_closed_chats(cx) {
+                            self.show_toast(NoticeTone::Info, "Chat closed. Your AI carries on in Main.".into(), cx);
+                        }
                         self.catch_up_chats(cx);
                     }
                     self.conversation_list.scroll_to_end();
@@ -14663,18 +14806,33 @@ impl BlueprintPanel {
                         self.unconfirmed_saves.remove(&path);
                     }
                 }
-                ServerNotice::Chats { chats, closed } => self.set_chats(chats, closed, cx),
-                ServerNotice::ChatSince { chat_id, after_id, messages } => {
-                    // Ones that arrived live in the meantime are already shown.
-                    let missed: Vec<ChatHistoryEntry> = messages
-                        .into_iter()
-                        .filter(|message| message.id > after_id && !self.caught_live.contains(&message.id))
-                        .collect();
-                    self.add_missed_messages(&chat_id, missed, cx);
-                    self.catching_up = self.catching_up.saturating_sub(1);
-                    if self.catching_up == 0 {
-                        self.caught_live.clear();
+                ServerNotice::Chats { chats, closed } => {
+                    // A chat first heard of now: what it holds so far isn't news.
+                    for chat in &chats {
+                        if let Some(last_id) = chat.last_id {
+                            self.chat_newest.entry(chat.id.clone()).or_insert(last_id);
+                        }
                     }
+                    self.set_chats(chats, closed, cx)
+                }
+                ServerNotice::ChatSince { chat_id, after_id, messages, has_more } => {
+                    let missed: Vec<ChatHistoryEntry> = messages.into_iter().filter(|message| message.id > after_id).collect();
+                    let newest = missed.last().map(|message| message.id);
+                    self.add_missed_messages(&chat_id, missed, cx);
+                    if has_more && let Some(newest) = newest {
+                        // More was missed than one answer holds: the rest follows.
+                        self.send_wire_message(BlueprintMessage::ChatSince { chat_id: Some(chat_id), after_id: newest }, cx);
+                        return;
+                    }
+                    self.catching_up.remove(&chat_id);
+                    // What came in live meanwhile goes after what was missed.
+                    let known = self.chat_newest.get(&chat_id).copied().unwrap_or(0);
+                    let (held, rest): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut self.held_live).into_iter().partition(|(chat, _)| *chat == chat_id);
+                    self.held_live = rest;
+                    let late: Vec<ChatHistoryEntry> =
+                        held.into_iter().map(|(_, message)| message).filter(|message| message.id > known).collect();
+                    self.add_missed_messages(&chat_id, late, cx);
                 }
                 ServerNotice::ChatRefused { id, reason } => {
                     self.new_chats.remove(&id);
@@ -15020,10 +15178,13 @@ impl BlueprintPanel {
             }) => {
                 let chat_id = chat_id.unwrap_or_default();
                 if let Some(id) = id {
-                    self.saw_chat_message(&chat_id, id);
-                    if self.catching_up > 0 {
-                        self.caught_live.insert(id);
+                    if self.catching_up.contains(&chat_id) {
+                        // What was missed in this chat is still on its way:
+                        // this one goes after it.
+                        self.held_live.push((chat_id, ChatHistoryEntry { id, sender, text, author }));
+                        return;
                     }
+                    self.saw_chat_message(&chat_id, id);
                 }
                 if chat_id != self.active_chat {
                     if chat_id.is_empty() && id.is_some() {
@@ -20133,7 +20294,8 @@ impl BlueprintPanel {
                 .flex_1()
                 .size_full(),
             )
-            .when(self.ai_replies_pending > 0, |this| {
+            .when(self.ai_running_in(&self.active_chat), |this| {
+                let writing = self.live_replies_here();
                 this.child(
                     h_flex()
                         .px_2()
@@ -20141,7 +20303,7 @@ impl BlueprintPanel {
                         .gap_1p5()
                         // The reply itself shows what the AI is doing, with
                         // its own spinner; saying it again here doubled it.
-                        .when(self.live_replies.is_empty(), |this| {
+                        .when(writing == 0, |this| {
                             this.child(
                                 Icon::new(IconName::ArrowCircle)
                                     .size(IconSize::XSmall)
@@ -20155,9 +20317,9 @@ impl BlueprintPanel {
                                     .truncate(),
                             )
                         })
-                        .when(self.live_replies.len() > 1, |this| {
+                        .when(writing > 1, |this| {
                             this.child(
-                                Label::new(format!("{} replies in progress", self.live_replies.len()))
+                                Label::new(format!("{writing} replies in progress"))
                                     .color(Color::Muted)
                                     .size(LabelSize::XSmall),
                             )
@@ -20662,7 +20824,7 @@ impl BlueprintPanel {
 
     fn render_send_button(&self, cx: &Context<Self>) -> AnyElement {
         let is_empty = self.chat_input_editor.read(cx).is_empty(cx);
-        let ai_running = self.ai_replies_pending > 0;
+        let ai_running = self.ai_running_in(&self.active_chat);
         if ai_running && is_empty {
             return IconButton::new("blueprint_chat_stop", IconName::Stop)
                 .icon_color(Color::Error)
