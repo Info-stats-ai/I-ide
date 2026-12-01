@@ -19405,6 +19405,72 @@ impl BlueprintPanel {
                         }))
                     }),
             )
+            .child({
+                // What this person has let their AI do without asking; a
+                // click on a line takes it back.
+                let weak_panel = cx.entity().downgrade();
+                let allow_all = self.allow_all_commands;
+                let mut always_run: Vec<String> = self.always_run_commands.iter().cloned().collect();
+                always_run.sort();
+                let mut sites: Vec<String> = self.allowed_sites.iter().cloned().collect();
+                sites.sort();
+                let any = allow_all || !always_run.is_empty() || !sites.is_empty();
+                PopoverMenu::new("blueprint_permissions")
+                    .trigger_with_tooltip(
+                        IconButton::new("blueprint_permissions_trigger", IconName::ShieldCheck)
+                            .icon_size(IconSize::Small)
+                            .icon_color(if any { Color::Accent } else { Color::Muted }),
+                        Tooltip::text("What your AI may do without asking"),
+                    )
+                    .anchor(gpui::Anchor::BottomLeft)
+                    .menu(move |window, cx| {
+                        let weak_panel = weak_panel.clone();
+                        let (always_run, sites) = (always_run.clone(), sites.clone());
+                        Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                            // A tick is something the AI may do without asking;
+                            // a click takes it back.
+                            menu = menu.header("My AI may, without asking");
+                            menu = menu.label("Read and change files in this project");
+                            if allow_all {
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.toggleable_entry("Run commands", true, ui::IconPosition::Start, None, move |_, cx| {
+                                    weak_panel
+                                        .update(cx, |panel, cx| {
+                                            panel.allow_all_commands = false;
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                });
+                            }
+                            for prefix in always_run.clone() {
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.toggleable_entry(format!("Run {prefix}"), true, ui::IconPosition::Start, None, move |_, cx| {
+                                    weak_panel
+                                        .update(cx, |panel, cx| {
+                                            panel.always_run_commands.remove(&prefix);
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                });
+                            }
+                            for site in sites.clone() {
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.toggleable_entry(format!("Open {site}"), true, ui::IconPosition::Start, None, move |_, cx| {
+                                    weak_panel
+                                        .update(cx, |panel, cx| {
+                                            panel.allowed_sites.remove(&site);
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                });
+                            }
+                            if !allow_all && always_run.is_empty() && sites.is_empty() {
+                                menu = menu.label("Commands and websites: asks each time");
+                            }
+                            menu
+                        }))
+                    })
+            })
             .child(
                 IconButton::new("blueprint_attach_file", IconName::Attach)
                     .icon_size(IconSize::Small)
@@ -19494,12 +19560,6 @@ impl BlueprintPanel {
         let live_typing = self.live_typing;
         let private_count = self.private_paths.len();
         let weak_panel = cx.entity().downgrade();
-        // What this person has let their AI do without asking, in this window.
-        let allow_all = self.allow_all_commands;
-        let mut always_run: Vec<String> = self.always_run_commands.iter().cloned().collect();
-        always_run.sort();
-        let mut sites: Vec<String> = self.allowed_sites.iter().cloned().collect();
-        sites.sort();
         Some(
             PopoverMenu::new("blueprint_files_menu")
                 .trigger_with_tooltip(
@@ -19516,49 +19576,8 @@ impl BlueprintPanel {
                 .anchor(gpui::Anchor::TopRight)
                 .menu(move |window, cx| {
                     let weak_panel = weak_panel.clone();
-                    let (always_run, sites) = (always_run.clone(), sites.clone());
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        // A tick is something the AI may do without asking;
-                        // a click takes it back.
-                        menu = menu.header("My AI may, without asking");
-                        menu = menu.label("Read and change files in this project");
-                        if allow_all {
-                            let weak_panel = weak_panel.clone();
-                            menu = menu.toggleable_entry("Run commands", true, ui::IconPosition::Start, None, move |_, cx| {
-                                weak_panel
-                                    .update(cx, |panel, cx| {
-                                        panel.allow_all_commands = false;
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            });
-                        }
-                        for prefix in always_run.clone() {
-                            let weak_panel = weak_panel.clone();
-                            menu = menu.toggleable_entry(format!("Run {prefix}"), true, ui::IconPosition::Start, None, move |_, cx| {
-                                weak_panel
-                                    .update(cx, |panel, cx| {
-                                        panel.always_run_commands.remove(&prefix);
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            });
-                        }
-                        for site in sites.clone() {
-                            let weak_panel = weak_panel.clone();
-                            menu = menu.toggleable_entry(format!("Open {site}"), true, ui::IconPosition::Start, None, move |_, cx| {
-                                weak_panel
-                                    .update(cx, |panel, cx| {
-                                        panel.allowed_sites.remove(&site);
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            });
-                        }
-                        if !allow_all && always_run.is_empty() && sites.is_empty() {
-                            menu = menu.label("Commands and websites: asks each time");
-                        }
-                        menu = menu.separator().header("Send my files");
+                        menu = menu.header("Send my files");
                         for mode in [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual] {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
@@ -22897,44 +22916,16 @@ impl Render for BlueprintPanel {
                         h_flex()
                             .gap_1()
                             .when(i_mode_on, |this| this.child(self.render_session_menu(cx)))
-                            // Solo or I-mode are two ways to work, not a
-                            // setting that is on or off: a pill with one
-                            // person and a group, the current one lit.
-                            .child({
-                                let colors = cx.theme().colors();
-                                let half = |id: &'static str, icon: IconName, lit: bool, tip: &'static str| {
-                                    h_flex()
-                                        .id(id)
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .when(lit, |this| this.bg(colors.element_selected))
-                                        .when(!lit, |this| this.hover(|style| style.bg(colors.ghost_element_hover)))
-                                        .tooltip(Tooltip::text(tip))
-                                        .child(Icon::new(icon).size(IconSize::Small).color(if lit { Color::Accent } else { Color::Muted }))
-                                };
-                                h_flex()
-                                    .p_0p5()
-                                    .gap_0p5()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(colors.border_variant)
-                                    .child(half("blueprint_mode_solo", IconName::Person, !i_mode_on, "Solo: just you and your AI").on_click(
-                                        cx.listener(move |panel, _, window, cx| {
-                                            if i_mode_on {
-                                                panel.toggle_i_mode(window, cx);
-                                            }
-                                        }),
-                                    ))
-                                    .child(half("blueprint_mode_team", IconName::UserGroup, i_mode_on, "I-mode: work with your team").on_click(
-                                        cx.listener(move |panel, _, window, cx| {
-                                            if !i_mode_on {
-                                                panel.toggle_i_mode(window, cx);
-                                            }
-                                        }),
-                                    ))
-                            }),
+                            // One icon says which way you're working and a
+                            // click switches: a person for Solo, a group for I-mode.
+                            .child(
+                                IconButton::new("blueprint_toggle_i_mode", if i_mode_on { IconName::ModeTeam } else { IconName::ModeSolo })
+                                    .icon_size(IconSize::Medium)
+                                    .icon_color(if i_mode_on { Color::Accent } else { Color::Muted })
+                                    .toggle_state(i_mode_on)
+                                    .tooltip(Tooltip::text(if i_mode_on { "I-mode · click for Solo" } else { "Solo · click for I-mode" }))
+                                    .on_click(cx.listener(|panel, _, window, cx| panel.toggle_i_mode(window, cx))),
+                            ),
                     ),
             )
             .child(div().flex_1().min_h(gpui::px(0.)).child(content))
