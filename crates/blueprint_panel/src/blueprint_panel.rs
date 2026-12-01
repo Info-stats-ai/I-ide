@@ -289,6 +289,8 @@ const RUN_FAILED: &str = "failed";
 const RUN_STOPPED: &str = "stopped";
 const VERDICT_ACCEPTED: &str = "accepted";
 const VERDICT_CHANGES: &str = "changes";
+/// Takes back your own earlier review: a second click on the same thumb.
+const VERDICT_WITHDRAWN: &str = "withdrawn";
 const AGENT_RUN_HISTORY: usize = 30;
 
 /// What each run status looks like: one icon and color per state, used
@@ -2561,6 +2563,12 @@ pub struct BlueprintPanel {
     // those versions once loaded.
     history_open: Option<String>,
     history_versions: Option<Vec<FileVersion>>,
+    /// Project history (the clock in Team activity's top bar): the latest
+    /// changes across every file, newest first. `None` while loading.
+    project_history_open: bool,
+    project_history: Option<Vec<FileVersion>>,
+    /// What the last whole-project restore replaced, for Undo.
+    last_project_restore: Option<ProjectRestoreUndo>,
     history_usage: Option<HistoryUsage>,
     // Teammates' files that are saved but not sent yet, by path: what they
     // define, so this person's AIs can build against them without waiting.
@@ -3208,6 +3216,9 @@ impl BlueprintPanel {
                 conflicts: HashMap::default(),
                 history_open: None,
                 history_versions: None,
+                project_history_open: false,
+                project_history: None,
+                last_project_restore: None,
                 history_usage: None,
                 unsent_outlines: HashMap::default(),
                 share_outlines: false,
@@ -11104,6 +11115,261 @@ impl BlueprintPanel {
         .detach();
     }
 
+    fn toggle_project_history(&mut self, cx: &mut Context<Self>) {
+        if self.project_history_open {
+            self.project_history_open = false;
+            self.project_history = None;
+            cx.notify();
+            return;
+        }
+        let Some((token, session_id)) = self.session_credentials() else {
+            return;
+        };
+        self.project_history_open = true;
+        self.project_history = None;
+        cx.notify();
+        let branch = self.lane_branch();
+        cx.spawn(async move |this, cx| {
+            let versions = fetch_project_timeline(cx, token, session_id, branch).await;
+            this.update(cx, |panel, cx| {
+                if !panel.project_history_open {
+                    return;
+                }
+                match versions {
+                    Ok(versions) => panel.project_history = Some(versions),
+                    Err(error) => {
+                        panel.project_history_open = false;
+                        panel.show_toast(NoticeTone::Problem, format!("Couldn't load the project history: {error}").into(), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Puts every file back to how it was right after `moment`, on this
+    /// machine (the team gets it when you sync). Files first shared after
+    /// that moment are left as they are, never deleted. What each changed
+    /// file held is kept for Undo.
+    fn restore_project_to(&mut self, moment: FileVersion, cx: &mut Context<Self>) {
+        let Some((token, session_id)) = self.session_credentials() else {
+            return;
+        };
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let branch = self.lane_branch();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or_default();
+        let when = epoch_seconds(&moment.created_at).map(|at| time_ago(now.saturating_sub(at))).unwrap_or_default();
+        let file = moment.path.rsplit('/').next().unwrap_or(&moment.path).to_string();
+        let label = format!("{} · {file} · {when}", self.author_label(&moment.user_id, moment.origin.as_deref()));
+        self.show_toast(NoticeTone::Info, "Putting the project back…".into(), cx);
+        cx.spawn(async move |this, cx| {
+            let project = match fetch_project_at(cx, token, session_id, moment.id, branch).await {
+                Ok(project) => project,
+                Err(error) => {
+                    this.update(cx, |panel, cx| {
+                        panel.show_toast(NoticeTone::Problem, format!("Couldn't load the project at that point: {error}").into(), cx)
+                    })?;
+                    return anyhow::Ok(());
+                }
+            };
+            let mut undo: Vec<(String, Option<String>)> = Vec::new();
+            for file in &project.files {
+                let Ok((abs_path, _)) = resolve_project_path(&root, &file.path) else {
+                    continue;
+                };
+                let open_editor = this.read_with(cx, |panel, cx| panel.open_editor_for(&file.path, cx))?;
+                let current = match &open_editor {
+                    Some(editor) => Some(this.update(cx, |_, cx| editor.read(cx).text(cx))?),
+                    None => fs.load(&abs_path).await.ok(),
+                };
+                if current.as_deref().map(|text| text.replace("\r\n", "\n")) == Some(file.content.replace("\r\n", "\n")) {
+                    continue;
+                }
+                match open_editor {
+                    // Into the editor as an ordinary edit, so undo works too.
+                    Some(editor) => {
+                        this.update(cx, |_, cx| {
+                            let edits = edits_for_diff(&editor.read(cx).text(cx), &file.content);
+                            editor.update(cx, |editor, cx| {
+                                if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                                    buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                                }
+                            });
+                        })?;
+                    }
+                    None => {
+                        if let Some(parent) = abs_path.parent() {
+                            fs.create_dir(parent).await?;
+                        }
+                        write_shared(&fs, &abs_path, &file.content).await?;
+                    }
+                }
+                undo.push((file.path.clone(), current));
+            }
+            let newer = project.newer_paths.len();
+            this.update(cx, |panel, cx| {
+                for (path, _) in &undo {
+                    panel.set_file_sync(path, FileSyncState::NotSent, None, cx);
+                }
+                let changed = undo.len();
+                let newer_note = match newer {
+                    0 => String::new(),
+                    1 => " 1 newer file left as it is.".to_string(),
+                    count => format!(" {count} newer files left as they are."),
+                };
+                // On auto sync the restored files go to the team as they're
+                // written; on manual they wait for Sync like any change.
+                let share_note = if panel.sync_is_automatic() == Some(true) { "" } else { " Sync to share it." };
+                let text = if changed == 0 {
+                    format!("The project already matches {label}.{newer_note}")
+                } else {
+                    format!(
+                        "Put {changed} file{} back to {label}.{newer_note} Undo is in Project history.{share_note}",
+                        if changed == 1 { "" } else { "s" }
+                    )
+                };
+                if changed > 0 {
+                    panel.last_project_restore = Some(ProjectRestoreUndo { label: label.clone(), files: undo });
+                }
+                panel.show_toast(NoticeTone::Info, text.into(), cx);
+                cx.notify();
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Puts back what the last whole-project restore replaced.
+    fn undo_project_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(undo) = self.last_project_restore.take() else {
+            return;
+        };
+        let Some((fs, root)) = self.project_root(cx) else {
+            self.last_project_restore = Some(undo);
+            return;
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            for (path, before) in &undo.files {
+                let Ok((abs_path, _)) = resolve_project_path(&root, path) else {
+                    continue;
+                };
+                let open_editor = this.read_with(cx, |panel, cx| panel.open_editor_for(path, cx))?;
+                match (before, open_editor) {
+                    (Some(text), Some(editor)) => {
+                        this.update(cx, |_, cx| {
+                            let edits = edits_for_diff(&editor.read(cx).text(cx), text);
+                            editor.update(cx, |editor, cx| {
+                                if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                                    buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                                }
+                            });
+                        })?;
+                    }
+                    (Some(text), None) => write_shared(&fs, &abs_path, text).await?,
+                    // The restore created it; it wasn't there before.
+                    (None, _) => fs.remove_file(&abs_path, fs::RemoveOptions { ignore_if_not_exists: true, ..Default::default() }).await?,
+                }
+            }
+            this.update(cx, |panel, cx| {
+                panel.show_toast(
+                    NoticeTone::Info,
+                    format!("Undid the restore to {}: {} file{} back as they were.", undo.label, undo.files.len(), if undo.files.len() == 1 { "" } else { "s" }).into(),
+                    cx,
+                );
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Project history: recent changes across all files on the line, each
+    /// one a moment the whole project can go back to.
+    fn render_project_history(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.project_history_open {
+            return None;
+        }
+        const SHOWN: usize = 15;
+        let colors = cx.theme().colors();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or_default();
+        let head = h_flex()
+            .gap_1p5()
+            .child(Icon::new(IconName::Clock).size(IconSize::XSmall).color(Color::Accent))
+            .child(div().flex_1().child(Label::new("Project history").size(LabelSize::Small)))
+            .children(self.last_project_restore.as_ref().map(|undo| {
+                IconButton::new("blueprint_project_undo_restore", IconName::Undo)
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Accent)
+                    .tooltip(Tooltip::text(format!("Undo the restore to {}", undo.label)))
+                    .on_click(cx.listener(|panel, _, _, cx| panel.undo_project_restore(cx)))
+            }));
+        let moments: Vec<AnyElement> = match &self.project_history {
+            None => vec![feed_branch(IconName::LoadCircle, Color::Muted, "Loading…", cx).into_any_element()],
+            Some(versions) if versions.is_empty() => vec![
+                feed_branch(IconName::Info, Color::Muted, "Nothing kept yet: a moment is saved each time a file is synced", cx).into_any_element(),
+            ],
+            Some(versions) => versions
+                .iter()
+                .take(SHOWN)
+                .enumerate()
+                .map(|(index, version)| {
+                    let who = if version.origin.as_deref() == Some("live") {
+                        "Live editing".to_string()
+                    } else {
+                        self.author_label(&version.user_id, version.origin.as_deref())
+                    };
+                    let when = epoch_seconds(&version.created_at).map(|at| time_ago(now.saturating_sub(at))).unwrap_or_default();
+                    let file = version.path.rsplit('/').next().unwrap_or(&version.path).to_string();
+                    let moment = version.clone();
+                    let line = colors.border_variant;
+                    h_flex()
+                        .id(SharedString::from(format!("blueprint_project_moment_{}", version.id)))
+                        .ml_1()
+                        .py_0p5()
+                        .gap_1p5()
+                        .border_l_1()
+                        .border_color(line)
+                        .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(line))
+                        .child(Indicator::dot().color(Color::Custom(self.person_color(&version.user_id, cx))))
+                        .child(
+                            div().flex_1().min_w(gpui::px(0.)).child(
+                                Label::new(if index == 0 { format!("{file} · {who} · {when} · now") } else { format!("{file} · {who} · {when}") })
+                                    .size(LabelSize::XSmall)
+                                    .truncate(),
+                            ),
+                        )
+                        .child(Label::new(format!("+{}", version.added)).size(LabelSize::XSmall).color(Color::Created))
+                        .child(Label::new(format!("−{}", version.removed)).size(LabelSize::XSmall).color(Color::Deleted))
+                        .child(
+                            IconButton::new(SharedString::from(format!("blueprint_project_restore_{}", version.id)), IconName::RotateCcw)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::text(
+                                    "Put the whole project back to right after this change. Newer files stay; Undo is here.",
+                                ))
+                                .on_click(cx.listener(move |panel, _, _, cx| panel.restore_project_to(moment.clone(), cx))),
+                        )
+                        .tooltip(Tooltip::text(version.path.clone()))
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        Some(
+            v_flex()
+                .id("blueprint_project_history")
+                .relative()
+                .gap_0p5()
+                .child(rail_dot(colors.text_accent, false, colors.panel_background))
+                .child(head)
+                .children(moments)
+                .into_any_element(),
+        )
+    }
+
     /// Opens the file with what changed since the chosen version marked.
     fn view_file_version(&mut self, path: String, version: FileVersion, window: &mut Window, cx: &mut Context<Self>) {
         let Some((token, session_id)) = self.session_credentials() else {
@@ -11573,6 +11839,67 @@ impl BlueprintPanel {
                     },
                 );
             })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// A teammate's version you haven't taken, opened read-only in its own
+    /// tab: their new lines green, the lines of yours it would replace red,
+    /// so the review reads the way they changed it. Diffing your file
+    /// against theirs instead showed their additions as removals.
+    fn open_their_version(
+        &mut self,
+        path: String,
+        theirs: Arc<str>,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let abs_path = match resolve_project_path(&root, &path) {
+            Ok((abs_path, _)) => abs_path,
+            Err(error) => {
+                self.push_system_message(format!("Can't open {path}: {error}").into(), cx);
+                return;
+            }
+        };
+        let Ok(project) = self.workspace.read_with(cx, |workspace, _| workspace.project().clone()) else {
+            return;
+        };
+        let yours = project.update(cx, |project, cx| project.open_local_buffer(abs_path, cx));
+        let workspace = self.workspace.clone();
+        let file_name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        cx.spawn_in(window, async move |_, cx| {
+            let yours = yours.await?;
+            let (your_text, language, registry) = yours.read_with(cx, |buffer, _| {
+                (buffer.text(), buffer.language().cloned(), buffer.language_registry())
+            });
+            let (buffer, diff, snapshot) = project.update(cx, |project, cx| {
+                let buffer = project.create_local_buffer(&theirs, language.clone(), false, cx);
+                let snapshot = buffer.read(cx).text_snapshot();
+                let diff = cx.new(|cx| buffer_diff::BufferDiff::new(&snapshot, language, registry, cx));
+                (buffer, diff, snapshot)
+            });
+            diff.update(cx, |diff, cx| diff.set_base_text(Some(your_text.into()), snapshot, cx))
+                .await;
+            workspace.update_in(cx, |workspace, window, cx| {
+                let title = format!("{file_name} ({label})");
+                let multibuffer = cx.new(|cx| editor::MultiBuffer::singleton(buffer, cx).with_title(title));
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::for_multibuffer(multibuffer, Some(project.clone()), window, cx);
+                    editor.set_read_only(true);
+                    editor
+                });
+                editor.update(cx, |editor, cx| {
+                    editor.buffer().update(cx, |buffer, cx| buffer.add_diff(diff.clone(), cx));
+                    editor.set_expand_all_diff_hunks(cx);
+                });
+                workspace.activate_code_pane(window, cx);
+                workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+            })?;
+            anyhow::Ok(())
         })
         .detach_and_log_err(cx);
     }
@@ -13841,6 +14168,10 @@ impl BlueprintPanel {
                 };
                 let review_label = author.clone();
                 let review_color = self.person_color(sender, cx);
+                // Kept means their version isn't in your file yet: show it in
+                // its own tab, their lines green, rather than your file with
+                // their additions shown as removals.
+                let review_kept = !*applied;
                 let differs = previous.as_deref() != Some(content.as_ref());
                 // One Sync of several files arrives as a run of entries from
                 // the same person; the first is the card, the rest are rows
@@ -13882,14 +14213,11 @@ impl BlueprintPanel {
                                 .label_size(LabelSize::XSmall)
                                 .disabled(!differs)
                                 .on_click(cx.listener(move |panel, _, window, cx| {
-                                    panel.open_change_review(
-                                        review_path.clone(),
-                                        review_base.clone(),
-                                        review_label.clone(),
-                                        review_color,
-                                        window,
-                                        cx,
-                                    );
+                                    if review_kept {
+                                        panel.open_their_version(review_path.clone(), review_base.clone(), format!("{review_label}'s version"), window, cx);
+                                    } else {
+                                        panel.open_change_review(review_path.clone(), review_base.clone(), review_label.clone(), review_color, window, cx);
+                                    }
                                 })),
                         )
                         .into_any_element();
@@ -13964,14 +14292,11 @@ impl BlueprintPanel {
                                     .label_size(LabelSize::Small)
                                     .disabled(!differs)
                                     .on_click(cx.listener(move |panel, _, window, cx| {
-                                        panel.open_change_review(
-                                            review_path.clone(),
-                                            review_base.clone(),
-                                            review_label.clone(),
-                                            review_color,
-                                            window,
-                                            cx,
-                                        );
+                                        if review_kept {
+                                            panel.open_their_version(review_path.clone(), review_base.clone(), format!("{review_label}'s version"), window, cx);
+                                        } else {
+                                            panel.open_change_review(review_path.clone(), review_base.clone(), review_label.clone(), review_color, window, cx);
+                                        }
                                     })),
                             )
                             .when(!applied, |this| {
@@ -15568,6 +15893,8 @@ impl BlueprintPanel {
                 .iter()
                 .find(|review| self.is_own_sender(&review.reviewer_id))
                 .map(|review| review.verdict.clone());
+            let accepted_by_me = my_verdict.as_deref() == Some(VERDICT_ACCEPTED);
+            let sent_back_by_me = my_verdict.as_deref() == Some(VERDICT_CHANGES);
             let files_line = match run.files.len() {
                 0 if run.is_finished() => Some("No files changed".to_string()),
                 0 => None,
@@ -15670,20 +15997,25 @@ impl BlueprintPanel {
                                 Button::new(id("accept"), "Accept")
                                     .label_size(LabelSize::XSmall)
                                     .start_icon(Icon::new(IconName::ThumbsUp).size(IconSize::XSmall))
-                                    .toggle_state(my_verdict.as_deref() == Some(VERDICT_ACCEPTED))
-                                    .tooltip(Tooltip::text("Good work: the next AIs will build on it"))
+                                    .toggle_state(accepted_by_me)
+                                    .tooltip(Tooltip::text(if accepted_by_me { "You accepted it · click to take that back" } else { "Good work: the next AIs will build on it" }))
                                     .on_click(cx.listener(move |panel, _, _, cx| {
-                                        panel.review_agent_run(accept.0.clone(), accept.1.clone(), VERDICT_ACCEPTED, None, cx)
+                                        let verdict = if accepted_by_me { VERDICT_WITHDRAWN } else { VERDICT_ACCEPTED };
+                                        panel.review_agent_run(accept.0.clone(), accept.1.clone(), verdict, None, cx)
                                     })),
                             )
                             .child(
                                 Button::new(id("changes_button"), "Needs changes")
                                     .label_size(LabelSize::XSmall)
                                     .start_icon(Icon::new(IconName::ThumbsDown).size(IconSize::XSmall))
-                                    .toggle_state(my_verdict.as_deref() == Some(VERDICT_CHANGES))
-                                    .tooltip(Tooltip::text("Send it back: the next AIs won't repeat it"))
+                                    .toggle_state(sent_back_by_me)
+                                    .tooltip(Tooltip::text(if sent_back_by_me { "You sent it back · click to take that back" } else { "Send it back: the next AIs won't repeat it" }))
                                     .on_click(cx.listener(move |panel, _, window, cx| {
-                                        panel.start_sending_back(send_back.0.clone(), send_back.1.clone(), window, cx)
+                                        if sent_back_by_me {
+                                            panel.review_agent_run(send_back.0.clone(), send_back.1.clone(), VERDICT_WITHDRAWN, None, cx)
+                                        } else {
+                                            panel.start_sending_back(send_back.0.clone(), send_back.1.clone(), window, cx)
+                                        }
                                     })),
                             )
                         })
@@ -16446,6 +16778,7 @@ impl BlueprintPanel {
         let colors = cx.theme().colors();
         let mut items: Vec<AnyElement> = Vec::new();
         items.extend(self.render_notifications(cx));
+        items.extend(self.render_project_history(cx));
         items.push(self.feed_people(cx));
         items.extend(self.render_pending_plan(cx));
         // What needs doing now comes first.
@@ -16521,6 +16854,14 @@ impl BlueprintPanel {
                     .on_click(cx.listener(|panel, _, _window, cx| panel.assign_tasks(cx))),
                 )
                 .children(self.render_files_button(cx))
+                .child(
+                    IconButton::new("blueprint_project_history", IconName::Clock)
+                        .icon_size(IconSize::Small)
+                        .icon_color(if self.project_history_open { Color::Accent } else { Color::Muted })
+                        .toggle_state(self.project_history_open)
+                        .tooltip(Tooltip::text("Project history: put the whole project back to an earlier moment"))
+                        .on_click(cx.listener(|panel, _, _, cx| panel.toggle_project_history(cx))),
+                )
             })
             .child(
                 IconButton::new("blueprint_bell", IconName::Bell)
@@ -16633,6 +16974,9 @@ impl BlueprintPanel {
                 let accepted: Vec<&RunReviewRecord> = run.accepted_by().collect();
                 let changes: Vec<&RunReviewRecord> = run.changes_from().collect();
                 let my_verdict = run.reviews.iter().find(|review| self.is_own_sender(&review.reviewer_id)).map(|review| review.verdict.clone());
+                let accepted_by_me = my_verdict.as_deref() == Some(VERDICT_ACCEPTED);
+                let sent_back_by_me = my_verdict.as_deref() == Some(VERDICT_CHANGES);
+                let run_flag_key = (run.is_finished() && (!own || run.shared)).then(|| self.run_flag_key(run));
                 let id = |part: &str| SharedString::from(format!("blueprint_feed_run_{part}_{key}"));
                 let steps: Vec<&AgentStep> = if own {
                     self.own_agent_steps.iter().filter(|step| step.run_id.as_deref() == Some(run.run_id.as_str())).collect()
@@ -16667,10 +17011,13 @@ impl BlueprintPanel {
                                         .truncate(),
                                 ),
                             )
-                            .when(!accepted.is_empty(), |this| {
+                            // Teammates' verdicts on your run. On a teammate's run
+                            // your own two thumbs show your choice, so a second
+                            // green thumb beside them would only repeat it.
+                            .when(own && !accepted.is_empty(), |this| {
                                 this.child(Icon::new(IconName::ThumbsUp).size(IconSize::XSmall).color(Color::Success))
                             })
-                            .when(!changes.is_empty(), |this| {
+                            .when(own && !changes.is_empty(), |this| {
                                 this.child(Icon::new(IconName::ThumbsDown).size(IconSize::XSmall).color(Color::Warning))
                             })
                             .when(own && run.is_finished() && !run.shared, |this| {
@@ -16686,34 +17033,58 @@ impl BlueprintPanel {
                                 this.child(
                                     IconButton::new(id("accept"), IconName::ThumbsUp)
                                         .icon_size(IconSize::XSmall)
-                                        .icon_color(if my_verdict.as_deref() == Some(VERDICT_ACCEPTED) { Color::Success } else { Color::Muted })
-                                        .tooltip(Tooltip::text("Accept: the next AIs build on it"))
+                                        .icon_color(if accepted_by_me { Color::Success } else { Color::Muted })
+                                        .tooltip(Tooltip::text(if accepted_by_me { "You accepted it · click to take that back" } else { "Accept: the next AIs build on it" }))
                                         .on_click(cx.listener(move |panel, _, _, cx| {
                                             cx.stop_propagation();
-                                            panel.review_agent_run(accept.0.clone(), accept.1.clone(), VERDICT_ACCEPTED, None, cx)
+                                            let verdict = if accepted_by_me { VERDICT_WITHDRAWN } else { VERDICT_ACCEPTED };
+                                            panel.review_agent_run(accept.0.clone(), accept.1.clone(), verdict, None, cx)
                                         })),
                                 )
                                 .child(
                                     IconButton::new(id("send_back"), IconName::ThumbsDown)
                                         .icon_size(IconSize::XSmall)
-                                        .icon_color(if my_verdict.as_deref() == Some(VERDICT_CHANGES) { Color::Warning } else { Color::Muted })
-                                        .tooltip(Tooltip::text("Send it back, with a note"))
+                                        .icon_color(if sent_back_by_me { Color::Warning } else { Color::Muted })
+                                        .tooltip(Tooltip::text(if sent_back_by_me { "You sent it back · click to take that back" } else { "Send it back, with a note" }))
                                         .on_click(cx.listener(move |panel, _, window, cx| {
                                             cx.stop_propagation();
-                                            panel.start_sending_back(send_back.0.clone(), send_back.1.clone(), window, cx)
+                                            if sent_back_by_me {
+                                                panel.review_agent_run(send_back.0.clone(), send_back.1.clone(), VERDICT_WITHDRAWN, None, cx)
+                                            } else {
+                                                panel.start_sending_back(send_back.0.clone(), send_back.1.clone(), window, cx)
+                                            }
                                         })),
                                 )
                             })
                             // Flagging is rare: the icon shows on hover.
                             .children(
-                                (run.is_finished() && (!own || run.shared))
-                                    .then(|| self.run_flag_key(run))
-                                    .and_then(|key| self.flag_button(&key, cx))
+                                run_flag_key
+                                    .as_deref()
+                                    .and_then(|flag_key| self.flag_button(flag_key, cx))
                                     .map(|flag| {
                                         let group = SharedString::from(format!("blueprint_run_group_{key}"));
                                         div().invisible().group_hover(group, |style| style.visible()).child(flag)
                                     }),
                             )
+                            // Once flagged it stays, red; a second click undoes it.
+                            .children(run_flag_key.as_deref().and_then(|flag_key| {
+                                let flag = self.flag_on(flag_key)?;
+                                let why = flag.note.as_deref().map(|note| format!(": {note}")).unwrap_or_default();
+                                let undo_key = flag_key.to_string();
+                                Some(
+                                    IconButton::new(id("flagged"), IconName::Warning)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(Color::Error)
+                                        .tooltip(Tooltip::text(format!(
+                                            "Flagged as wrong by {}{why}. AIs don't use it · click to undo",
+                                            self.display_name(&flag.flagged_by)
+                                        )))
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            cx.stop_propagation();
+                                            panel.unflag_context(undo_key.clone(), cx)
+                                        })),
+                                )
+                            }))
                             .when(own && run.is_finished() && !changes.is_empty(), |this| {
                                 let run = run.clone();
                                 this.child(
@@ -16734,6 +17105,14 @@ impl BlueprintPanel {
                                 }
                                 cx.notify();
                             })),
+                    )
+                    // Saying what's wrong, right under the run being flagged.
+                    .children(
+                        run_flag_key
+                            .as_deref()
+                            .filter(|flag_key| self.flagging.as_deref() == Some(*flag_key))
+                            .and_then(|flag_key| self.flag_status(flag_key, cx))
+                            .map(|status| div().ml_5().child(status)),
                     )
                     // The files it changed, as branches (a lock while it works).
                     .children(run.files.iter().take(3).map(|file| {
@@ -16944,13 +17323,8 @@ impl BlueprintPanel {
                     .into_any_element(),
             );
         };
-        reading(
-            "summary",
-            IconName::Sparkle,
-            "Summary",
-            "Written by AI from the team chat. It can be wrong: pinned decisions and the code win.",
-            self.digest_markdown.clone(),
-        );
+        // No Summary row: people read the chat and the line itself. The
+        // summary still feeds every AI's picture of the team.
         reading("reference", IconName::Book, "Plan", "The team's plan, kept in REFERENCE.md", self.blueprint_markdown.clone());
         items
     }
@@ -17329,7 +17703,6 @@ impl BlueprintPanel {
                 let history_shown = self.history_open.as_deref() == Some(path.as_str());
                 let review_base = self.team_versions.get(&path).cloned();
                 let review_label = by.as_ref().map(|(name, _)| format!("{name}'s version")).unwrap_or_else(|| "The team's version".to_string());
-                let review_color = by.as_ref().map(|(_, color)| *color).unwrap_or_else(|| cx.theme().colors().text_accent);
                 let dot = match (held.contains_key(&path), state) {
                     _ if conflict.is_some() => cx.theme().status().error,
                     (true, _) | (_, Some(FileSyncState::ToReview)) => cx.theme().status().warning,
@@ -17395,7 +17768,7 @@ impl BlueprintPanel {
                                         } else if act_state == Some(FileSyncState::ToReview)
                                             && let Some(base) = act_base.clone()
                                         {
-                                            panel.open_change_review(act_path.clone(), base, act_label.clone(), review_color, window, cx);
+                                            panel.open_their_version(act_path.clone(), base, act_label.clone(), window, cx);
                                         } else {
                                             panel.open_project_file(&act_path, window, cx);
                                         }
@@ -17421,8 +17794,8 @@ impl BlueprintPanel {
                                 this.child(Label::new(format!("+{}", change.added)).size(LabelSize::XSmall).color(Color::Created))
                                     .child(Label::new(format!("−{}", change.removed)).size(LabelSize::XSmall).color(Color::Deleted))
                             })
-                            // One line: who changed it is a dot in their colour
-                            // (name and who has it on hover), then the actions.
+                            // Who changed it is a dot in their colour (name and
+                            // who has it on hover).
                             .children(change.and_then(|change| change.authors.first()).map(|author| {
                                 let who = self.author_label(&author.user_id, Some(author.origin.as_str()));
                                 let tip = match receipt.as_ref() {
@@ -17433,7 +17806,17 @@ impl BlueprintPanel {
                                     .id(SharedString::from(format!("blueprint_file_who_{index}")))
                                     .child(Indicator::dot().color(Color::Custom(self.person_color(&author.user_id, cx))))
                                     .tooltip(Tooltip::text(tip))
-                            }))
+                            })),
+                    )
+                    // The file's actions hang off it as a branch (└─ icons), so
+                    // its own line stays a calm name, counts and who.
+                    .child(
+                        h_flex()
+                            .ml_1()
+                            .gap_1()
+                            .border_l_1()
+                            .border_color(cx.theme().colors().border_variant)
+                            .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(cx.theme().colors().border_variant))
                             .child({
                                 let history_path = path.clone();
                                 IconButton::new(SharedString::from(format!("blueprint_file_history_{index}")), IconName::HistoryRerun)
@@ -17489,11 +17872,10 @@ impl BlueprintPanel {
                                             .icon_color(Color::Accent)
                                             .tooltip(Tooltip::text("See what's different from your version"))
                                             .on_click(cx.listener(move |panel, _, window, cx| {
-                                                panel.open_change_review(
+                                                panel.open_their_version(
                                                     review_path.clone(),
                                                     base.clone(),
                                                     review_label.clone(),
-                                                    review_color,
                                                     window,
                                                     cx,
                                                 );
@@ -20728,7 +21110,11 @@ fn chat_label(sender: &str) -> String {
     // already formats for display are left alone. Truncating those too
     // used to cut "AI (Agent)" down to "AI (Agen" — a real, confusing bug
     // seen in testing, not just a cosmetic nit.
-    if sender == AGENT_SENDER_ID || sender.starts_with("AI (") {
+    if sender == AGENT_SENDER_ID {
+        // The session's shared AI (the planner, @agent): a name people
+        // read, not the wire id.
+        "Team AI".to_string()
+    } else if sender.starts_with("AI (") {
         sender.to_string()
     } else {
         sender.chars().take(8).collect()
@@ -20800,6 +21186,8 @@ async fn search_team_memory(cx: &gpui::AsyncApp, token: String, session_id: Stri
 #[derive(Debug, Clone, Deserialize)]
 struct FileVersion {
     id: i64,
+    #[serde(default)]
+    path: String,
     #[serde(default)]
     user_id: String,
     #[serde(default)]
@@ -20930,6 +21318,60 @@ fn usage_line(usage: &HistoryUsage) -> String {
         String::new()
     };
     format!("Session history: {versions} · {} stored, encrypted{saving}", plain_size(usage.stored_bytes))
+}
+
+/// Before a whole-project restore: each file it changed and what the file
+/// held (`None`: it didn't exist), so Undo puts everything back.
+struct ProjectRestoreUndo {
+    label: String,
+    files: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectFileAt {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectAt {
+    files: Vec<ProjectFileAt>,
+    #[serde(default)]
+    newer_paths: Vec<String>,
+}
+
+/// The latest changes across the whole session (this branch), newest first.
+async fn fetch_project_timeline(cx: &gpui::AsyncApp, token: String, session_id: String, branch: String) -> anyhow::Result<Vec<FileVersion>> {
+    Tokio::spawn_result(cx, async move {
+        let url = format!("{}/sessions/{session_id}/history", blueprint_http_base_url());
+        let response = reqwest::Client::new()
+            .get(url)
+            .bearer_auth(token)
+            .query(&[("limit", "40"), ("branch", branch.as_str())])
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json::<Vec<FileVersion>>().await?)
+    })
+    .await
+}
+
+/// Every file as it was right after change `version`.
+async fn fetch_project_at(cx: &gpui::AsyncApp, token: String, session_id: String, version: i64, branch: String) -> anyhow::Result<ProjectAt> {
+    Tokio::spawn_result(cx, async move {
+        let url = format!("{}/sessions/{session_id}/history/project/{version}", blueprint_http_base_url());
+        let response = reqwest::Client::new()
+            .get(url)
+            .bearer_auth(token)
+            .query(&[("branch", branch.as_str())])
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(response.json::<ProjectAt>().await?)
+    })
+    .await
 }
 
 async fn fetch_file_version_content(cx: &gpui::AsyncApp, token: String, session_id: String, version: i64) -> anyhow::Result<String> {
@@ -22134,7 +22576,7 @@ mod tests {
         assert_eq!(chat_label("AI (Agent)"), "AI (Agent)");
         assert_eq!(chat_label("AI (Plan)"), "AI (Plan)");
         assert_eq!(chat_label("AI (Ask)"), "AI (Ask)");
-        assert_eq!(chat_label(AGENT_SENDER_ID), AGENT_SENDER_ID);
+        assert_eq!(chat_label(AGENT_SENDER_ID), "Team AI");
         // Raw user ids still get truncated as before.
         assert_eq!(chat_label("d03461e701a84310a9f4116333a76cd6"), "d03461e7");
     }
