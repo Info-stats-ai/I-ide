@@ -19494,6 +19494,12 @@ impl BlueprintPanel {
         let live_typing = self.live_typing;
         let private_count = self.private_paths.len();
         let weak_panel = cx.entity().downgrade();
+        // What this person has let their AI do without asking, in this window.
+        let allow_all = self.allow_all_commands;
+        let mut always_run: Vec<String> = self.always_run_commands.iter().cloned().collect();
+        always_run.sort();
+        let mut sites: Vec<String> = self.allowed_sites.iter().cloned().collect();
+        sites.sort();
         Some(
             PopoverMenu::new("blueprint_files_menu")
                 .trigger_with_tooltip(
@@ -19511,7 +19517,47 @@ impl BlueprintPanel {
                 .menu(move |window, cx| {
                     let weak_panel = weak_panel.clone();
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        menu = menu.header("Send my files");
+                        // A tick is something the AI may do without asking;
+                        // a click takes it back.
+                        menu = menu.header("My AI may, without asking");
+                        menu = menu.label("Read and change files in this project");
+                        if allow_all {
+                            let weak_panel = weak_panel.clone();
+                            menu = menu.toggleable_entry("Run commands", true, ui::IconPosition::Start, None, move |_, cx| {
+                                weak_panel
+                                    .update(cx, |panel, cx| {
+                                        panel.allow_all_commands = false;
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            });
+                        }
+                        for prefix in always_run.clone() {
+                            let weak_panel = weak_panel.clone();
+                            menu = menu.toggleable_entry(format!("Run {prefix}"), true, ui::IconPosition::Start, None, move |_, cx| {
+                                weak_panel
+                                    .update(cx, |panel, cx| {
+                                        panel.always_run_commands.remove(&prefix);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            });
+                        }
+                        for site in sites.clone() {
+                            let weak_panel = weak_panel.clone();
+                            menu = menu.toggleable_entry(format!("Open {site}"), true, ui::IconPosition::Start, None, move |_, cx| {
+                                weak_panel
+                                    .update(cx, |panel, cx| {
+                                        panel.allowed_sites.remove(&site);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            });
+                        }
+                        if !allow_all && always_run.is_empty() && sites.is_empty() {
+                            menu = menu.label("Commands and websites: asks each time");
+                        }
+                        menu = menu.separator().header("Send my files");
                         for mode in [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual] {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
