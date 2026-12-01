@@ -36,7 +36,7 @@ use theme::ActiveTheme as _;
 use tokio::net::TcpStream;
 use ui::{
     Color, CommonAnimationExt as _, ContextMenu, CopyButton, Icon, IconName, Indicator, Label, LabelCommon,
-    PopoverMenu, PopoverMenuHandle, Switch, TintColor, Tooltip, h_flex, prelude::*, v_flex,
+    PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, h_flex, prelude::*, v_flex,
 };
 use url::Url;
 use util::ResultExt;
@@ -15264,7 +15264,7 @@ impl BlueprintPanel {
         let open_tasks = self.task_board.tasks.iter().filter(|task| task.status != "done").count();
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
-                IconButton::new("blueprint_session_menu_trigger", IconName::UserGroup).icon_size(IconSize::Small),
+                IconButton::new("blueprint_session_menu_trigger", IconName::Ellipsis).icon_size(IconSize::Small).icon_color(Color::Muted),
                 Tooltip::text("Session, invites and AI & sharing"),
             )
             .anchor(gpui::Anchor::TopRight)
@@ -19223,9 +19223,9 @@ impl BlueprintPanel {
     }
 
     fn render_conversation_list(&self, _window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let empty_hint = match (CollabModeSetting::is_multi_user(cx), self.connection) {
+        let empty_hint: Option<&str> = match (CollabModeSetting::is_multi_user(cx), self.connection) {
             (false, _) => None,
-            (true, ConnectionState::Connected) => Some("No messages yet. Say hi, or ask the AI something."),
+            (true, ConnectionState::Connected) => None,
             (true, _) => None,
         };
         // I-mode is on but there's no session yet: offer the two ways in.
@@ -19516,6 +19516,7 @@ impl BlueprintPanel {
                 .anchor(gpui::Anchor::TopRight)
                 .menu(move |window, cx| {
                     let weak_panel = weak_panel.clone();
+                    let (always_run, sites) = (always_run.clone(), sites.clone());
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
                         // A tick is something the AI may do without asking;
                         // a click takes it back.
@@ -22873,7 +22874,9 @@ impl Render for BlueprintPanel {
                         h_flex()
                             .gap_2()
                             .min_w(gpui::px(0.))
-                            .child(Label::new("I-mode"))
+                            // In a session its name says where you are; the
+                            // title bar already says "I-mode".
+                            .when(self.connection != ConnectionState::Connected, |this| this.child(Label::new("I-mode")))
                             .child({
                                 let connected = self.connection == ConnectionState::Connected;
                                 let status = match (connected, self.current_session_name.clone()) {
@@ -22894,12 +22897,44 @@ impl Render for BlueprintPanel {
                         h_flex()
                             .gap_1()
                             .when(i_mode_on, |this| this.child(self.render_session_menu(cx)))
-                            .child(
-                                Switch::new("blueprint_toggle_i_mode", i_mode_on.into())
-                                    .on_click(cx.listener(|panel, _, window, cx| {
-                                        panel.toggle_i_mode(window, cx);
-                                    })),
-                            ),
+                            // Solo or I-mode are two ways to work, not a
+                            // setting that is on or off: a pill with one
+                            // person and a group, the current one lit.
+                            .child({
+                                let colors = cx.theme().colors();
+                                let half = |id: &'static str, icon: IconName, lit: bool, tip: &'static str| {
+                                    h_flex()
+                                        .id(id)
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .when(lit, |this| this.bg(colors.element_selected))
+                                        .when(!lit, |this| this.hover(|style| style.bg(colors.ghost_element_hover)))
+                                        .tooltip(Tooltip::text(tip))
+                                        .child(Icon::new(icon).size(IconSize::Small).color(if lit { Color::Accent } else { Color::Muted }))
+                                };
+                                h_flex()
+                                    .p_0p5()
+                                    .gap_0p5()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(colors.border_variant)
+                                    .child(half("blueprint_mode_solo", IconName::Person, !i_mode_on, "Solo: just you and your AI").on_click(
+                                        cx.listener(move |panel, _, window, cx| {
+                                            if i_mode_on {
+                                                panel.toggle_i_mode(window, cx);
+                                            }
+                                        }),
+                                    ))
+                                    .child(half("blueprint_mode_team", IconName::UserGroup, i_mode_on, "I-mode: work with your team").on_click(
+                                        cx.listener(move |panel, _, window, cx| {
+                                            if !i_mode_on {
+                                                panel.toggle_i_mode(window, cx);
+                                            }
+                                        }),
+                                    ))
+                            }),
                     ),
             )
             .child(div().flex_1().min_h(gpui::px(0.)).child(content))
