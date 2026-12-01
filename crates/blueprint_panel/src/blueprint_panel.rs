@@ -14992,7 +14992,7 @@ impl BlueprintPanel {
                             )
                             .into_any_element(),
                         Some(true) => Label::new("Allowed").size(LabelSize::Small).color(Color::Success).into_any_element(),
-                        Some(false) => Label::new("Denied").size(LabelSize::Small).color(Color::Muted).into_any_element(),
+                        Some(false) => Label::new("Skipped").size(LabelSize::Small).color(Color::Muted).into_any_element(),
                     })
                     .into_any_element()
             }
