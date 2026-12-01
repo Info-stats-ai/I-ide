@@ -150,6 +150,10 @@ pub struct IncreaseBufferFontSize {
 #[serde(deny_unknown_fields)]
 pub struct JoinCollabSession {
     pub session_id: String,
+    /// Join in this window's own folder, as `i-ide <folder> <invite>` asks.
+    /// Without it the session gets a folder of its own.
+    #[serde(default)]
+    pub here: bool,
 }
 
 /// Opens the settings editor at a specific path.

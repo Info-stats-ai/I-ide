@@ -1150,6 +1150,9 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
             }
             OpenRequestKind::JoinCollabSession { session_id } => {
                 let open_paths = request.open_paths;
+                // A bare invite link gets the session a folder of its own;
+                // with a folder named, that folder is where it goes.
+                let here = !open_paths.is_empty();
                 let base_open_options = zed::open_options_for_request(
                     request.open_behavior,
                     &workspace::SerializedWorkspaceLocation::Local,
@@ -1174,7 +1177,7 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                         workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?;
                     workspace.update(cx, |_, window, cx| {
                         window.dispatch_action(
-                            Box::new(zed_actions::JoinCollabSession { session_id }),
+                            Box::new(zed_actions::JoinCollabSession { session_id, here }),
                             cx,
                         )
                     })

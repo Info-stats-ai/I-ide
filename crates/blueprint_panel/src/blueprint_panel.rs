@@ -309,6 +309,8 @@ fn tool_status(name: &str, input: &serde_json::Value) -> String {
         "list_files" => "Looking through the files".to_string(),
         "run_command" => format!("Running {}", short(input["command"].as_str().unwrap_or("a command"))),
         "check_page" => format!("Checking {}", short(input["url"].as_str().unwrap_or("a page"))),
+        "web_search" => "Searching the web".to_string(),
+        "read_document" => format!("Reading {}", short(input["path"].as_str().unwrap_or("a document"))),
         "find_code" | "find_references" | "go_to_definition" => "Searching the code".to_string(),
         "get_diagnostics" => "Checking for errors".to_string(),
         "rename_symbol" => "Renaming in the code".to_string(),
@@ -675,8 +677,17 @@ fn format_tokens(tokens: u64) -> String {
 }
 
 /// Tools the I-mode agent may use in Plan mode: it reads, never writes.
-const PLAN_MODE_TOOLS: &[&str] =
-    &["read_file", "list_files", "find_code", "find_references", "go_to_definition", "get_diagnostics", "show_code"];
+const PLAN_MODE_TOOLS: &[&str] = &[
+    "read_file",
+    "read_document",
+    "list_files",
+    "find_code",
+    "find_references",
+    "go_to_definition",
+    "get_diagnostics",
+    "show_code",
+    "web_search",
+];
 
 /// Tools the panel answers with the editor itself (editor use).
 const EDITOR_TOOLS: &[&str] = &["find_references", "go_to_definition", "rename_symbol", "get_diagnostics", "show_code"];
@@ -836,9 +847,9 @@ impl ShareMode {
 
     fn label(self) -> &'static str {
         match self {
-            ShareMode::EverySave => "On every save",
-            ShareMode::AgentsFinished => "When my AI finishes",
-            ShareMode::Manual => "When I press Sync",
+            ShareMode::EverySave => "Every save",
+            ShareMode::AgentsFinished => "After my AI",
+            ShareMode::Manual => "On Sync",
         }
     }
 }
@@ -1481,6 +1492,7 @@ pub fn init(cx: &mut App) {
         );
         workspace.register_action(|workspace, action: &zed_actions::JoinCollabSession, window, cx| {
             let session_id = action.session_id.clone();
+            let here = action.here;
             // An invite is a request to collaborate, so I-mode comes on.
             if !CollabModeSetting::is_multi_user(cx) {
                 let fs = workspace.app_state().fs.clone();
@@ -1490,7 +1502,7 @@ pub fn init(cx: &mut App) {
             }
             if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
                 workspace.open_panel::<BlueprintPanel>(window, cx);
-                panel.update(cx, |panel, cx| panel.join_invited_session(session_id, window, cx));
+                panel.update(cx, |panel, cx| panel.join_invited_session(session_id, here, window, cx));
                 return;
             }
             cx.spawn_in(window, async move |this, cx| {
@@ -1498,7 +1510,7 @@ pub fn init(cx: &mut App) {
                 this.update_in(cx, |workspace, window, cx| {
                     workspace.add_panel(panel.clone(), window, cx);
                     workspace.open_panel::<BlueprintPanel>(window, cx);
-                    panel.update(cx, |panel, cx| panel.join_invited_session(session_id, window, cx));
+                    panel.update(cx, |panel, cx| panel.join_invited_session(session_id, here, window, cx));
                 })
             })
             .detach_and_log_err(cx);
@@ -1827,7 +1839,13 @@ enum BlueprintMessage {
     TaskAssign { id: String, assignee: Option<String> },
     // How this person's copy compares with main: files not in main yet,
     // and files in main not taken here yet. Counts only.
-    Track { ahead: u32, behind: u32 },
+    Track {
+        ahead: u32,
+        behind: u32,
+        // On a git branch of their own: commits ahead of main, and behind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commits: Option<[u32; 2]>,
+    },
     // What this user's AI agent is doing; no status means it's idle.
     AgentActivity {
         status: Option<String>,
@@ -2158,6 +2176,8 @@ enum ServerNotice {
         #[serde(default)]
         track: HashMap<String, [u32; 2]>,
         #[serde(default)]
+        track_commits: HashMap<String, [u32; 2]>,
+        #[serde(default)]
         agent_steps: Vec<AgentStep>,
         #[serde(default)]
         agent_runs: Vec<AgentRunRecord>,
@@ -2228,6 +2248,8 @@ enum ServerNotice {
         ahead: u32,
         #[serde(default)]
         behind: u32,
+        #[serde(default)]
+        commits: Option<[u32; 2]>,
     },
     AgentActivity {
         user_id: String,
@@ -3147,6 +3169,9 @@ pub struct BlueprintPanel {
     // Files this user's agent wrote since they were last synced, so a sync
     // is attributed to the agent and the user is reminded to share them.
     agent_written_paths: HashSet<String>,
+    // The chat whose AI wrote each of those files, so "Sent ..." lands in
+    // that chat and not in whichever one is on screen.
+    agent_path_chat: HashMap<String, String>,
     // Files whose last commit was looked up for their first share.
     first_shares_checked: HashSet<String>,
     // Answers picked so far to a plan's clarifying questions, by the
@@ -3169,7 +3194,11 @@ pub struct BlueprintPanel {
     // How each teammate's copy compares with main (not in main yet, in main
     // not taken yet), and what this person last told the session of theirs.
     peer_track: HashMap<String, (u32, u32)>,
-    sent_track: Option<(u32, u32)>,
+    sent_track: Option<((u32, u32), Option<(u32, u32)>)>,
+    // The same in git's terms for someone on a branch of their own: commits
+    // ahead of the session's main branch, and behind it.
+    peer_commits: HashMap<String, (u32, u32)>,
+    my_commits: Option<(u32, u32)>,
     // What this person shares of their agents' work; see `SharingLevel`.
     sharing_level: SharingLevel,
     sharing_paused: bool,
@@ -3322,7 +3351,13 @@ pub struct BlueprintPanel {
     // above the composer so the offer can't scroll away.
     unsynced_agent_paths: Vec<String>,
     // An invite link's session, joined once signed in.
-    pending_invite: Option<String>,
+    // An invite waiting for this person to sign in, and whether it joins in
+    // this window's folder.
+    pending_invite: Option<(String, bool)>,
+    // The invite being joined right now, so the same link twice is one join.
+    joining: Option<String>,
+    // This panel's window, so another window can bring it forward.
+    window_handle: gpui::AnyWindowHandle,
     last_sent_claims: Vec<(String, file_claims::LocalAgent, Vec<String>)>,
     team_claims: Vec<WireClaim>,
     conversation_list: gpui::ListState,
@@ -3718,6 +3753,7 @@ impl BlueprintPanel {
                 next_branch_note_id: 0,
                 branch_activity: VecDeque::new(),
                 agent_written_paths: HashSet::default(),
+                agent_path_chat: HashMap::default(),
                 first_shares_checked: HashSet::default(),
                 plan_answers: HashMap::default(),
                 agent_edits_to_save: HashSet::default(),
@@ -3732,6 +3768,8 @@ impl BlueprintPanel {
                 peer_agent_activity: HashMap::default(),
                 peer_track: HashMap::default(),
                 sent_track: None,
+                peer_commits: HashMap::default(),
+                my_commits: None,
                 sharing_level: SharingLevel::default(),
                 sharing_paused: false,
                 stay_awake: None,
@@ -3817,6 +3855,8 @@ impl BlueprintPanel {
                 activity_focus: None,
                 unsynced_agent_paths: Vec::new(),
                 pending_invite: None,
+                joining: None,
+                window_handle: window.window_handle(),
                 last_sent_claims: Vec::new(),
                 team_claims: Vec::new(),
                 oldest_chat_id: None,
@@ -5024,7 +5064,7 @@ impl BlueprintPanel {
         } else {
             match self.session_left_for_solo.take() {
                 Some(session_id) if matches!(self.auth, AuthState::LoggedIn { .. }) => {
-                    self.join_session_by_id(session_id.to_string(), window, cx)
+                    self.join_session_by_id(session_id.to_string(), true, window, cx)
                 }
                 _ => self.restore_previous_session(true, window, cx),
             }
@@ -6619,19 +6659,23 @@ impl BlueprintPanel {
         self.push_system_message("Logged out.".into(), cx);
     }
 
-    fn join_invited_session(&mut self, invite: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// An invite link was opened. With `here` (`i-ide <folder> <invite>`,
+    /// or a window opened for the session) it joins in this window's
+    /// folder. Otherwise the session gets a folder and a window of its own,
+    /// so its files never land in whatever project happened to be open, and
+    /// a session already running in this window is left alone.
+    fn join_invited_session(&mut self, invite: String, here: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.current_session_id.as_deref() == Some(split_invite(&invite).0)
             && self.connection != ConnectionState::Disconnected
         {
+            self.show_toast(NoticeTone::Info, "You're already in this session.".into(), cx);
             return;
         }
-        if self.connection != ConnectionState::Disconnected {
-            self.disconnect(cx);
-            self.conversation.clear();
-            self.conversation_list.reset(0);
-            self.forget_chats();
+        // The same link again while it's being joined: once is enough.
+        if self.session_task.is_some() && self.joining.as_deref() == Some(invite.as_str()) {
+            return;
         }
-        self.pending_invite = Some(invite);
+        self.pending_invite = Some((invite, here));
         self.join_pending_invite(window, cx);
     }
 
@@ -6640,27 +6684,88 @@ impl BlueprintPanel {
             self.push_system_message("Sign in to join the session you were invited to.".into(), cx);
             return;
         }
-        if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
+        let Some((invite, here)) = self.pending_invite.take() else {
             return;
+        };
+        // Another link while one is being joined: the newest wins.
+        if self.session_task.take().is_some() {
+            self.joining = None;
         }
-        if let Some(invite) = self.pending_invite.take() {
-            self.join_session_by_id(invite, window, cx);
+        if here && self.connection != ConnectionState::Disconnected {
+            // This window was opened for the invite: it takes it.
+            self.disconnect(cx);
+            self.conversation.clear();
+            self.conversation_list.reset(0);
+            self.forget_chats();
         }
+        self.join_session_by_id(invite, here, window, cx);
     }
 
-    /// Which session to rejoin on the next launch; `None` once left.
+    /// Stops a join that hasn't got in yet (waiting for the owner, say).
+    fn cancel_join(&mut self, cx: &mut Context<Self>) {
+        self.pending_invite = None;
+        self.joining = None;
+        if self.session_task.take().is_some() {
+            self.push_system_message("Stopped joining.".into(), cx);
+        }
+        cx.notify();
+    }
+
+    /// The folder this session's files live in on this computer: the one it
+    /// used before, or a new one named after it. `None` when that is the
+    /// folder this window already has open, so the session joins here.
+    fn session_folder(&self, session_id: &str, name: Option<&str>, cx: &mut Context<Self>) -> Option<std::path::PathBuf> {
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        let key = session_folder_key(session_id);
+        let known = kvp.read_kvp(&key).log_err().flatten().map(std::path::PathBuf::from).filter(|folder| folder.is_dir());
+        let folder = match known {
+            Some(folder) => folder,
+            None => {
+                let folder = new_session_folder(name)?;
+                let path = folder.to_string_lossy().to_string();
+                db::write_and_log(cx, move || async move { kvp.write_kvp(key, path).await });
+                folder
+            }
+        };
+        let here = self.project_root(cx).is_some_and(|(_, root)| root == folder);
+        (!here).then_some(folder)
+    }
+
+    /// Which session to rejoin on the next launch; `None` once left. Kept
+    /// for this person and for this window's folder, so each window comes
+    /// back in the session it was in.
     fn remember_session(&self, session_id: Option<String>, cx: &mut Context<Self>) {
         let AuthState::LoggedIn { user_id, .. } = &self.auth else {
             return;
         };
         let key = last_session_key(user_id);
+        let folder_key = self.project_root(cx).map(|(_, root)| folder_session_key(user_id, &root));
         let kvp = db::kvp::KeyValueStore::global(cx);
         db::write_and_log(cx, move || async move {
             match session_id {
-                Some(session_id) => kvp.write_kvp(key, session_id).await,
-                None => kvp.delete_kvp(key).await,
+                Some(session_id) => {
+                    if let Some(folder_key) = folder_key {
+                        kvp.write_kvp(folder_key, session_id.clone()).await?;
+                    }
+                    kvp.write_kvp(key, session_id).await
+                }
+                None => {
+                    if let Some(folder_key) = folder_key {
+                        kvp.delete_kvp(folder_key).await?;
+                    }
+                    kvp.delete_kvp(key).await
+                }
             }
         });
+    }
+
+    /// The session this window's folder was in when the app last closed.
+    fn session_of_this_folder(&self, cx: &App) -> Option<String> {
+        let AuthState::LoggedIn { user_id, .. } = &self.auth else {
+            return None;
+        };
+        let (_, root) = self.project_root(cx)?;
+        db::kvp::KeyValueStore::global(cx).read_kvp(&folder_session_key(user_id, &root)).log_err().flatten()
     }
 
     /// Picks up where the last launch left off: signed in, and back in the
@@ -6696,7 +6801,7 @@ impl BlueprintPanel {
                     .flatten();
                 if panel.pending_invite.is_some() {
                     panel.join_pending_invite(window, cx);
-                } else if let Some(session_id) = last_session
+                } else if let Some(session_id) = panel.session_of_this_folder(cx).or(last_session)
                     && panel.connection == ConnectionState::Disconnected
                 {
                     // A session lives in one window. A window with no project
@@ -6719,11 +6824,27 @@ impl BlueprintPanel {
                     let held_elsewhere = others
                         .iter()
                         .any(|other| other.entity_id() != this_panel && other.read(cx).connection != ConnectionState::Disconnected);
-                    if held_elsewhere {
+                    // A session with a folder of its own comes back in
+                    // that folder's window, not in whichever opens first.
+                    let own_folder = db::kvp::KeyValueStore::global(cx)
+                        .read_kvp(&session_folder_key(split_invite(&session_id).0))
+                        .log_err()
+                        .flatten()
+                        .map(std::path::PathBuf::from);
+                    let this_folder = panel.project_root(cx).map(|(_, root)| root);
+                    if own_folder.is_some() && own_folder != this_folder {
+                        return;
+                    }
+                    let same_elsewhere = others.iter().any(|other| {
+                        other.entity_id() != this_panel
+                            && other.read(cx).connection != ConnectionState::Disconnected
+                            && other.read(cx).current_session_id.as_deref() == Some(split_invite(&session_id).0)
+                    });
+                    if same_elsewhere || (held_elsewhere && own_folder.is_none()) {
                         panel.moved_session = Some(session_id);
                         cx.notify();
                     } else {
-                        panel.join_session_by_id(session_id, window, cx);
+                        panel.join_session_by_id(session_id, true, window, cx);
                     }
                 }
             })?;
@@ -6861,6 +6982,7 @@ impl BlueprintPanel {
         self.plan_answers.clear();
         self.peer_agent_activity.clear();
         self.peer_track.clear();
+        self.peer_commits.clear();
         self.sent_track = None;
         self.team_agent_steps.clear();
         // Teammates' runs belong to the session; this person's stay with them.
@@ -7075,26 +7197,26 @@ impl BlueprintPanel {
             return;
         }
         let text = self.join_session_editor.read(cx).text(cx);
-        // A pasted invite link works as well as a bare ID.
-        let invite = text
-            .trim()
-            .trim_start_matches(INVITE_LINK_PREFIX)
-            .trim_end_matches('/')
-            .to_string();
+        // A pasted invite link works as well as a bare code.
+        let invite = invite_from_text(&text);
         if invite.is_empty() {
             self.push_system_message("Enter a join code or an invite link.".into(), cx);
             return;
         }
-        self.join_session_by_id(invite, window, cx);
+        // Typed in a window with a project: that project is where it joins.
+        // A window with nothing open gets the session's own folder.
+        let here = self.workspace.read_with(cx, |workspace, cx| window_has_project(workspace, cx)).unwrap_or(false);
+        self.join_session_by_id(invite, here, window, cx);
     }
 
-    fn join_session_by_id(&mut self, invite: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
+    fn join_session_by_id(&mut self, invite: String, here: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_task.is_some() || (here && self.connection != ConnectionState::Disconnected) {
             return;
         }
         let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
             return;
         };
+        self.joining = Some(invite.clone());
         let task = cx.spawn_in(window, async move |this, cx| {
             // A short join code stands for an invite: ask the server which.
             let invite = if looks_like_join_code(&invite) {
@@ -7103,6 +7225,7 @@ impl BlueprintPanel {
                     Err(error) => {
                         this.update_in(cx, |panel, _window, cx| {
                             panel.session_task = None;
+                            panel.joining = None;
                             panel.push_system_message(format!("Couldn't join: {error}").into(), cx);
                         })
                         .log_err();
@@ -7114,16 +7237,45 @@ impl BlueprintPanel {
             };
             let (session_id, invite_token) = split_invite(&invite);
             let session_id = session_id.to_string();
+            // Already open in one of this person's windows: that window
+            // comes forward, and nothing joins twice.
+            let open_elsewhere = this
+                .update(cx, |panel, cx| {
+                    if panel.current_session_id.as_deref() == Some(session_id.as_str()) && panel.connection != ConnectionState::Disconnected {
+                        return Some(panel.window_handle);
+                    }
+                    let this_panel = cx.entity_id();
+                    cx.try_global::<OpenPanels>().and_then(|panels| {
+                        panels.0.iter().filter_map(|other| other.upgrade()).find_map(|other| {
+                            let other = (other.entity_id() != this_panel).then(|| other.read(cx))?;
+                            (other.current_session_id.as_deref() == Some(session_id.as_str())
+                                && other.connection != ConnectionState::Disconnected)
+                                .then_some(other.window_handle)
+                        })
+                    })
+                })
+                .ok()
+                .flatten();
+            if let Some(handle) = open_elsewhere {
+                handle.update(cx, |_, window, _| window.activate_window()).log_err();
+                this.update(cx, |panel, cx| {
+                    panel.session_task = None;
+                    panel.joining = None;
+                    panel.show_toast(NoticeTone::Info, "You're already in this session.".into(), cx);
+                })
+                .log_err();
+                return;
+            }
             let mut told_waiting = false;
             let started = std::time::Instant::now();
             let result = loop {
                 match join_session_request(cx, token.clone(), &session_id, invite_token).await {
-                    Ok(true) if started.elapsed() > JOIN_APPROVAL_WAIT => {
+                    Ok((true, _)) if started.elapsed() > JOIN_APPROVAL_WAIT => {
                         break Err(anyhow::anyhow!(
                             "the session owner hasn't approved you yet. Open the invite link again to keep waiting"
                         ));
                     }
-                    Ok(true) => {
+                    Ok((true, _)) => {
                         if !told_waiting {
                             told_waiting = true;
                             this.update(cx, |panel, cx| {
@@ -7136,14 +7288,85 @@ impl BlueprintPanel {
                         }
                         cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
                     }
-                    Ok(false) => break Ok(()),
+                    Ok((false, name)) => break Ok(name),
                     Err(error) => break Err(error),
                 }
             };
             match result {
-                Ok(()) => {
+                Ok(name) => {
+                    // The session's own folder, unless this window is where
+                    // it was asked to join.
+                    let folder = if here {
+                        None
+                    } else {
+                        this.update(cx, |panel, cx| panel.session_folder(&session_id, name.as_deref(), cx)).ok().flatten()
+                    };
+                    if let Some(folder) = folder {
+                        // This task is still the one held in `session_task`:
+                        // it is let go only once the window is open.
+                        let opening = this
+                            .update_in(cx, |panel, window, cx| {
+                                let (app_state, in_use) = panel
+                                    .workspace
+                                    .read_with(cx, |workspace, cx| (workspace.app_state().clone(), window_has_project(workspace, cx)))
+                                    .ok()?;
+                                let in_use = in_use || panel.connection != ConnectionState::Disconnected;
+                                let options = workspace::OpenOptions {
+                                    open_mode: if in_use { workspace::OpenMode::NewWindow } else { workspace::OpenMode::Activate },
+                                    requesting_window: window.window_handle().downcast::<workspace::MultiWorkspace>(),
+                                    ..Default::default()
+                                };
+                                Some(workspace::open_paths(&[folder], app_state, options, cx))
+                            })
+                            .ok()
+                            .flatten();
+                        let Some(opening) = opening else {
+                            this.update(cx, |panel, _| {
+                                panel.session_task = None;
+                                panel.joining = None;
+                            })
+                            .log_err();
+                            return;
+                        };
+                        let opened = opening.await;
+                        this.update(cx, |panel, cx| {
+                            panel.session_task = None;
+                            panel.joining = None;
+                            cx.notify();
+                        })
+                        .log_err();
+                        match opened {
+                            Ok(opened) => {
+                                opened
+                                    .window
+                                    .update(cx, |_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(zed_actions::JoinCollabSession { session_id: invite.clone(), here: true }),
+                                            cx,
+                                        )
+                                    })
+                                    .log_err();
+                            }
+                            Err(error) => {
+                                this.update(cx, |panel, cx| {
+                                    panel.push_system_message(format!("Couldn't open the session's folder: {error:#}").into(), cx);
+                                })
+                                .log_err();
+                            }
+                        }
+                        return;
+                    }
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
+                        panel.joining = None;
+                        // This window's folder is the session's: whatever
+                        // session was here gives way to it.
+                        if panel.connection != ConnectionState::Disconnected {
+                            panel.disconnect(cx);
+                            panel.conversation.clear();
+                            panel.conversation_list.reset(0);
+                            panel.forget_chats();
+                        }
                         panel.current_session_id = Some(session_id.clone().into());
                         panel.remember_session(Some(session_id.clone()), cx);
                         // A restored layout may have another panel in front;
@@ -7163,10 +7386,8 @@ impl BlueprintPanel {
                 Err(error) => {
                     this.update_in(cx, |panel, _window, cx| {
                         panel.session_task = None;
-                        panel.push_system_message(
-                            format!("Failed to join session: {error}").into(),
-                            cx,
-                        );
+                        panel.joining = None;
+                        panel.push_system_message(format!("Couldn't join: {error}").into(), cx);
                     })
                     .log_err();
                 }
@@ -8574,21 +8795,45 @@ impl BlueprintPanel {
                                 // A dropped sender means the AI was stopped.
                                 approval.await.unwrap_or(false)
                             }
-                        } else if tool_use.name.as_ref() == "check_page" {
-                            let raw = input["url"].as_str().unwrap_or_default().to_string();
+                        } else if matches!(tool_use.name.as_ref(), "check_page" | "web_search") {
+                            // A search goes to the search engine's site, so
+                            // it asks like any other site.
+                            let searching = tool_use.name.as_ref() == "web_search";
+                            let raw = if searching { SEARCH_SITE.to_string() } else { input["url"].as_str().unwrap_or_default().to_string() };
                             match this.update(cx, |panel, _| panel.site_needing_approval(&raw))? {
                                 Some(site) => {
-                                    this.update(cx, |panel, cx| panel.set_live_status(live_id, "Needs your OK to open a site", cx))?;
+                                    let waiting = if searching { "Needs your OK to search the web" } else { "Needs your OK to open a site" };
+                                    this.update(cx, |panel, cx| panel.set_live_status(live_id, waiting, cx))?;
                                     let approval = this.update(cx, |panel, cx| {
                                         panel.request_command_approval(ApprovalAsk::Site(site.into()), cx)
                                     })?;
                                     let allowed = approval.await.unwrap_or(false);
                                     if allowed {
-                                        this.update(cx, |panel, cx| panel.set_live_status(live_id, "Opening the page…", cx))?;
+                                        let now = if searching { "Searching the web…" } else { "Opening the page…" };
+                                        this.update(cx, |panel, cx| panel.set_live_status(live_id, now, cx))?;
                                     }
                                     allowed
                                 }
                                 None => true,
+                            }
+                        } else if tool_use.name.as_ref() == "read_document" {
+                            // A document elsewhere on this computer is asked
+                            // about first, like a command that reads it.
+                            let path = input["path"].as_str().unwrap_or_default().to_string();
+                            let ask = format!("read {path}");
+                            let (outside, always) = this.update(cx, |panel, cx| {
+                                let root = panel.project_root(cx).map(|(_, root)| root);
+                                (
+                                    path_outside_project(&path, root.as_deref()),
+                                    BlueprintPanel::command_prefix(&ask).is_some_and(|prefix| panel.always_run_commands.contains(&prefix)),
+                                )
+                            })?;
+                            if outside && !always {
+                                this.update(cx, |panel, cx| panel.set_live_status(live_id, "Waiting for your OK to read a file", cx))?;
+                                let approval = this.update(cx, |panel, cx| panel.request_command_approval(ApprovalAsk::Command(ask.into()), cx))?;
+                                approval.await.unwrap_or(false)
+                            } else {
+                                true
                             }
                         } else {
                             true
@@ -8678,6 +8923,8 @@ impl BlueprintPanel {
                             this.update_in(cx, |panel, window, cx| panel.editor_tool(&name, &input, window, cx))?.await
                         } else if let Some(result) = written_in_editor {
                             result
+                        } else if approved && tool_use.name.as_ref() == "web_search" {
+                            web_search_results(cx, input["query"].as_str().unwrap_or_default().to_string()).await
                         } else if approved {
                             // Reads and commands go to disk; edits made in open
                             // editors are unsaved until now.
@@ -8702,7 +8949,7 @@ impl BlueprintPanel {
                                 }
                             })
                             .await
-                        } else if tool_use.name.as_ref() == "check_page" {
+                        } else if matches!(tool_use.name.as_ref(), "check_page" | "web_search") {
                             AgentToolResult::failure(
                                 "The user didn't allow opening that site. Don't retry it; ask what they'd like instead.".into(),
                                 "site not allowed".into(),
@@ -8903,6 +9150,7 @@ impl BlueprintPanel {
         if self.connection == ConnectionState::Connected {
             collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Pending);
         }
+        self.agent_path_chat.insert(path.clone(), self.active_chat.clone());
         self.agent_written_paths.insert(path);
     }
 
@@ -9331,6 +9579,7 @@ impl BlueprintPanel {
         // agent waiting on this file can go ahead right away.
         self.sync_claims(cx);
         let written_by_agent = self.agent_written_paths.remove(&path);
+        let written_in_chat = self.agent_path_chat.remove(&path);
         let edited_by_agent = collab_sync_indicator::take_agent_edited(cx, &path);
         let origin = (written_by_agent || edited_by_agent).then(|| ORIGIN_AGENT.to_string());
         let content: Arc<str> = content.into();
@@ -9387,6 +9636,8 @@ impl BlueprintPanel {
         };
         self.send_wire_message(message, cx);
         collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Synced);
+        // What an AI wrote is reported in the chat it was asked in.
+        let back = written_in_chat.as_deref().and_then(|chat| self.enter_chat(chat));
         self.push_conversation(
             ConversationEntry::FileSync {
                 sender: self.local_sender_id(),
@@ -9402,6 +9653,7 @@ impl BlueprintPanel {
             },
             cx,
         );
+        self.leave_chat(back, cx);
     }
 
     /// A teammate synced a file. It lands here unless that would lose work:
@@ -10515,9 +10767,18 @@ impl BlueprintPanel {
             return;
         }
         self.branch_watch = Some(cx.spawn(async move |this, cx| {
+            let mut ticks = 0u32;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-                let Ok(()) = this.update(cx, |panel, cx| panel.check_branch(cx)) else {
+                ticks = ticks.wrapping_add(1);
+                let Ok(()) = this.update(cx, |panel, cx| {
+                    panel.check_branch(cx);
+                    // Commits against main change with a commit or a pull:
+                    // looked at every ten seconds.
+                    if ticks % 5 == 1 {
+                        panel.refresh_commit_compare(cx);
+                    }
+                }) else {
                     break;
                 };
             }
@@ -10585,7 +10846,14 @@ impl BlueprintPanel {
         let mut elsewhere: Vec<(String, String)> = self
             .member_branches
             .iter()
-            .filter(|(user_id, branch)| !self.is_own_sender(user_id) && !branch.is_empty() && **branch != self.my_branch)
+            // A folder without git, like the main branch itself, is the main
+            // lane: only someone on a branch of their own is elsewhere.
+            .filter(|(user_id, branch)| {
+                let lane = |branch: &str| {
+                    if branch.is_empty() || self.main_branch.as_deref() == Some(branch) { String::new() } else { branch.to_string() }
+                };
+                !self.is_own_sender(user_id) && lane(branch.as_str()) != lane(&self.my_branch)
+            })
             .filter(|(user_id, _)| self.connected_peers.contains(*user_id))
             .map(|(user_id, branch)| (user_id.clone(), branch.clone()))
             .collect();
@@ -14386,6 +14654,7 @@ impl BlueprintPanel {
                     changes,
                     agent_activity,
                     track,
+                    track_commits,
                     agent_steps,
                     agent_runs,
                     decisions,
@@ -14474,6 +14743,7 @@ impl BlueprintPanel {
                     self.session_changes = changes;
                     self.peer_agent_activity = agent_activity;
                     self.peer_track = track.into_iter().map(|(user_id, [ahead, behind])| (user_id, (ahead, behind))).collect();
+                    self.peer_commits = track_commits.into_iter().map(|(user_id, [ahead, behind])| (user_id, (ahead, behind))).collect();
                     // This person's own side is told again after joining.
                     self.sent_track = None;
                     let mut agent_steps: Vec<AgentStep> = agent_steps
@@ -14675,6 +14945,7 @@ impl BlueprintPanel {
                     self.presence.remove(&user_id);
                     self.peer_agent_activity.remove(&user_id);
                     self.peer_track.remove(&user_id);
+                    self.peer_commits.remove(&user_id);
                     self.clear_remote_cursors(Some(&user_id), cx);
                     let was_present = self.connected_peers.remove(&user_id);
                     self.peer_count = self.connected_peers.len().max(1);
@@ -15006,7 +15277,11 @@ impl BlueprintPanel {
                         cx.notify();
                     }
                 }
-                ServerNotice::Track { user_id, ahead, behind } => {
+                ServerNotice::Track { user_id, ahead, behind, commits } => {
+                    match commits {
+                        Some([ahead, behind]) => self.peer_commits.insert(user_id.clone(), (ahead, behind)),
+                        None => self.peer_commits.remove(&user_id),
+                    };
                     self.peer_track.insert(user_id, (ahead, behind));
                     cx.notify();
                 }
@@ -16281,13 +16556,11 @@ impl BlueprintPanel {
         let agent_listens = self.agent_listens;
         let invite_token = self.invite_token.clone();
         let join_code = self.join_code.clone();
-        let ais_together = self.ais_together;
-        let peer_count = self.peer_count.max(1);
-        let open_tasks = self.task_board.tasks.iter().filter(|task| task.status != "done").count();
+        let joining = self.session_task.is_some();
         PopoverMenu::new("blueprint_session_menu")
             .trigger_with_tooltip(
                 IconButton::new("blueprint_session_menu_trigger", IconName::Ellipsis).icon_size(IconSize::Small).icon_color(Color::Muted),
-                Tooltip::text("Session, invites and AI & sharing"),
+                Tooltip::text("Session"),
             )
             .anchor(gpui::Anchor::TopRight)
             .with_handle(self.session_menu_handle.clone())
@@ -16306,100 +16579,82 @@ impl BlueprintPanel {
                                 .ok();
                         }
                     };
+                    // One icon and a word or two per line: what it is, at a glance.
+                    let line = |icon: IconName, label: &str| ui::ContextMenuEntry::new(label.to_string()).icon(icon).icon_color(Color::Muted);
                     // Your AIs and what they share, signed in or not.
-                    menu = menu
-                        .entry(
-                            if ais_together { "AI & sharing… (AIs work together)" } else { "AI & sharing… (AIs work separately)" },
-                            None,
-                            action(SessionForm::AiSettings),
-                        )
-                        .separator();
+                    menu = menu.item(line(IconName::Sparkle, "AI & sharing").handler(action(SessionForm::AiSettings))).separator();
                     if !signed_in {
                         let weak_panel = weak_panel.clone();
-                        return menu.entry("Sign in", None, move |window, cx| {
+                        return menu.item(line(IconName::Person, "Sign in").handler(move |window, cx| {
                             weak_panel.update(cx, |panel, cx| panel.login(window, cx)).ok();
-                        });
+                        }));
+                    }
+                    // A join on its way (waiting for the owner, say) can be
+                    // stopped, whatever else this window is doing.
+                    if joining {
+                        let weak_panel = weak_panel.clone();
+                        menu = menu
+                            .item(line(IconName::Close, "Stop joining").handler(move |_window, cx| {
+                                weak_panel.update(cx, |panel, cx| panel.cancel_join(cx)).ok();
+                            }))
+                            .separator();
                     }
                     match connection {
                         ConnectionState::Connected => {
                             menu = menu
-                                .item(
-                                    ui::ContextMenuEntry::new(if open_tasks > 0 {
-                                        format!("Team activity ({peer_count} here, {open_tasks} tasks open)")
-                                    } else {
-                                        format!("Team activity ({peer_count} here)")
-                                    })
-                                    .icon(IconName::ListTodo)
-                                    .handler(|window, cx| {
-                                        window.dispatch_action(Box::new(ToggleTeamActivity), cx);
-                                    }),
-                                )
+                                .item(line(IconName::ListTodo, "Team activity").handler(|window, cx| {
+                                    window.dispatch_action(Box::new(ToggleTeamActivity), cx);
+                                }))
                                 .separator()
-                                .entry("Invite by email…", None, action(SessionForm::Invite))
-                                .item(
-                                    // Members still send single files with the tab's Sync
-                                    // button; say so instead of a bare greyed-out entry.
-                                    ui::ContextMenuEntry::new(if may_share {
-                                        "Share files…"
-                                    } else {
-                                        "Share files… (lead only)"
-                                    })
-                                        .disabled(!may_share)
-                                        .handler(action(SessionForm::Share)),
-                                );
-                            menu = if let Some(port) = sharing_preview {
+                                .item(line(IconName::Envelope, "Invite").handler(action(SessionForm::Invite)))
+                                // Members still send single files with the tab's
+                                // Sync button; only the lead sends the lot.
+                                .item(line(IconName::FolderShare, "Share files").disabled(!may_share).handler(action(SessionForm::Share)));
+                            menu = if sharing_preview.is_some() {
                                 let weak_panel = weak_panel.clone();
-                                menu.entry(format!("Stop sharing app (port {port})"), None, move |_window, cx| {
+                                menu.item(line(IconName::Screen, "Stop sharing app").handler(move |_window, cx| {
                                     weak_panel.update(cx, |panel, cx| panel.stop_preview_share(cx)).ok();
-                                })
+                                }))
                             } else {
-                                menu.entry("Share running app…", None, action(SessionForm::Preview))
+                                menu.item(line(IconName::Screen, "Share app").handler(action(SessionForm::Preview)))
                             };
                             if is_owner {
                                 let weak_panel = weak_panel.clone();
-                                menu = menu.toggleable_entry(
-                                    "Team agent follows the chat",
-                                    agent_listens,
-                                    ui::IconPosition::Start,
-                                    None,
-                                    move |_window, cx| {
-                                        weak_panel
-                                            .update(cx, |panel, cx| {
-                                                panel.send_wire_message(
-                                                    BlueprintMessage::SetAgentListens { on: !agent_listens },
-                                                    cx,
-                                                );
-                                            })
-                                            .ok();
-                                    },
+                                menu = menu.item(
+                                    line(if agent_listens { IconName::AudioOn } else { IconName::AudioOff }, "Team AI listens")
+                                        .icon_color(if agent_listens { Color::Accent } else { Color::Muted })
+                                        .handler(move |_window, cx| {
+                                            weak_panel
+                                                .update(cx, |panel, cx| {
+                                                    panel.send_wire_message(BlueprintMessage::SetAgentListens { on: !agent_listens }, cx);
+                                                })
+                                                .ok();
+                                        }),
                                 );
-                            }
-                            if is_owner {
-                                menu = menu.entry(
-                                    match &github_repo {
-                                        Some(repo) => format!("GitHub repo: {repo}…"),
-                                        None => "Link GitHub repo…".to_string(),
-                                    },
-                                    None,
-                                    action(SessionForm::GithubRepo),
+                                menu = menu.item(
+                                    line(IconName::Github, github_repo.as_deref().unwrap_or("GitHub")).handler(action(SessionForm::GithubRepo)),
                                 );
                             }
                             menu = menu.separator();
                             if let Some(code) = join_code.clone() {
-                                menu = menu.entry(format!("Copy join code · {code}"), None, move |_window, cx| {
+                                let link = short_invite_link(&code);
+                                menu = menu.item(line(IconName::Copy, &format!("Code {code}")).handler(move |_window, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
-                                });
-                            }
-                            if let Some(session_id) = session_id.clone() {
+                                }));
+                                menu = menu.item(line(IconName::Link, "Copy link").handler(move |_window, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                                }));
+                            } else if let Some(session_id) = session_id.clone() {
                                 let invite_token = invite_token.clone();
-                                menu = menu.entry("Copy invite link", None, move |_window, cx| {
+                                menu = menu.item(line(IconName::Link, "Copy link").handler(move |_window, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(invite_link(&session_id, invite_token.as_deref())));
-                                });
+                                }));
                             }
                             let weak_panel = weak_panel.clone();
-                            menu = menu.separator().entry("Leave session", None, move |window, cx| {
+                            menu = menu.separator().item(line(IconName::Exit, "Leave").handler(move |window, cx| {
                                 weak_panel
                                     .update(cx, |panel, cx| {
+                                        panel.cancel_join(cx);
                                         panel.remember_session(None, cx);
                                         panel.disconnect(cx);
                                         // The old team's chat isn't yours to keep
@@ -16410,21 +16665,33 @@ impl BlueprintPanel {
                                         panel.set_solo_placeholder(window, cx);
                                     })
                                     .ok();
-                            });
+                            }));
                         }
                         ConnectionState::Connecting => {
-                            menu = menu.item(ui::ContextMenuEntry::new("Connecting…").disabled(true));
+                            let weak_panel = weak_panel.clone();
+                            menu = menu
+                                .item(ui::ContextMenuEntry::new("Connecting…").disabled(true))
+                                .item(line(IconName::Close, "Cancel").handler(move |window, cx| {
+                                    weak_panel
+                                        .update(cx, |panel, cx| {
+                                            panel.cancel_join(cx);
+                                            panel.remember_session(None, cx);
+                                            panel.disconnect(cx);
+                                            panel.set_solo_placeholder(window, cx);
+                                        })
+                                        .ok();
+                                }));
                         }
                         ConnectionState::Disconnected => {
                             menu = menu
-                                .entry("New session…", None, action(SessionForm::Create))
-                                .entry("Join session…", None, action(SessionForm::Join));
+                                .item(line(IconName::Plus, "New session").handler(action(SessionForm::Create)))
+                                .item(line(IconName::ArrowRight, "Join").handler(action(SessionForm::Join)));
                         }
                     }
                     let weak_panel = weak_panel.clone();
-                    menu.separator().entry("Log out", None, move |_window, cx| {
+                    menu.separator().item(line(IconName::Power, "Log out").handler(move |_window, cx| {
                         weak_panel.update(cx, |panel, cx| panel.log_out(cx)).ok();
-                    })
+                    }))
                 }))
             })
     }
@@ -18533,11 +18800,44 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected {
             return;
         }
-        let now = self.own_track();
+        let now = (self.own_track(), self.my_commits);
         if self.sent_track != Some(now) {
             self.sent_track = Some(now);
-            self.send_wire_message(BlueprintMessage::Track { ahead: now.0, behind: now.1 }, cx);
+            let ((ahead, behind), commits) = now;
+            self.send_wire_message(
+                BlueprintMessage::Track { ahead, behind, commits: commits.map(|(ahead, behind)| [ahead, behind]) },
+                cx,
+            );
         }
+    }
+
+    /// On a git branch other than the session's main one: counts the
+    /// commits this branch has that main doesn't, and the other way round.
+    /// Quick, local, and off the main thread.
+    fn refresh_commit_compare(&mut self, cx: &mut Context<Self>) {
+        let main = self
+            .main_branch
+            .clone()
+            .filter(|main| self.connection == ConnectionState::Connected && !self.my_branch.is_empty() && *main != self.my_branch)
+            // A branch name goes to git as an argument: only a plain one.
+            .filter(|main| !main.is_empty() && !main.starts_with('-') && main.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '/' | '-')));
+        let (Some(main), Some((_, root))) = (main, self.project_root(cx)) else {
+            if self.my_commits.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let counted = cx.background_spawn(async move { commits_against(&root, &main) }).await;
+            this.update(cx, |panel, cx| {
+                if panel.my_commits != counted {
+                    panel.my_commits = counted;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Track: main as one straight line, and each person's branch forking
@@ -18729,14 +19029,19 @@ impl BlueprintPanel {
         };
         // A branch against main: what it has that main doesn't, and what
         // main has that it doesn't.
-        let compare = |key: String, ahead: u32, behind: u32| {
+        let compare = |key: String, ahead: u32, behind: u32, commits: Option<(u32, u32)>| {
             let files = |count: u32| if count == 1 { "1 file".to_string() } else { format!("{count} files") };
-            let tip = match (ahead, behind) {
+            let mut tip = match (ahead, behind) {
                 (0, 0) => "Same as main".to_string(),
                 (ahead, 0) => format!("{} not in main yet", files(ahead)),
                 (0, behind) => format!("{} in main, not taken yet", files(behind)),
                 (ahead, behind) => format!("{} not in main yet · {} in main, not taken yet", files(ahead), files(behind)),
             };
+            // On a git branch of their own: the same in commits.
+            let commits = commits.filter(|commits| *commits != (0, 0));
+            if let Some((ahead, behind)) = commits {
+                tip.push_str(&format!("\nIn git: {ahead} ahead of main, {behind} behind"));
+            }
             h_flex()
                 .id(SharedString::from(key))
                 .gap_1p5()
@@ -18756,6 +19061,14 @@ impl BlueprintPanel {
                             .gap_0p5()
                             .child(Icon::new(IconName::ArrowDown).size(IconSize::XSmall).color(Color::Warning))
                             .child(Label::new(behind.to_string()).size(LabelSize::Small).color(Color::Warning)),
+                    )
+                })
+                .when_some(commits, |this, (ahead, behind)| {
+                    this.child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(Icon::new(IconName::GitCommit).size(IconSize::XSmall).color(Color::Muted))
+                            .child(Label::new(format!("+{ahead} −{behind}")).size(LabelSize::Small).color(Color::Muted)),
                     )
                 })
                 .into_any_element()
@@ -18837,6 +19150,7 @@ impl BlueprintPanel {
             }
             let git_branch = if own { self.my_branch.clone() } else { self.member_branches.get(&person).cloned().unwrap_or_default() };
             let compared = if own { Some(self.own_track()) } else { self.peer_track.get(&person).copied() };
+            let commits = if own { self.my_commits } else { self.peer_commits.get(&person).copied() };
             let compare_key = format!("blueprint_track_compare_{person}");
             let focus_id = person.clone();
             let head = h_flex()
@@ -18853,7 +19167,7 @@ impl BlueprintPanel {
                 .when(here && !git_branch.is_empty() && git_branch != main_branch, |this| {
                     this.child(Label::new(git_branch.clone()).size(LabelSize::Small).color(Color::Muted))
                 })
-                .when_some(compared.filter(|_| here), |this, (ahead, behind)| this.child(compare(compare_key.clone(), ahead, behind)))
+                .when_some(compared.filter(|_| here), |this, (ahead, behind)| this.child(compare(compare_key.clone(), ahead, behind, commits)))
                 .when(self.ai_is_working(&person), |this| this.child(Icon::new(IconName::Sparkle).size(IconSize::XSmall).color(Color::Accent)))
                 .when(self.leads(&person), |this| this.child(Icon::new(IconName::Star).size(IconSize::XSmall).color(Color::Warning)))
                 .into_any_element();
@@ -20720,7 +21034,7 @@ impl BlueprintPanel {
                 .menu(move |window, cx| {
                     let weak_panel = weak_panel.clone();
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        menu = menu.header("Send my files");
+                        menu = menu.header("Send");
                         for mode in [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual] {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
@@ -20734,7 +21048,7 @@ impl BlueprintPanel {
                             );
                         }
                         menu = menu.toggleable_entry(
-                            "Let teammates' AIs see what unsent files define",
+                            "Outlines of unsent files",
                             share_outlines,
                             ui::IconPosition::Start,
                             None,
@@ -20746,7 +21060,7 @@ impl BlueprintPanel {
                             },
                         );
                         menu = menu.toggleable_entry(
-                            "Live typing in open files (experimental)",
+                            "Live typing",
                             live_typing,
                             ui::IconPosition::Start,
                             None,
@@ -20757,9 +21071,9 @@ impl BlueprintPanel {
                                 }
                             },
                         );
-                        menu = menu.separator().header("Teammates' files");
+                        menu = menu.separator().header("Receive");
                         for (mode, label) in [
-                            (AcceptMode::Automatic, "Add automatically"),
+                            (AcceptMode::Automatic, "Automatic"),
                             (AcceptMode::Review, "Review first"),
                         ] {
                             let weak_panel = weak_panel.clone();
@@ -20773,12 +21087,12 @@ impl BlueprintPanel {
                                 },
                             );
                         }
-                        menu = menu.separator().header("What teammates see of my AI's work");
+                        menu = menu.separator().header("My AI shows");
                         for (option, label) in [
                             (SharingLevel::Off, "Nothing"),
-                            (SharingLevel::Actions, "What it did"),
-                            (SharingLevel::Reasoning, "What it did and why"),
-                            (SharingLevel::Everything, "Everything, with results"),
+                            (SharingLevel::Actions, "Steps"),
+                            (SharingLevel::Reasoning, "Steps and why"),
+                            (SharingLevel::Everything, "Everything"),
                         ] {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
@@ -20792,7 +21106,7 @@ impl BlueprintPanel {
                             );
                         }
                         menu = menu.separator();
-                        menu = menu.toggleable_entry("Pause automatic sharing", paused, ui::IconPosition::Start, None, {
+                        menu = menu.toggleable_entry("Pause sharing", paused, ui::IconPosition::Start, None, {
                             let weak_panel = weak_panel.clone();
                             move |_, cx| {
                                 weak_panel.update(cx, |panel, cx| panel.toggle_sharing_paused(cx)).ok();
@@ -20801,9 +21115,9 @@ impl BlueprintPanel {
                         let weak_panel = weak_panel.clone();
                         menu.entry(
                             if private_count == 0 {
-                                "Private paths and more…".to_string()
+                                "Private paths".to_string()
                             } else {
-                                format!("Private paths ({private_count}) and more…")
+                                format!("Private paths · {private_count}")
                             },
                             None,
                             move |window, cx| {
@@ -21430,6 +21744,28 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": "Directory relative to project root; empty or . for the root"}}
             }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "web_search".into(),
+            "Searches the web and returns the top results: title, address and a line of text for each. Use it to find \
+             pages when you don't already know the address; then read a result with check_page. The query goes to a \
+             public search engine: never put secrets, private code or anything about this person in it."
+                .into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "What to search for, as you would type it into a search engine"}},
+                "required": ["query"]
+            }),
+            false,
+        ),
+        LanguageModelRequestTool::function(
+            "read_document".into(),
+            "Reads the text of a document: PDF, Word (.docx, .doc), PowerPoint (.pptx), Excel (.xlsx), RTF or plain text. \
+             Takes a path in the project, or a full path elsewhere on this computer (the user is asked first for those). \
+             A scanned PDF (pictures of pages) has no text to read."
+                .into(),
+            path_only("Path of the document, e.g. docs/spec.pdf or /Users/name/Documents/plan.docx"),
             false,
         ),
         LanguageModelRequestTool::function(
@@ -22484,6 +22820,27 @@ async fn execute_agent_tool(
                 ),
             }
         }
+        // The agent loop has already asked about a file outside the project.
+        "read_document" => {
+            let asked = string_arg("path");
+            let name = asked.rsplit('/').next().unwrap_or(asked).to_string();
+            let abs_path = if path_outside_project(asked, Some(root)) {
+                tidy_path(&expand_home(asked))
+            } else {
+                match resolve_project_path(root, asked) {
+                    Ok((abs_path, _)) => abs_path,
+                    Err(error) => return AgentToolResult::failure(format!("Error: {error}"), error.to_string()),
+                }
+            };
+            match document_text(&abs_path) {
+                Ok(text) if text.trim().is_empty() => AgentToolResult::failure(
+                    format!("No text could be read from {asked}. It may be a scan (pictures of pages)."),
+                    format!("nothing to read in {name}"),
+                ),
+                Ok(text) => AgentToolResult::success(truncate_for_model(text), format!("read {name}")),
+                Err(error) => AgentToolResult::failure(format!("Error reading {asked}: {error:#}"), format!("could not read {name}")),
+            }
+        }
         "list_files" => {
             let directory = string_arg("path");
             let (abs_path, display) = if directory.trim().is_empty() || directory.trim() == "." {
@@ -22881,10 +23238,295 @@ fn reads_outside_project(command: &str, root: Option<&std::path::Path>) -> bool 
                 return false;
             }
             // Text that only looks like a path (a search for "/api/") isn't
-            // one: it counts when it climbs out, could match anything, or
-            // is really there.
-            climbs || word.contains(['*', '?', '[']) || tidy.exists()
+            // one. It counts when it climbs out, could match anything, is in
+            // the home folder, or starts in a folder that is really there
+            // (the first piece of a path with spaces in it is all that shows
+            // here, so the file itself needn't exist under this name).
+            climbs
+                || word.starts_with('~')
+                || word.contains(['*', '?', '['])
+                || tidy.components().take(2).collect::<std::path::PathBuf>().exists()
         })
+}
+
+/// Commits `HEAD` has that `main` doesn't, and commits `main` has that
+/// `HEAD` doesn't: (ahead, behind). `None` when git can't say (no such
+/// branch here, not a repository).
+fn commits_against(root: &std::path::Path, main: &str) -> Option<(u32, u32)> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-list", "--left-right", "--count"])
+        .arg(format!("{main}...HEAD"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut numbers = text.split_whitespace().map(|number| number.parse::<u32>().ok());
+    let behind = numbers.next()??;
+    let ahead = numbers.next()??;
+    Some((ahead, behind))
+}
+
+/// A path with `~` put back as the home folder.
+fn expand_home(path: &str) -> std::path::PathBuf {
+    let path = path.trim();
+    match (path.strip_prefix('~'), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => std::path::PathBuf::from(home).join(rest.trim_start_matches('/')),
+        _ => std::path::PathBuf::from(path),
+    }
+}
+
+/// A path tidied without touching the disk: `a/../b` is `b`.
+fn tidy_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut tidy = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                tidy.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => tidy.push(part),
+        }
+    }
+    tidy
+}
+
+/// Whether one path (not a command) points outside the project.
+fn path_outside_project(path: &str, root: Option<&std::path::Path>) -> bool {
+    let path = path.trim();
+    let full = if path.starts_with('~') || path.starts_with('/') {
+        expand_home(path)
+    } else {
+        match root {
+            Some(root) => root.join(path),
+            None => return true,
+        }
+    };
+    !root.is_some_and(|root| tidy_path(&full).starts_with(root))
+}
+
+/// The search engine the AI's web search goes through. Its public results
+/// page needs no account or key.
+const SEARCH_SITE: &str = "https://duckduckgo.com/";
+const SEARCH_PAGE: &str = "https://html.duckduckgo.com/html/";
+const SEARCH_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+const SEARCH_RESULTS: usize = 8;
+
+struct SearchResult {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+/// The text between `start` and `end`, after the first `start`.
+fn text_between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let from = text.find(start)? + start.len();
+    let to = text[from..].find(end)? + from;
+    Some(&text[from..to])
+}
+
+fn html_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+/// The words of a piece of XML or HTML: tags dropped, paragraph and row
+/// ends kept as line breaks, cell breaks as tabs.
+fn xml_text(xml: &str) -> String {
+    let mut text = String::new();
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('>') else {
+            rest = "";
+            break;
+        };
+        let tag = &rest[open + 1..open + close];
+        let name = tag.trim_start_matches('/').split([' ', '/']).next().unwrap_or_default();
+        if tag.starts_with('/') && matches!(name, "w:p" | "a:p" | "p" | "si" | "row" | "text:p" | "div" | "tr") || matches!(name, "w:br" | "a:br" | "br") {
+            text.push('\n');
+        } else if matches!(name, "w:tab" | "a:tab") || tag.starts_with('/') && matches!(name, "td" | "th") {
+            text.push('\t');
+        }
+        rest = &rest[open + close + 1..];
+    }
+    text.push_str(rest);
+    html_entities(&text)
+}
+
+/// The results on a search results page, in the order shown.
+fn parse_search_results(html: &str, limit: usize) -> Vec<SearchResult> {
+    const LINK: &str = "class=\"result__a\"";
+    let mut results = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find(LINK) {
+        rest = &rest[at + LINK.len()..];
+        let block = &rest[..rest.find(LINK).unwrap_or(rest.len())];
+        let Some(href) = text_between(block, "href=\"", "\"") else {
+            continue;
+        };
+        let title = text_between(block, ">", "</a>").map(xml_text).unwrap_or_default();
+        let snippet = block
+            .find("class=\"result__snippet\"")
+            .and_then(|at| text_between(&block[at..], ">", "</a>"))
+            .map(xml_text)
+            .unwrap_or_default();
+        // Some results are wrapped in a redirect that carries the address.
+        let href = html_entities(href);
+        let href = if href.starts_with("//") { format!("https:{href}") } else { href };
+        let url = url::Url::parse(&href)
+            .ok()
+            .and_then(|parsed| parsed.query_pairs().find(|(key, _)| key == "uddg").map(|(_, address)| address.into_owned()))
+            .unwrap_or(href);
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Paid placements point back at the search engine: left out.
+        if !url.starts_with("http") || title.is_empty() || url.contains("duckduckgo.com/y.js") {
+            continue;
+        }
+        results.push(SearchResult { title, url, snippet: snippet.split_whitespace().collect::<Vec<_>>().join(" ") });
+        if results.len() >= limit {
+            break;
+        }
+    }
+    results
+}
+
+/// The AI's web search: asks the search engine and hands back the top
+/// results as text. The query never carries a secret.
+async fn web_search_results(cx: &gpui::AsyncApp, query: String) -> AgentToolResult {
+    let query = redact_secrets(query.trim());
+    if query.is_empty() {
+        return AgentToolResult::failure("Give a query to search for.".into(), "nothing to search for".into());
+    }
+    let asked = query.clone();
+    let page = Tokio::spawn_result(cx, async move {
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?;
+        let response = client
+            .get(SEARCH_PAGE)
+            .query(&[("q", query.as_str())])
+            .header(reqwest::header::USER_AGENT, SEARCH_USER_AGENT)
+            .send()
+            .await?;
+        anyhow::ensure!(response.status().is_success(), "the search engine answered {}", response.status());
+        anyhow::Ok(response.text().await?)
+    })
+    .await;
+    let short: String = asked.chars().take(60).collect();
+    match page {
+        Ok(html) => {
+            let results = parse_search_results(&html, SEARCH_RESULTS);
+            if results.is_empty() {
+                return AgentToolResult::failure(
+                    format!("The search for \"{asked}\" gave no results that could be read. Try other words, or open a page you know with check_page."),
+                    format!("no results for {short}"),
+                );
+            }
+            let mut text = format!("Web results for \"{asked}\":\n");
+            for (number, result) in results.iter().enumerate() {
+                text.push_str(&format!("\n{}. {}\n   {}\n   {}\n", number + 1, result.title, result.url, result.snippet));
+            }
+            text.push_str("\nRead a result with check_page before relying on it; these lines are only the search engine's summary.");
+            AgentToolResult::success(text, format!("searched the web: {short}"))
+        }
+        Err(error) => AgentToolResult::failure(format!("The web search failed: {error:#}"), "web search failed".into()),
+    }
+}
+
+/// What a program prints, when it ends well.
+fn run_for_text(program: &str, args: &[&std::ffi::OsStr]) -> anyhow::Result<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("{program} couldn't be run"))?;
+    anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim().to_string());
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The text of a document, whatever kind it is. Word, PDF and the like are
+/// read with what the computer already has: no file leaves it.
+fn document_text(path: &std::path::Path) -> anyhow::Result<String> {
+    anyhow::ensure!(path.is_file(), "there is no such file");
+    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let file = path.as_os_str();
+    let os = |text: &'static str| std::ffi::OsStr::new(text);
+    match extension.as_str() {
+        "pdf" if cfg!(target_os = "macos") => {
+            // The system's own PDF reader, through a one-line script.
+            const SCRIPT: &str = "ObjC.import('PDFKit'); function run(argv) { var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0])); if (doc.isNil()) { return ''; } var text = doc.string; return text.isNil() ? '' : text.js; }";
+            run_for_text("osascript", &[os("-l"), os("JavaScript"), os("-e"), os(SCRIPT), file])
+        }
+        "pdf" => run_for_text("pdftotext", &[os("-layout"), file, os("-")]).context("reading a PDF here needs the pdftotext tool (poppler)"),
+        "docx" | "doc" | "rtf" | "odt" | "webarchive" if cfg!(target_os = "macos") => {
+            run_for_text("textutil", &[os("-convert"), os("txt"), os("-stdout"), file])
+        }
+        "docx" => Ok(xml_text(&run_for_text("unzip", &[os("-p"), file, os("word/document.xml")])?)),
+        "pptx" => {
+            // One slide's text after another, in the order they are stored.
+            let slides = run_for_text("unzip", &[os("-p"), file, os("ppt/slides/slide*.xml")])?;
+            Ok(slides
+                .split("<?xml")
+                // What is left of each file's first line (`version="1.0"?>`) isn't text.
+                .map(|slide| xml_text(slide.split_once("?>").map_or(slide, |(_, rest)| rest)).trim().to_string())
+                .filter(|slide| !slide.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"))
+        }
+        "xlsx" => spreadsheet_text(file),
+        _ => Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned()),
+    }
+}
+
+/// A spreadsheet as lines of tab-separated cells, sheet by sheet.
+fn spreadsheet_text(file: &std::ffi::OsStr) -> anyhow::Result<String> {
+    let os = std::ffi::OsStr::new;
+    // Text cells point into one shared list of strings.
+    let shared: Vec<String> = run_for_text("unzip", &[os("-p"), file, os("xl/sharedStrings.xml")])
+        .unwrap_or_default()
+        .split("<si>")
+        .skip(1)
+        .map(|item| xml_text(item.split("</si>").next().unwrap_or(item)).trim().to_string())
+        .collect();
+    let mut text = String::new();
+    for sheet in 1..=30 {
+        let member = format!("xl/worksheets/sheet{sheet}.xml");
+        let Ok(xml) = run_for_text("unzip", &[os("-p"), file, os(&member)]) else {
+            break;
+        };
+        text.push_str(&format!("Sheet {sheet}\n"));
+        for row in xml.split("<row").skip(1) {
+            let row = row.split("</row>").next().unwrap_or(row);
+            let cells: Vec<String> = row
+                .split("<c ")
+                .skip(1)
+                .map(|cell| {
+                    let is_shared = cell.split('>').next().is_some_and(|attributes| attributes.contains("t=\"s\""));
+                    let value = text_between(cell, "<v>", "</v>").map(str::to_string).unwrap_or_else(|| xml_text(cell.split_once('>').map_or("", |(_, rest)| rest)));
+                    if is_shared {
+                        value.trim().parse::<usize>().ok().and_then(|index| shared.get(index).cloned()).unwrap_or_default()
+                    } else {
+                        html_entities(value.trim())
+                    }
+                })
+                .collect();
+            text.push_str(&cells.join("\t"));
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    anyhow::ensure!(!text.is_empty(), "no sheets were found in it");
+    Ok(text)
 }
 
 /// A command the AI may run without asking: every part of it only reads.
@@ -23788,7 +24430,58 @@ async fn create_and_join_session(
 /// rather than an invite (which is far longer and has a dot).
 fn looks_like_join_code(text: &str) -> bool {
     let code: String = text.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
-    code.len() == 10 && code.chars().all(|c| c.is_ascii_alphanumeric())
+    code.len() == 6 && code.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// What someone typed or pasted to join: a join code, an invite, an
+/// `i-ide://` link or the short web link, down to the code or invite in it.
+fn invite_from_text(text: &str) -> String {
+    let text = text.trim().trim_end_matches('/');
+    let text = text.strip_prefix(INVITE_LINK_PREFIX).unwrap_or(text);
+    match text.rsplit_once("/j/") {
+        Some((_, code)) => code.to_string(),
+        None => text.to_string(),
+    }
+}
+
+/// The link to send someone: a web page that opens the app on the session.
+/// Short, and it works anywhere a link can be clicked.
+fn short_invite_link(code: &str) -> String {
+    let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    format!("{}/j/{code}", blueprint_http_base_url().trim_end_matches('/'))
+}
+
+fn session_folder_key(session_id: &str) -> String {
+    format!("blueprint_session_folder:{session_id}")
+}
+
+fn folder_session_key(user_id: &str, folder: &std::path::Path) -> String {
+    format!("blueprint_folder_session:{user_id}:{}", folder.to_string_lossy())
+}
+
+/// A new, empty folder for a session's files, under "I Sessions" in the
+/// home folder and named after the session. A name already taken gets a
+/// number.
+fn new_session_folder(name: Option<&str>) -> Option<std::path::PathBuf> {
+    let clean: String = name
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { ' ' })
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean: String = clean.chars().take(40).collect();
+    let name = if clean.trim().is_empty() { "session".to_string() } else { clean.trim().to_string() };
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)?;
+    let base = home.join("I Sessions");
+    for number in 1..200 {
+        let folder = if number == 1 { base.join(&name) } else { base.join(format!("{name} {number}")) };
+        let free = !folder.exists() || std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none());
+        if free {
+            std::fs::create_dir_all(&folder).log_err()?;
+            return Some(folder);
+        }
+    }
+    None
 }
 
 async fn resolve_join_code(cx: &mut AsyncWindowContext, token: String, code: &str) -> anyhow::Result<String> {
@@ -23807,12 +24500,15 @@ async fn join_session_request(
     token: String,
     session_id: &str,
     invite_token: Option<&str>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<(bool, Option<String>)> {
     #[derive(Deserialize)]
     struct JoinResponse {
         ok: bool,
         #[serde(default)]
         pending: bool,
+        // The session's name, once this person is in.
+        #[serde(default)]
+        name: Option<String>,
     }
 
     let path = format!("/sessions/{session_id}/join");
@@ -23822,7 +24518,7 @@ async fn join_session_request(
     if !response.ok {
         anyhow::bail!("server reported the join request failed");
     }
-    Ok(response.pending)
+    Ok((response.pending, response.name))
 }
 
 async fn answer_join_request(
