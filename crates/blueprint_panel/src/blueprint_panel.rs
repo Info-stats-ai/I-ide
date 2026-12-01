@@ -1723,6 +1723,8 @@ enum BlueprintMessage {
     // of it, answered with `catch_up_files`.
     CatchUpFetch { files: Vec<CatchUpWant> },
     TaskUpdate { id: String, status: String },
+    // Gives a task to a teammate, or to nobody.
+    TaskAssign { id: String, assignee: Option<String> },
     // What this user's AI agent is doing; no status means it's idle.
     AgentActivity {
         status: Option<String>,
@@ -12525,6 +12527,10 @@ impl BlueprintPanel {
         );
     }
 
+    fn assign_task(&mut self, id: String, assignee: Option<String>, cx: &mut Context<Self>) {
+        self.send_wire_message(BlueprintMessage::TaskAssign { id, assignee }, cx);
+    }
+
     /// Hands one of your tasks to your agent, with the whole team picture
     /// in its prompt so it builds on (and doesn't collide with) everyone
     /// else's work.
@@ -14277,6 +14283,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::CatchUpRequest { .. })
             | Ok(BlueprintMessage::CatchUpFetch { .. })
             | Ok(BlueprintMessage::TaskUpdate { .. })
+            | Ok(BlueprintMessage::TaskAssign { .. })
             | Ok(BlueprintMessage::AgentActivity { .. })
             | Ok(BlueprintMessage::AgentStep { .. })
             | Ok(BlueprintMessage::AgentRun { .. })
@@ -17526,6 +17533,8 @@ impl BlueprintPanel {
                 this.child(Label::new(format!("{done} of {total} tasks done")).size(LabelSize::Small).color(Color::Muted))
             });
 
+        let people = self.team_people();
+        let weak_panel = cx.weak_entity();
         let task_row = |task: &TeamTask, can_update: bool| {
             let (icon, color, now, next, next_label) = match task.status.as_str() {
                 "done" => (IconName::Check, Color::Success, "Done", "todo", "reopen"),
@@ -17535,15 +17544,71 @@ impl BlueprintPanel {
             let id = task.id.clone();
             let row = Self::board_row(icon, color, task.title.clone(), task.status == "done")
                 .id(SharedString::from(format!("blueprint_board_task_{}", task.id)));
-            if can_update {
+            let row = if can_update {
                 row.cursor_pointer()
                     .hover(|style| style.bg(colors.ghost_element_hover))
                     .tooltip(Tooltip::text(format!("{now} · click to {next_label}")))
                     .on_click(cx.listener(move |panel, _, _, cx| panel.set_task_status(id.clone(), next, cx)))
-                    .into_any_element()
             } else {
-                row.tooltip(Tooltip::text(now)).into_any_element()
+                row.tooltip(Tooltip::text(now))
+            };
+            // Who it can go to: anyone, for whoever leads or owns it; a
+            // task nobody has can be picked up by this person.
+            let is_mine = task.assignee.as_deref().is_some_and(|assignee| self.is_own_sender(assignee));
+            let mut choices: Vec<(String, Option<String>)> = Vec::new();
+            if may_lead || is_mine {
+                for person in &people {
+                    if !task.assignee.as_deref().is_some_and(|assignee| self.same_person(assignee, person)) {
+                        choices.push((if self.is_own_sender(person) { "Me".to_string() } else { self.display_name(person) }, Some(person.clone())));
+                    }
+                }
+                if task.assignee.is_some() {
+                    choices.push((if is_mine { "Give it up".to_string() } else { "Unassign".to_string() }, None));
+                }
+            } else if task.assignee.is_none() {
+                choices.push(("Me".to_string(), Some(people[0].clone())));
             }
+            if choices.is_empty() {
+                return row.into_any_element();
+            }
+            let weak_panel = weak_panel.clone();
+            let task_id = task.id.clone();
+            h_flex()
+                .gap_0p5()
+                .child(div().flex_1().min_w(gpui::px(0.)).child(row))
+                .child(
+                    PopoverMenu::new(SharedString::from(format!("blueprint_board_assign_{}", task.id)))
+                        .trigger_with_tooltip(
+                            IconButton::new(SharedString::from(format!("blueprint_board_assign_trigger_{}", task.id)), IconName::Person)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted),
+                            Tooltip::text("Give this task to someone else"),
+                        )
+                        .anchor(gpui::Anchor::TopRight)
+                        .menu(move |window, cx| {
+                            let weak_panel = weak_panel.clone();
+                            let task_id = task_id.clone();
+                            let choices = choices.clone();
+                            Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+                                for (label, assignee) in choices {
+                                    let weak_panel = weak_panel.clone();
+                                    let task_id = task_id.clone();
+                                    let text = match (&assignee, label.as_str()) {
+                                        (Some(_), "Me") => "Take it".to_string(),
+                                        (Some(_), _) => format!("Give to {label}"),
+                                        (None, _) => label.clone(),
+                                    };
+                                    menu = menu.entry(text, None, move |_window, cx| {
+                                        weak_panel
+                                            .update(cx, |panel, cx| panel.assign_task(task_id.clone(), assignee.clone(), cx))
+                                            .ok();
+                                    });
+                                }
+                                menu
+                            }))
+                        }),
+                )
+                .into_any_element()
         };
         let file_row = |key: String, icon: IconName, color: Color, path: &str, note: &str| {
             let name = path.rsplit('/').next().unwrap_or(path);
@@ -21397,7 +21462,14 @@ fn indices_waiting_for_review(conversation: &[ConversationEntry]) -> Vec<usize> 
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| match entry {
-            ConversationEntry::FileSync { review: true, applied: false, .. } => Some(index),
+            // Only the newest card about a file counts: an older one holds
+            // a version the team has since replaced.
+            ConversationEntry::FileSync { review: true, applied: false, path, .. } => {
+                let newer = conversation[index + 1..]
+                    .iter()
+                    .any(|later| matches!(later, ConversationEntry::FileSync { path: other, .. } if other == path));
+                (!newer).then_some(index)
+            }
             _ => None,
         })
         .collect()
