@@ -408,7 +408,16 @@ fn command_look(command: &str) -> String {
 /// folded into one line ("Read coupons.py, money.py").
 fn step_lines(steps: &[&AgentStep]) -> Vec<(IconName, String, Option<String>)> {
     let mut lines: Vec<(IconName, String, Option<String>)> = Vec::new();
-    for step in steps {
+    let last = steps.len().saturating_sub(1);
+    for (index, step) in steps.iter().enumerate() {
+        // Only what it did, and its last word: a tool's raw output, the plan
+        // (the title already says it) and thinking aloud are left out.
+        match step.kind.as_str() {
+            "action" => {}
+            "result" if index == last => {}
+            _ if step.agent == TERMINAL_AGENT => {}
+            _ => continue,
+        }
         let (icon, text) = step_look(step);
         if text.is_empty() {
             continue;
@@ -1294,6 +1303,13 @@ fn open_ai_settings(window: &mut Window, cx: &mut App) {
 
 /// The home screen is where a person picks Solo or I-mode, so a window with
 /// no project keeps this panel closed until they do.
+/// Every window's I-mode panel, so a new window can tell that another one
+/// already holds the session and leave it there.
+#[derive(Default)]
+struct OpenPanels(Vec<WeakEntity<BlueprintPanel>>);
+
+impl gpui::Global for OpenPanels {}
+
 fn window_has_project(workspace: &Workspace, cx: &App) -> bool {
     workspace.project().read(cx).visible_worktrees(cx).next().is_some()
 }
@@ -3552,6 +3568,10 @@ impl BlueprintPanel {
             // The saved sign-in is always picked up (the home screen shows
             // it); the last session is only rejoined in I-mode.
             let rejoin = CollabModeSetting::is_multi_user(cx);
+            let this_panel = cx.weak_entity();
+            let open_panels = cx.default_global::<OpenPanels>();
+            open_panels.0.retain(|panel| panel.upgrade().is_some());
+            open_panels.0.push(this_panel);
             panel.restore_previous_session(rejoin, window, cx);
             // The model picker only lists providers that have authenticated,
             // which otherwise only happens once the Agent panel initializes —
@@ -3887,9 +3907,11 @@ impl BlueprintPanel {
         };
         let (added, removed) = match tool {
             "create_file" => (input["content"].as_str().unwrap_or_default().lines().count(), 0),
-            _ => (
-                input["new_str"].as_str().unwrap_or_default().lines().count(),
-                input["old_str"].as_str().unwrap_or_default().lines().count(),
+            // Only the lines that really differ: an edit that repeats two
+            // lines of context to add one is +1, not +3 −2.
+            _ => line_change_counts(
+                input["old_str"].as_str().unwrap_or_default(),
+                input["new_str"].as_str().unwrap_or_default(),
             ),
         };
         let (created, body) = match tool {
@@ -3900,10 +3922,17 @@ impl BlueprintPanel {
             "edit_file" => {
                 let old = input["old_str"].as_str().unwrap_or_default();
                 let new = input["new_str"].as_str().unwrap_or_default();
-                let lines: Vec<String> = old
-                    .lines()
-                    .map(|line| format!("- {line}"))
-                    .chain(new.lines().map(|line| format!("+ {line}")))
+                // The same real diff as the counts: unchanged lines as context.
+                let lines: Vec<String> = similar::TextDiff::from_lines(old, new)
+                    .iter_all_changes()
+                    .map(|change| {
+                        let sign = match change.tag() {
+                            similar::ChangeTag::Insert => "+",
+                            similar::ChangeTag::Delete => "-",
+                            similar::ChangeTag::Equal => " ",
+                        };
+                        format!("{sign} {}", change.value().trim_end_matches('\n'))
+                    })
                     .collect();
                 (false, format!("```diff\n{}\n```", clip(lines)))
             }
@@ -4371,7 +4400,7 @@ impl BlueprintPanel {
                 Kind::Waiting => {
                     let number = thread.number;
                     self.partner_waiting = Some((number, activity.text.clone()));
-                    self.partner_last = Some((format!("thread {number} needs your approval: {}", activity.text), std::time::Instant::now()));
+                    self.partner_last = Some((format!("needs your OK: {}", activity.text), std::time::Instant::now()));
                 }
                 Kind::Task => {
                     // A new task while the last turn is still open means that
@@ -4385,7 +4414,7 @@ impl BlueprintPanel {
                     if let Some(thread) = self.partner_threads.get_mut(&activity.thread) {
                         thread.run_id = Some(run_id);
                     }
-                    self.partner_last = Some((format!("thread {next}: {}", activity.text, next = self.partner_threads[&activity.thread].number), std::time::Instant::now()));
+                    self.partner_last = Some((run_title(&activity.text), std::time::Instant::now()));
                 }
                 Kind::Action => {
                     let (_, path) = split_partner_action(&activity.text);
@@ -4395,13 +4424,24 @@ impl BlueprintPanel {
                     {
                         thread.files.push(path.clone());
                     }
-                    self.partner_last = Some((format!("thread {}: {}", thread.number, activity.text), std::time::Instant::now()));
+                    self.partner_last = Some((
+                        step_look(&AgentStep {
+                            user_id: String::new(),
+                            agent: agent.clone(),
+                            kind: "action".to_string(),
+                            text: activity.text.clone(),
+                            path: path.clone(),
+                            run_id: None,
+                            seq: 0,
+                        })
+                        .1,
+                        std::time::Instant::now(),
+                    ));
                     self.share_agent_step(&agent, run_id.as_deref(), StepKind::Action, &activity.text, path, cx);
                 }
                 Kind::Done | Kind::Failed | Kind::Stopped => {
                     let run_id = thread.run_id.take();
                     let files = std::mem::take(&mut thread.files);
-                    let number = thread.number;
                     let (status, summary) = match activity.kind {
                         Kind::Done => (RUN_DONE, Some(activity.text.clone())),
                         Kind::Failed => (RUN_FAILED, Some(activity.text.clone())),
@@ -4413,7 +4453,7 @@ impl BlueprintPanel {
                         }
                         self.finish_agent_run(&run_id, status, files, summary, activity.tokens, cx);
                     }
-                    self.partner_last = Some((format!("thread {number}: {}", run_status_look(status).2.to_lowercase()), std::time::Instant::now()));
+                    self.partner_last = Some((run_status_look(status).2.to_lowercase(), std::time::Instant::now()));
                 }
             }
         }
@@ -5897,7 +5937,32 @@ impl BlueprintPanel {
                 } else if let Some(session_id) = last_session
                     && panel.connection == ConnectionState::Disconnected
                 {
-                    panel.join_session_by_id(session_id, window, cx);
+                    // A session lives in one window. A window with no project
+                    // (the home screen, a blank new window) has nothing to
+                    // share, so it never rejoins by itself. And a second
+                    // window never takes the session from the window that
+                    // has it: it offers "Use it here" instead.
+                    let has_project = panel
+                        .workspace
+                        .read_with(cx, |workspace, cx| window_has_project(workspace, cx))
+                        .unwrap_or(false);
+                    if !has_project {
+                        return;
+                    }
+                    let this_panel = cx.entity_id();
+                    let others: Vec<Entity<BlueprintPanel>> = cx
+                        .try_global::<OpenPanels>()
+                        .map(|panels| panels.0.iter().filter_map(|panel| panel.upgrade()).collect())
+                        .unwrap_or_default();
+                    let held_elsewhere = others
+                        .iter()
+                        .any(|other| other.entity_id() != this_panel && other.read(cx).connection != ConnectionState::Disconnected);
+                    if held_elsewhere {
+                        panel.moved_session = Some(session_id);
+                        cx.notify();
+                    } else {
+                        panel.join_session_by_id(session_id, window, cx);
+                    }
                 }
             })?;
             anyhow::Ok(())
@@ -11528,7 +11593,7 @@ impl BlueprintPanel {
                         .child(Indicator::dot().color(Color::Custom(self.person_color(&version.user_id, cx))))
                         .child(
                             div().flex_1().min_w(gpui::px(0.)).child(
-                                Label::new(if index == 0 { format!("{file} · {who} · {when} · now") } else { format!("{file} · {who} · {when}") })
+                                Label::new(if index == 0 { format!("{file} · {who} · {when} · latest") } else { format!("{file} · {who} · {when}") })
                                     .size(LabelSize::XSmall)
                                     .truncate(),
                             ),
@@ -12452,7 +12517,7 @@ impl BlueprintPanel {
         );
         self.report_agent_activity(Some("working".to_string()), Some(task_title.clone()), cx);
         self.push_system_message(
-            format!("Handed “{task_title}” to your Agent panel (left). Its edits will show here for syncing.").into(),
+            format!("Your AI started “{task_title}” in the left panel. Its changes show here.").into(),
             cx,
         );
         window.dispatch_action(
@@ -13938,7 +14003,7 @@ impl BlueprintPanel {
                     owner,
                 } => {
                     let display_text = format!(
-                        "{} just edited {path}, which the reference assigns to {}.",
+                        "{} just changed {path}, which the plan gives to {}.",
                         self.display_name(&editor),
                         self.display_name(&owner),
                     );
@@ -14318,6 +14383,10 @@ impl BlueprintPanel {
                 };
                 status_line(IconName::Person, Color::Muted, text.into())
             }
+            ConversationEntry::Tool { summary, is_error } if !*is_error && summary.to_lowercase().starts_with("edited ") => {
+                // The "Changed money.py +3 −2" row right after says it better.
+                div().id(id.clone()).into_any_element()
+            }
             ConversationEntry::Tool { summary, is_error } => {
                 let (icon, color) = if *is_error {
                     (IconName::XCircle, Color::Error)
@@ -14453,8 +14522,16 @@ impl BlueprintPanel {
                     .take_while(|&next| same_batch(self.conversation.get(next)))
                     .count();
                 let verb = if *created && !is_own { "created" } else { "synced" };
-                let headline = if batch_size > 1 && *applied {
-                    format!("{author} synced {batch_size} files")
+                let mut batch_paths: Vec<&String> = vec![path];
+                for next in index + 1..index + batch_size {
+                    if let Some(ConversationEntry::FileSync { path: other, .. }) = self.conversation.get(next)
+                        && !batch_paths.contains(&other)
+                    {
+                        batch_paths.push(other);
+                    }
+                }
+                let headline = if batch_paths.len() > 1 && *applied {
+                    format!("{author} synced {} files", batch_paths.len())
                 } else {
                     format!("{author} {verb} {path}")
                 };
@@ -15270,12 +15347,12 @@ impl BlueprintPanel {
                     .gap_1()
                     .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Warning))
                     .child(
-                        Label::new(format!("Agent panel thread {number} needs your approval: {}", truncate_for_prompt(what, 80)))
+                        Label::new(format!("Your AI (left panel) needs your OK: {}", truncate_for_prompt(what, 80)))
                             .size(LabelSize::XSmall)
                             .color(Color::Warning)
                             .truncate(),
                     )
-                    .tooltip(Tooltip::text("Open the Agent panel to allow or deny it"))
+                    .tooltip(Tooltip::text(format!("Open the AI panel on the left (chat {number}) to allow or deny it")))
                     .into_any_element(),
             );
         }
@@ -15293,9 +15370,9 @@ impl BlueprintPanel {
                 .pt_1()
                 .gap_1()
                 .child(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall).color(Color::Accent))
-                .child(Label::new("Agent panel:").size(LabelSize::XSmall).color(Color::Muted))
+                .child(Label::new("Your AI (left):").size(LabelSize::XSmall).color(Color::Muted))
                 .child(Label::new(truncate_for_prompt(text, 90)).size(LabelSize::XSmall).truncate())
-                .tooltip(Tooltip::text("Your AI in the Agent panel. Your AI here knows what it's doing (Work together)."))
+                .tooltip(Tooltip::text("Your AI in the left panel. Your AI here knows what it's doing (Work together)."))
                 .into_any_element(),
         )
     }
@@ -17173,8 +17250,13 @@ impl BlueprintPanel {
                 } else {
                     (IconName::File, Color::Muted)
                 };
-                let file = path.map(|path| path.rsplit('/').next().unwrap_or(path).to_string()).unwrap_or_default();
-                let label = format!("{} · {file}", self.display_name(peer));
+                let file = path.map(|path| path.rsplit('/').next().unwrap_or(path).to_string());
+                let name = self.display_name(peer);
+                let label = match (&file, agent.is_some()) {
+                    (Some(file), _) => format!("{name} · {file}"),
+                    (None, true) => format!("{name}'s AI is working"),
+                    (None, false) => name,
+                };
                 Some(match path {
                     Some(path) => self.file_branch(icon, color, path, label, cx),
                     None => feed_branch(icon, color, label, cx).into_any_element(),
@@ -18536,7 +18618,7 @@ impl BlueprintPanel {
                 .border_color(cx.theme().colors().border_variant)
                 .child(Label::new("Open in your other window"))
                 .child(
-                    Label::new("You can be in a session from one window at a time. It moved to the window where you opened it last.")
+                    Label::new("Your session is open in your other window. A session lives in one window at a time.")
                         .color(Color::Muted)
                         .size(LabelSize::Small),
                 )
@@ -22262,6 +22344,16 @@ impl Render for TeamActivityPanel {
             .key_context("TeamActivityPanel")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|panel, _: &CopyActivity, _window, cx| panel.copy_selected(cx)))
+            // Enter in a note box here (send back, flag) sends it, as in the chat panel.
+            .on_action(cx.listener(|panel, _: &Confirm, window, cx| {
+                panel.blueprint.update(cx, |blueprint, cx| {
+                    if blueprint.send_back_editor.focus_handle(cx).is_focused(window) {
+                        blueprint.finish_sending_back(window, cx);
+                    } else if blueprint.flag_editor.focus_handle(cx).is_focused(window) {
+                        blueprint.finish_flagging(window, cx);
+                    }
+                });
+            }))
             // Edit > Copy in the menu bar copies the selected row too.
             .on_action(cx.listener(|panel, _: &editor::actions::Copy, _window, cx| {
                 panel.copy_selected(cx)
