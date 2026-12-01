@@ -5155,7 +5155,7 @@ impl BlueprintPanel {
         action_log::team_context::set_live_brief_provider(cx, move |cx, thread| {
             let panel = weak_panel.upgrade()?;
             let panel = panel.read(cx);
-            panel.live_brief(AGENT_PANEL_AGENT, thread, true)
+            panel.live_brief(AGENT_PANEL_AGENT, thread, None, true)
         });
         // The Agent panel's activity arrives the moment it's recorded.
         let weak_panel = cx.entity().downgrade();
@@ -5266,13 +5266,19 @@ impl BlueprintPanel {
     /// empty when there's nobody around (solo and working separately).
     /// `mark_seen`: the AI is about to get this note, so what's in it is no
     /// longer new to that AI next time. Previews pass `false`.
-    fn live_brief(&self, asking_agent: &str, asking_thread: Option<&str>, mark_seen: bool) -> Option<String> {
+    /// `asking_run`: the run this note is for, when it's this panel's own AI
+    /// working in one chat. Its AI in the person's other chats is then part
+    /// of the news, so parallel chats know of each other step by step.
+    fn live_brief(&self, asking_agent: &str, asking_thread: Option<&str>, asking_run: Option<&str>, mark_seen: bool) -> Option<String> {
         // An Agent panel thread's own runs and steps carry its thread's name.
         let asking_thread_agent = asking_thread
             .and_then(|thread| self.partner_threads.get(thread))
             .map(|thread| format!("{AGENT_PANEL_AGENT} · thread {}", thread.number));
         let is_asker = |agent: &str| agent == asking_agent || asking_thread_agent.as_deref() == Some(agent);
-        let last_seen = self.brief_seen.borrow().get(asking_agent).copied().unwrap_or(0);
+        // What's new is counted per run, so one chat reading the news
+        // doesn't make it old for another.
+        let seen_key = asking_run.unwrap_or(asking_agent);
+        let last_seen = self.brief_seen.borrow().get(seen_key).copied().unwrap_or(0);
         let new_mark = |seq: u64| if seq > last_seen { "NEW " } else { "" };
         let mut sections: Vec<String> = Vec::new();
         // The team's side of the update only while in a team session: Solo
@@ -5350,6 +5356,38 @@ impl BlueprintPanel {
                 Source::Agent,
                 format!("Your user's other AI:\n{}", running.into_iter().chain(own).collect::<Vec<_>>().join("\n")),
             ));
+        }
+        // This same AI in the person's other chats: another run, working in
+        // the same project at the same time.
+        if let Some(asking_run) = asking_run.filter(|_| self.brief_on("other_ai")) {
+            let elsewhere = |run_id: Option<&str>, agent: &str| agent == asking_agent && run_id.is_some_and(|run_id| run_id != asking_run);
+            let running: Vec<String> = self
+                .agent_runs
+                .iter()
+                .filter(|run| run.user_id == LOCAL_SENDER_ID && !run.is_finished() && elsewhere(Some(&run.run_id), &run.agent))
+                .map(|run| format!("- working on: {}", truncate_for_prompt(&run.goal, 160)))
+                .collect();
+            let steps: Vec<String> = self
+                .own_agent_steps
+                .iter()
+                .rev()
+                .filter(|step| elsewhere(step.run_id.as_deref(), &step.agent) && !self.step_is_flagged(step))
+                .take(6)
+                .map(|step| {
+                    let room = if step.kind == StepKind::Result.key() { 400 } else { 140 };
+                    let file = step.path.as_deref().map(|path| format!(" ({path})")).unwrap_or_default();
+                    format!("- {}[{}]{file}: {}", new_mark(step.seq), step.kind, truncate_for_prompt(&step.text, room))
+                })
+                .collect();
+            if !running.is_empty() || !steps.is_empty() {
+                sections.push(sourced(
+                    Source::Agent,
+                    format!(
+                        "You, in your user's other chats (other tasks, same project, right now; build on that work and don't undo it):\n{}",
+                        running.into_iter().chain(steps).collect::<Vec<_>>().join("\n")
+                    ),
+                ));
+            }
         }
         if self.connection == ConnectionState::Connected {
             // What people just said: decisions usually live here.
@@ -5505,7 +5543,7 @@ impl BlueprintPanel {
             return None;
         }
         if mark_seen {
-            self.brief_seen.borrow_mut().insert(asking_agent.to_string(), self.step_seq);
+            self.brief_seen.borrow_mut().insert(seen_key.to_string(), self.step_seq);
         }
         let mut brief = if sections.is_empty() {
             String::new()
@@ -8651,7 +8689,7 @@ impl BlueprintPanel {
                     // last update, so each request only adds to the one
                     // before and the provider's prompt cache covers the rest.
                     if turn > 0
-                        && let Some(brief) = this.update(cx, |panel, _| panel.live_brief(I_MODE_AGENT, None, true))?
+                        && let Some(brief) = this.update(cx, |panel, _| panel.live_brief(I_MODE_AGENT, None, run_id.as_deref(), true))?
                     {
                         messages.push(LanguageModelRequestMessage {
                             role: Role::User,
@@ -16917,8 +16955,8 @@ impl BlueprintPanel {
                         })),
                     )
                     .when(self.show_brief_preview, |this| {
-                        this.child(preview("Agent panel AI", self.live_brief(AGENT_PANEL_AGENT, None, false)))
-                            .child(preview("My AI (here)", self.live_brief(I_MODE_AGENT, None, false)))
+                        this.child(preview("Agent panel AI", self.live_brief(AGENT_PANEL_AGENT, None, None, false)))
+                            .child(preview("My AI (here)", self.live_brief(I_MODE_AGENT, None, None, false)))
                     }),
             )
     }
@@ -26487,7 +26525,7 @@ mod tests {
         panel.update(cx, |panel, _| {
             panel.decisions = vec![DecisionRecord { id: 1, text: "Returns within 30 days".into(), pinned_by: "u-alice".into() }];
         });
-        let brief = panel.read_with(cx, |panel, _| panel.live_brief(AGENT_PANEL_AGENT, None, false));
+        let brief = panel.read_with(cx, |panel, _| panel.live_brief(AGENT_PANEL_AGENT, None, None, false));
         assert!(
             brief.as_deref().is_none_or(|brief| !brief.contains("Returns within 30 days")),
             "a decision left over from a session isn't sent in Solo: {brief:?}"
@@ -26512,7 +26550,7 @@ mod tests {
         });
         panel.update(cx, |panel, cx| panel.take_in_partner_activity(cx));
         let brief_for = |thread: &str, cx: &mut gpui::VisualTestContext| {
-            panel.read_with(cx, |panel, _| panel.live_brief(AGENT_PANEL_AGENT, Some(thread), false)).unwrap_or_default()
+            panel.read_with(cx, |panel, _| panel.live_brief(AGENT_PANEL_AGENT, Some(thread), None, false)).unwrap_or_default()
         };
         let a = brief_for("thread-a", cx);
         assert!(!a.contains("Append a line to README.md"), "thread A isn't shown its own task: {a}");
@@ -26532,7 +26570,7 @@ mod tests {
             panel.connection = ConnectionState::Connected;
             panel.push_chat_entry("u-carol".into(), "What does shipping cost right now?".into(), cx);
         });
-        let brief = panel.read_with(cx, |panel, _| panel.live_brief(I_MODE_AGENT, None, false)).expect("a brief in a session");
+        let brief = panel.read_with(cx, |panel, _| panel.live_brief(I_MODE_AGENT, None, None, false)).expect("a brief in a session");
         let chat = brief
             .split("\n\n")
             .find(|section| section.contains("What does shipping cost right now?"))
