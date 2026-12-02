@@ -89,6 +89,8 @@ pub struct TerminalPanel {
     deferred_tasks: HashMap<TaskId, Task<()>>,
     assistant_enabled: bool,
     active: bool,
+    /// The panel has just been opened and is starting its first terminal.
+    opening_first_terminal: bool,
 }
 
 impl TerminalPanel {
@@ -109,6 +111,7 @@ impl TerminalPanel {
             deferred_tasks: HashMap::default(),
             assistant_enabled: false,
             active: false,
+            opening_first_terminal: false,
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
@@ -997,6 +1000,11 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
         let workspace = self.workspace.clone();
+        // The panel was just opened and this is its first terminal: if the
+        // person has clicked somewhere else by the time the shell is up,
+        // their typing stays where they put it.
+        let opened_with_panel = std::mem::take(&mut self.opening_first_terminal);
+        let panel_focus = self.focus_handle.clone();
         self.spawn_pending_terminal(window, cx, async move |terminal_panel, cx| {
             if workspace.update(cx, |workspace, cx| !is_enabled_in_workspace(workspace, cx))? {
                 anyhow::bail!("terminal not yet supported for collaborative projects");
@@ -1027,8 +1035,12 @@ impl TerminalPanel {
                         )
                     }));
 
+                    let in_panel = panel_focus.contains_focused(window, cx)
+                        || pane.focus_handle(cx).contains_focused(window, cx);
+                    let moved_on = opened_with_panel && !in_panel && window.focused(cx).is_some();
                     let take_focus = reveal_strategy == RevealStrategy::Always
-                        && !workspace.has_active_modal(window, cx);
+                        && !workspace.has_active_modal(window, cx)
+                        && !moved_on;
                     match reveal_strategy {
                         RevealStrategy::Always if take_focus => {
                             workspace.focus_panel::<Self>(window, cx);
@@ -1816,6 +1828,7 @@ impl Panel for TerminalPanel {
                 return;
             };
 
+            this.opening_first_terminal = true;
             this.add_terminal_shell(false, kind, RevealStrategy::Always, window, cx)
                 .detach_and_log_err(cx)
         })

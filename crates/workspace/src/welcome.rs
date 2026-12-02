@@ -86,6 +86,16 @@ pub fn set_i_account(name: Option<SharedString>, cx: &mut App) {
 
 const WORK_WITH_TEAM_KEY: &str = "welcome_work_with_team";
 
+/// The mode saved in the settings (Solo or with the team), if one ever was.
+#[derive(Copy, Clone, settings::RegisterSetting)]
+struct SavedWorkMode(Option<settings::CollabMode>);
+
+impl settings::Settings for SavedWorkMode {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self(content.collab_mode)
+    }
+}
+
 /// What the home screen said about the project that just opened, if it said
 /// anything recently. Reading it uses the request up.
 pub fn take_how_to_work_request(cx: &mut App) -> Option<HowToWork> {
@@ -195,11 +205,17 @@ impl WelcomePage {
         })
         .detach();
 
-        let with_team = db::kvp::KeyValueStore::global(cx)
-            .read_kvp(WORK_WITH_TEAM_KEY)
-            .log_err()
-            .flatten()
-            .is_some_and(|value| value == "true");
+        // Starts on the mode the app is in, so opening a recent project
+        // never switches it by accident. Before a mode was ever saved, the
+        // last choice made here is used.
+        let with_team = match SavedWorkMode::get_global(cx).0 {
+            Some(mode) => matches!(mode, settings::CollabMode::Multi),
+            None => db::kvp::KeyValueStore::global(cx)
+                .read_kvp(WORK_WITH_TEAM_KEY)
+                .log_err()
+                .flatten()
+                .is_some_and(|value| value == "true"),
+        };
         let account_watch = cx.observe_global::<IAccount>(|_, cx| cx.notify());
 
         WelcomePage {

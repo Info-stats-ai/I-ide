@@ -409,7 +409,15 @@ pub fn init(cx: &mut App) {
             cx,
             |workspace, window, cx| {
                 cx.activate(true);
-                Editor::new_file(workspace, &Default::default(), window, cx)
+                // This is the handler that runs when no window is open. It
+                // follows the same choice as a new window opened from another
+                // one, so the home screen shows instead of an empty file
+                // sitting on top of it.
+                if workspace::WorkspaceSettings::get_global(cx).on_new_window
+                    != settings::OnNewWindow::Launchpad
+                {
+                    Editor::new_file(workspace, &Default::default(), window, cx)
+                }
             },
         )
         .detach_and_log_err(cx);

@@ -3504,6 +3504,8 @@ pub struct BlueprintPanel {
     claim_replies: HashMap<u64, (futures::channel::oneshot::Sender<file_claims::ClaimAnswer>, String, Vec<String>, file_claims::LocalAgent)>,
     next_claim_request: u64,
     session_form: Option<SessionForm>,
+    /// The New session form on screen was opened by the app, not asked for.
+    session_form_offered: bool,
     session_menu_handle: PopoverMenuHandle<ContextMenu>,
     reconnect_attempts: u32,
     // The session this window left because the person opened it somewhere
@@ -4035,6 +4037,7 @@ impl BlueprintPanel {
                 brief_sections_off: HashSet::new(),
                 partner_last: None,
                 session_form: None,
+                session_form_offered: false,
                 session_menu_handle: PopoverMenuHandle::default(),
                 reconnect_attempts: 0,
                 moved_session: None,
@@ -4250,13 +4253,39 @@ impl BlueprintPanel {
         }
         if i_mode {
             self.show_panel(window, cx);
-            if self.connection == ConnectionState::Disconnected && self.session_form.is_none() {
+            // No form when a session is already on its way back: the
+            // folder's own session, a link, or a join under way.
+            if self.connection == ConnectionState::Disconnected && self.session_form.is_none() && !self.session_coming_back(cx) {
                 self.session_form = Some(SessionForm::Create);
+                self.session_form_offered = true;
             }
         } else {
             self.hide_panel(window, cx);
         }
         cx.notify();
+    }
+
+    /// Whether this window is on its way into a session without being
+    /// asked: a join under way, or the session this folder was in last time.
+    fn session_coming_back(&self, cx: &App) -> bool {
+        self.joining.is_some()
+            || self.session_task.is_some()
+            || self.pending_invite.is_some()
+            || self.session_of_this_folder(cx).is_some()
+    }
+
+    /// The app offered the New session form because there was no session.
+    /// Once one is there after all, that form goes away. A form the person
+    /// asked for, or has started filling in, stays.
+    fn close_offered_session_form(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.session_form_offered)
+            && self.session_form == Some(SessionForm::Create)
+            && self.session_name_editor.read(cx).text(cx).trim().is_empty()
+            && self.session_goal_editor.read(cx).text(cx).trim().is_empty()
+        {
+            self.session_form = None;
+            cx.notify();
+        }
     }
 
     fn push_conversation(&mut self, entry: ConversationEntry, cx: &mut Context<Self>) {
@@ -7124,8 +7153,10 @@ impl BlueprintPanel {
         task.detach_and_log_err(cx);
     }
 
-    /// Notes which files of this person's own finished runs are gone again,
-    /// so the run stops listing them.
+    /// Notes which files of finished runs are gone again, so a run stops
+    /// listing them: this person's own once they're off the disk (rejected,
+    /// undone), a teammate's once the team has removed them too. A
+    /// teammate's file that simply hasn't been taken yet stays listed.
     fn refresh_gone_run_files(&mut self, cx: &mut Context<Self>) {
         let Some((_, root)) = self.project_root(cx) else {
             return;
@@ -7133,10 +7164,15 @@ impl BlueprintPanel {
         let gone: HashSet<String> = self
             .agent_runs
             .iter()
-            .filter(|run| run.user_id == LOCAL_SENDER_ID && run.status != RUN_RUNNING)
-            .flat_map(|run| run.files.iter())
-            .filter(|file| !root.join(file.as_str()).exists())
-            .cloned()
+            .filter(|run| run.status != RUN_RUNNING)
+            .flat_map(|run| {
+                let own = run.user_id == LOCAL_SENDER_ID;
+                run.files.iter().map(move |file| (own, file))
+            })
+            .filter(|(own, file)| {
+                !root.join(file.as_str()).exists() && (*own || !self.team_versions.contains_key(file.as_str()))
+            })
+            .map(|(_, file)| file.clone())
             .collect();
         if gone != self.gone_run_files {
             self.gone_run_files = gone;
@@ -9807,6 +9843,8 @@ impl BlueprintPanel {
     fn team_removed_file(&mut self, path: String, by: String, cx: &mut Context<Self>) {
         let team_version = self.team_versions.remove(&path);
         // It's no longer one of the team's files, for anyone's lists.
+        // Nobody is "on" a file that is gone, either.
+        self.presence.retain(|_, on| on != &path);
         self.team_changes.retain(|change| change.path != path);
         self.session_changes.retain(|change| change.path != path);
         self.tracked_files.remove(&path);
@@ -9833,6 +9871,7 @@ impl BlueprintPanel {
         cx.spawn(async move |this, cx| {
             fs.remove_file(&target, fs::RemoveOptions { recursive: false, ignore_if_not_exists: true }).await?;
             this.update(cx, |panel, cx| {
+                panel.refresh_gone_run_files(cx);
                 panel.push_conversation(ConversationEntry::Incoming(format!("{name} removed {file}").into()), cx)
             })
         })
@@ -9892,6 +9931,8 @@ impl BlueprintPanel {
                 }
             }
             this.update(cx, |panel, cx| {
+                // The run's list of files follows at once, not at the next look.
+                panel.refresh_gone_run_files(cx);
                 panel.push_notice(NoticeTone::Files, put_back_note(&done, &left, redo).into(), cx);
                 // A file the run created and the team already has goes for
                 // them too, as long as nobody has changed it since.
@@ -14110,6 +14151,9 @@ impl BlueprintPanel {
                 return;
             }
         };
+        if self.says_file_is_gone(&path, &abs_path, cx) {
+            return;
+        }
         let open = self.workspace.update(cx, |workspace, cx| {
             workspace.open_abs_path(abs_path, workspace::OpenOptions::default(), window, cx)
         });
@@ -17425,6 +17469,7 @@ impl BlueprintPanel {
 
     fn open_session_form(&mut self, form: SessionForm, window: &mut Window, cx: &mut Context<Self>) {
         self.session_form = Some(form);
+        self.session_form_offered = false;
         let editor = match form {
             SessionForm::Create => &self.session_name_editor,
             SessionForm::Join => &self.join_session_editor,
@@ -20348,13 +20393,13 @@ impl BlueprintPanel {
                     )
                     // The files it changed, as branches (a lock while it works).
                     // One that's gone again (rejected, undone) isn't listed.
-                    .children(run.files.iter().filter(|file| !(own && self.gone_run_files.contains(*file))).take(3).map(|file| {
+                    .children(run.files.iter().filter(|file| !self.gone_run_files.contains(*file)).take(3).map(|file| {
                         let name = file.rsplit('/').next().unwrap_or(file).to_string();
                         let (icon, color) = if run.status == RUN_RUNNING { (IconName::Lock, Color::Warning) } else { (IconName::Pencil, Color::Muted) };
                         self.file_branch(icon, color, file, name, cx)
                     }))
-                    .when(run.files.iter().filter(|file| !(own && self.gone_run_files.contains(*file))).count() > 3, |this| {
-                        let listed = run.files.iter().filter(|file| !(own && self.gone_run_files.contains(*file))).count();
+                    .when(run.files.iter().filter(|file| !self.gone_run_files.contains(*file)).count() > 3, |this| {
+                        let listed = run.files.iter().filter(|file| !self.gone_run_files.contains(*file)).count();
                         this.child(feed_branch(IconName::File, Color::Muted, format!("{} more", listed - 3), cx))
                     })
                     // Why it was sent back.
@@ -21594,10 +21639,26 @@ impl BlueprintPanel {
         .detach_and_log_err(cx);
     }
 
-    fn open_project_file(&self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// A row can still name a file that is gone: removed for everyone, or
+    /// undone. Opening it would start an empty file of that name, which a
+    /// save would hand back to the team. Says it's gone instead; true when
+    /// it is. A teammate's file not taken yet is not gone.
+    fn says_file_is_gone(&mut self, path: &str, abs_path: &std::path::Path, cx: &mut Context<Self>) -> bool {
+        if abs_path.exists() || self.team_versions.contains_key(path) {
+            return false;
+        }
+        let file = path.rsplit('/').next().unwrap_or(path);
+        self.show_toast(NoticeTone::Info, format!("“{file}” was removed.").into(), cx);
+        true
+    }
+
+    fn open_project_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, root)) = self.project_root(cx) else {
             return;
         };
+        if self.says_file_is_gone(path, &root.join(path), cx) {
+            return;
+        }
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace
@@ -25116,6 +25177,9 @@ fn listed_token_prices(model_id: &str) -> Option<(f64, f64)> {
         Some((2.0, 10.0))
     } else if is(&["sonnet-4"]) {
         Some((3.0, 15.0))
+    } else if is(&["haiku-5-5"]) {
+        // For prompts of 100K tokens or fewer, which is what a run sends.
+        Some((0.10, 0.50))
     } else if is(&["haiku-4-5"]) {
         Some((1.0, 5.0))
     } else {
@@ -25903,6 +25967,7 @@ async fn run_blueprint_connection(
 
     this.update_in(cx, |panel, _window, cx| {
         panel.connection = ConnectionState::Connected;
+        panel.close_offered_session_form(cx);
         panel.stay_awake = Some(cx.background_executor().prevent_app_nap("In a team session"));
         panel.reconnect_attempts = 0;
         collab_sync_indicator::set_session_active(cx, true);
@@ -26328,7 +26393,7 @@ impl Render for TeamActivityPanel {
         let border = cx.theme().colors().border;
         let activity = v_flex()
             .flex_1()
-            .min_w(gpui::px(0.))
+            .min_w(gpui::px(TEAM_ACTIVITY_MIN_WIDTH))
             .h_full()
             .child(
                 h_flex()
@@ -26339,9 +26404,15 @@ impl Render for TeamActivityPanel {
                     .border_b_1()
                     .border_color(border)
                     .child(Icon::new(IconName::ListTodo).size(IconSize::Small).color(Color::Muted))
-                    .child(Label::new("Team activity").size(LabelSize::Small))
-                    .child(div().flex_1())
-                    .child(toolbar),
+                    // In a narrow panel the title shortens; the icons stay.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(gpui::px(0.))
+                            .overflow_hidden()
+                            .child(Label::new("Team activity").size(LabelSize::Small).truncate()),
+                    )
+                    .child(div().flex_none().child(toolbar)),
             )
             .child(div().flex_1().min_h(gpui::px(0.)).child(content));
         // Track, when open, is a second column of this side bar: beside
