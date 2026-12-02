@@ -43,7 +43,7 @@ use util::ResultExt;
 use workspace::{
     Workspace,
     collab_sync_indicator::{self, CollabSyncState},
-    dock::{DockPosition, Panel, PanelEvent},
+    dock::{DockPosition, Panel, PanelEvent, PanelSizeState},
 };
 
 #[allow(dead_code)]
@@ -3160,6 +3160,10 @@ pub struct BlueprintPanel {
     /// Project history (the clock in Team activity's top bar): the latest
     /// changes across every file, newest first. `None` while loading.
     project_history_open: bool,
+    /// Track is open as its own column beside Team activity.
+    track_shown: bool,
+    /// Whether `track_shown` has been read back for this project.
+    track_state_loaded: bool,
     project_history: Option<Vec<FileVersion>>,
     /// A refresh of an open Project history, a moment after the latest sync
     /// (several files synced together refresh it once).
@@ -3872,6 +3876,8 @@ impl BlueprintPanel {
                 history_open: None,
                 history_versions: None,
                 project_history_open: false,
+                track_shown: false,
+                track_state_loaded: false,
                 project_history: None,
                 project_history_refresh: None,
                 confirming_restore: None,
@@ -19478,7 +19484,7 @@ impl BlueprintPanel {
                 )
             })
             .when(connected, |this| {
-                let board_open = self.track_open(cx);
+                let board_open = self.track_shown;
                 this.child(
                     IconButton::new("blueprint_track_button", IconName::Track)
                         .icon_size(IconSize::Small)
@@ -19666,32 +19672,76 @@ impl BlueprintPanel {
         items
     }
 
-    fn track_open(&self, cx: &App) -> bool {
-        self.workspace
-            .read_with(cx, |workspace, cx| workspace.item_of_type::<TrackView>(cx).is_some())
-            .unwrap_or(false)
+    /// Reads back, once per project, whether Track was left open.
+    fn load_track_state(&mut self, cx: &mut Context<Self>) {
+        if self.track_state_loaded {
+            return;
+        }
+        self.track_state_loaded = true;
+        self.track_shown = self
+            .workspace
+            .read_with(cx, |workspace, cx| workspace.persisted_panel_size_state(TRACK_COLUMN_KEY, cx))
+            .ok()
+            .flatten()
+            .is_some_and(|state| state.size.is_some());
     }
 
-    /// Opens Track as a tab beside the code, or closes it.
+    /// Opens Track as its own column beside Team activity, or closes it.
+    /// The code area is never used for it. The side bar grows by the
+    /// column's width and gives it back, so Team activity keeps its own.
     fn toggle_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let blueprint = cx.entity();
+        self.load_track_state(cx);
+        let open = !self.track_shown;
+        self.track_shown = open;
+        let column = gpui::px(TRACK_COLUMN_WIDTH);
         self.workspace
             .update(cx, |workspace, cx| {
-                if let Some(board) = workspace.item_of_type::<TrackView>(cx) {
-                    let id = board.entity_id();
-                    if let Some(pane) = workspace.pane_for(&board) {
-                        pane.update(cx, |pane, cx| {
-                            pane.close_item_by_id(id, workspace::SaveIntent::Skip, window, cx).detach_and_log_err(cx)
-                        });
-                    }
-                    return;
-                }
-                let board = cx.new(|cx| TrackView::new(blueprint, cx));
-                workspace.activate_code_pane(window, cx);
-                workspace.add_item_to_active_pane(Box::new(board), None, true, window, cx);
+                let width = workspace
+                    .panel_size_state::<TeamActivityPanel>(cx)
+                    .and_then(|state| state.size)
+                    .unwrap_or(gpui::px(TEAM_ACTIVITY_WIDTH));
+                let width = if open { width + column } else { (width - column).max(gpui::px(TEAM_ACTIVITY_MIN_WIDTH)) };
+                workspace.set_panel_size_state::<TeamActivityPanel>(PanelSizeState { size: Some(width), flex: None }, window, cx);
+                workspace.persist_panel_size_state(
+                    TRACK_COLUMN_KEY,
+                    PanelSizeState { size: open.then_some(column), flex: None },
+                    cx,
+                );
             })
             .ok();
         cx.notify();
+    }
+
+    /// Track's own column: its title, a close button, and the tree.
+    fn render_track_column(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().colors().border;
+        v_flex()
+            .flex_none()
+            .w(gpui::px(TRACK_COLUMN_WIDTH))
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .h(gpui::px(32.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(Icon::new(IconName::Track).size(IconSize::Small).color(Color::Muted))
+                    .child(Label::new("Track").size(LabelSize::Small))
+                    .child(div().flex_1())
+                    .child(
+                        IconButton::new("blueprint_track_close", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(Tooltip::text("Close"))
+                            .on_click(cx.listener(|panel, _, window, cx| panel.toggle_track(window, cx))),
+                    ),
+            )
+            .child(div().flex_1().min_h(gpui::px(0.)).child(self.render_track(cx)))
+            .into_any_element()
     }
 
     /// One row in Track: an icon and a few words.
@@ -19786,7 +19836,7 @@ impl BlueprintPanel {
             TestRunState::Passed => (IconName::Check, Color::Success, "tests passed"),
             TestRunState::Failed => (IconName::XCircle, Color::Error, "tests failed"),
         });
-        let background = colors.editor_background;
+        let background = colors.panel_background;
         let main_color = cx.theme().status().success;
         // Where a line starts: main's, or a branch's.
         let head_dot = |color: gpui::Hsla, filled: bool| {
@@ -26224,49 +26274,14 @@ impl Render for DocumentView {
     }
 }
 
-pub struct TrackView {
-    blueprint: Entity<BlueprintPanel>,
-    focus_handle: FocusHandle,
-    _observe: Subscription,
-}
-
-impl TrackView {
-    fn new(blueprint: Entity<BlueprintPanel>, cx: &mut Context<Self>) -> Self {
-        let _observe = cx.observe(&blueprint, |_, _, cx| cx.notify());
-        Self { blueprint, focus_handle: cx.focus_handle(), _observe }
-    }
-}
-
-impl Focusable for TrackView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl EventEmitter<()> for TrackView {}
-
-impl workspace::item::Item for TrackView {
-    type Event = ();
-
-    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "Track".into()
-    }
-
-    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::Track))
-    }
-}
-
-impl Render for TrackView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = self.blueprint.update(cx, |panel, cx| panel.render_track(cx));
-        div()
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .bg(cx.theme().colors().editor_background)
-            .child(content)
-    }
-}
+/// Team activity's width until someone drags its edge.
+const TEAM_ACTIVITY_WIDTH: f32 = 300.;
+/// Closing Track never leaves Team activity narrower than this.
+const TEAM_ACTIVITY_MIN_WIDTH: f32 = 200.;
+/// The width of Track's column beside Team activity.
+const TRACK_COLUMN_WIDTH: f32 = 340.;
+/// Where "Track is open" is remembered for a project, with the panel sizes.
+const TRACK_COLUMN_KEY: &str = "TrackColumn";
 
 pub struct TeamActivityPanel {
     blueprint: Entity<BlueprintPanel>,
@@ -26305,10 +26320,33 @@ impl TeamActivityPanel {
 
 impl Render for TeamActivityPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (content, toolbar) = self
-            .blueprint
-            .update(cx, |panel, cx| (panel.render_activity(window, cx), panel.render_activity_toolbar(cx)));
-        v_flex()
+        let (content, toolbar, track) = self.blueprint.update(cx, |panel, cx| {
+            panel.load_track_state(cx);
+            let track = panel.track_shown.then(|| panel.render_track_column(cx));
+            (panel.render_activity(window, cx), panel.render_activity_toolbar(cx), track)
+        });
+        let border = cx.theme().colors().border;
+        let activity = v_flex()
+            .flex_1()
+            .min_w(gpui::px(0.))
+            .h_full()
+            .child(
+                h_flex()
+                    .h(gpui::px(32.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(Icon::new(IconName::ListTodo).size(IconSize::Small).color(Color::Muted))
+                    .child(Label::new("Team activity").size(LabelSize::Small))
+                    .child(div().flex_1())
+                    .child(toolbar),
+            )
+            .child(div().flex_1().min_h(gpui::px(0.)).child(content));
+        // Track, when open, is a second column of this side bar: beside
+        // Team activity, never among the code tabs.
+        h_flex()
             .key_context("TeamActivityPanel")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|panel, _: &CopyActivity, _window, cx| panel.copy_selected(cx)))
@@ -26328,20 +26366,8 @@ impl Render for TeamActivityPanel {
             }))
             .size_full()
             .bg(cx.theme().colors().panel_background)
-            .child(
-                h_flex()
-                    .h(gpui::px(32.))
-                    .flex_shrink_0()
-                    .px_2()
-                    .gap_1p5()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .child(Icon::new(IconName::ListTodo).size(IconSize::Small).color(Color::Muted))
-                    .child(Label::new("Team activity").size(LabelSize::Small))
-                    .child(div().flex_1())
-                    .child(toolbar),
-            )
-            .child(div().flex_1().min_h(gpui::px(0.)).child(content))
+            .child(activity)
+            .children(track)
     }
 }
 
@@ -26365,7 +26391,7 @@ impl Panel for TeamActivityPanel {
     fn set_position(&mut self, _position: DockPosition, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     fn default_size(&self, _window: &Window, _cx: &App) -> gpui::Pixels {
-        gpui::px(300.)
+        gpui::px(TEAM_ACTIVITY_WIDTH)
     }
 
     fn icon(&self, _window: &Window, cx: &App) -> Option<IconName> {
