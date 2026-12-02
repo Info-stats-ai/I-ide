@@ -510,9 +510,9 @@ fn new_run_id() -> String {
     format!("run-{millis:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-const I_MODE_AGENT: &str = "I-mode agent";
+const I_MODE_AGENT: &str = "I panel AI";
 /// The two answers to "How do you want to work on this project?", in order.
-const WORK_MODE_CHOICES: [&str; 2] = ["Solo", "I-mode"];
+const WORK_MODE_CHOICES: [&str; 2] = ["Solo", "I"];
 /// A decision the team pinned from its chat; every agent is given these.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct DecisionRecord {
@@ -1406,9 +1406,9 @@ fn switch_work_mode(workspace: &mut Workspace, window: &mut Window, cx: &mut Con
         });
     }
     let message = if currently_multi_user {
-        "Solo: nothing is shared. Turn I-mode on any time from the title bar."
+        "Solo: nothing is shared. Turn I on any time from the title bar."
     } else {
-        "I-mode is on. The team panel is open."
+        "I is on. The team panel is open."
     };
     workspace.show_toast(
         // Goes away by itself: it sits over the panel's mode button.
@@ -3114,6 +3114,9 @@ pub struct BlueprintPanel {
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_effort_picker_handle: PopoverMenuHandle<ContextMenu>,
     ask_ai_tasks: Vec<AiRun>,
+    /// Files this person's own AI runs wrote that aren't there any more
+    /// (rejected, undone or deleted): not listed under the run.
+    gone_run_files: HashSet<String>,
     /// Sessions their owner ended while this window was in them: never reconnected to.
     ended_sessions: HashSet<String>,
     /// What recent AI runs changed, newest last, for undoing.
@@ -3845,6 +3848,7 @@ impl BlueprintPanel {
                 reasoning_effort: None,
                 reasoning_effort_picker_handle: PopoverMenuHandle::default(),
                 ask_ai_tasks: Vec::new(),
+                gone_run_files: HashSet::default(),
                 ended_sessions: HashSet::default(),
                 run_changes: Vec::new(),
                 ai_replies_pending: 0,
@@ -4189,7 +4193,7 @@ impl BlueprintPanel {
             "How do you want to work on this project?",
             Some(
                 "Solo: just you and your AI, like a normal code editor. Nothing is shared.\n\n\
-                 I-mode: you, your team and everyone's AI in one live session.",
+                 I: you, your team and everyone's AI in one live session.",
             ),
             &[WORK_MODE_CHOICES[0], WORK_MODE_CHOICES[1]],
             cx,
@@ -4520,7 +4524,7 @@ impl BlueprintPanel {
             })
             .collect();
         format!(
-            "What your user said to their other AI (the I-mode panel) and what it answered, newest last. \
+            "What your user said to their other AI (the I panel) and what it answered, newest last. \
              They may refer to it; it's context, so check its claims against the code:\n{}",
             lines.join("\n")
         )
@@ -6839,7 +6843,7 @@ impl BlueprintPanel {
             sections.push(sourced(
                 Source::Agent,
                 format!(
-                    "Latest steps from this person's other AI (the Agent panel and the I-mode panel work as a pair), newest first:\n{}",
+                    "Latest steps from this person's other AI (the Agent panel and the I panel work as a pair), newest first:\n{}",
                     own.join("\n")
                 ),
             ));
@@ -7104,6 +7108,26 @@ impl BlueprintPanel {
             anyhow::Ok(())
         });
         task.detach_and_log_err(cx);
+    }
+
+    /// Notes which files of this person's own finished runs are gone again,
+    /// so the run stops listing them.
+    fn refresh_gone_run_files(&mut self, cx: &mut Context<Self>) {
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let gone: HashSet<String> = self
+            .agent_runs
+            .iter()
+            .filter(|run| run.user_id == LOCAL_SENDER_ID && run.status != RUN_RUNNING)
+            .flat_map(|run| run.files.iter())
+            .filter(|file| !root.join(file.as_str()).exists())
+            .cloned()
+            .collect();
+        if gone != self.gone_run_files {
+            self.gone_run_files = gone;
+            cx.notify();
+        }
     }
 
     /// The owner asks the server to end the session for everyone.
@@ -7401,6 +7425,7 @@ impl BlueprintPanel {
                     } else {
                         panel.notice_agent_panel_edits(cx);
                         panel.notice_terminal_runs(cx);
+                        panel.refresh_gone_run_files(cx);
                         panel.sync_claims(cx);
                         panel.refresh_file_editors(cx);
                         cx.notify();
@@ -10920,7 +10945,8 @@ impl BlueprintPanel {
                 continue;
             };
             let label = if self.is_own_sender(user_id) {
-                format!("✎ your {}", claim.holder)
+                // This person's own AI in this panel needs no further name.
+                if claim.holder == I_MODE_AGENT || claim.holder == "I-mode agent" { "✎ your AI".to_string() } else { format!("✎ your {}", claim.holder) }
             } else {
                 format!("✎ {}", self.author_label(user_id, Some(ORIGIN_AGENT)))
             };
@@ -11127,7 +11153,7 @@ impl BlueprintPanel {
                     panel.claim_replies.insert(request_id, (reply, path.clone(), symbols.clone(), agent));
                     let holder = match agent {
                         file_claims::LocalAgent::AgentPanel { .. } => "agent panel".to_string(),
-                        file_claims::LocalAgent::TeamAgent => "I-mode agent".to_string(),
+                        file_claims::LocalAgent::TeamAgent => "I panel AI".to_string(),
                     };
                     panel.send_wire_message(
                         BlueprintMessage::ClaimRequest {
@@ -11173,7 +11199,7 @@ impl BlueprintPanel {
                 path,
                 holder: match agent {
                     file_claims::LocalAgent::AgentPanel { .. } => "agent panel".to_string(),
-                    file_claims::LocalAgent::TeamAgent => "I-mode agent".to_string(),
+                    file_claims::LocalAgent::TeamAgent => "I panel AI".to_string(),
                 },
                 user_id: None,
                 symbols,
@@ -17268,12 +17294,12 @@ impl BlueprintPanel {
             .child(
                 Label::new(
                     "This panel is for working with your team: one chat, one plan, and everyone's AI in step. \
-                     Nothing is shared until you turn I-mode on.",
+                     Nothing is shared until you turn I on.",
                 )
                 .color(Color::Muted),
             )
             .child(
-                Button::new("blueprint_solo_turn_on", "Turn on I-mode")
+                Button::new("blueprint_solo_turn_on", "Turn on I")
                     .full_width()
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))
                     .on_click(cx.listener(|panel, _, window, cx| {
@@ -20228,13 +20254,15 @@ impl BlueprintPanel {
                             .map(|status| div().ml_5().child(status)),
                     )
                     // The files it changed, as branches (a lock while it works).
-                    .children(run.files.iter().take(3).map(|file| {
+                    // One that's gone again (rejected, undone) isn't listed.
+                    .children(run.files.iter().filter(|file| !(own && self.gone_run_files.contains(*file))).take(3).map(|file| {
                         let name = file.rsplit('/').next().unwrap_or(file).to_string();
                         let (icon, color) = if run.status == RUN_RUNNING { (IconName::Lock, Color::Warning) } else { (IconName::Pencil, Color::Muted) };
                         self.file_branch(icon, color, file, name, cx)
                     }))
-                    .when(run.files.len() > 3, |this| {
-                        this.child(feed_branch(IconName::File, Color::Muted, format!("{} more", run.files.len() - 3), cx))
+                    .when(run.files.iter().filter(|file| !(own && self.gone_run_files.contains(*file))).count() > 3, |this| {
+                        let listed = run.files.iter().filter(|file| !(own && self.gone_run_files.contains(*file))).count();
+                        this.child(feed_branch(IconName::File, Color::Muted, format!("{} more", listed - 3), cx))
                     })
                     // Why it was sent back.
                     .children(changes.iter().filter_map(|review| {
@@ -25950,7 +25978,7 @@ impl Render for BlueprintPanel {
                             .min_w(gpui::px(0.))
                             // In a session its name says where you are; the
                             // title bar already says "I-mode".
-                            .when(self.connection != ConnectionState::Connected, |this| this.child(Label::new("I-mode")))
+                            .when(self.connection != ConnectionState::Connected, |this| this.child(Label::new("I")))
                             .child({
                                 let connected = self.connection == ConnectionState::Connected;
                                 let status = match (connected, self.current_session_name.clone()) {
@@ -25993,6 +26021,46 @@ pub struct DocumentItem {
     entry_id: Option<project::ProjectEntryId>,
     name: SharedString,
     text: String,
+    /// A PDF with no text in it (a scan): its pages as pictures instead.
+    pages: Vec<std::path::PathBuf>,
+}
+
+/// Most pages of a scanned PDF that are shown.
+const PDF_PAGE_PICTURES: usize = 30;
+
+/// The pages of a PDF as pictures, made with the system's own PDF reader
+/// and kept in the temporary folder. Empty where that isn't possible.
+fn pdf_page_pictures(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    // One folder per file and version, so an edited file is drawn again.
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    if let Ok(changed) = std::fs::metadata(path).and_then(|file| file.modified()) {
+        changed.hash(&mut hasher);
+    }
+    let folder = std::env::temp_dir().join("i-ide-pages").join(format!("{:x}", hasher.finish()));
+    let pages = |folder: &std::path::Path| -> Vec<std::path::PathBuf> {
+        (1..=PDF_PAGE_PICTURES).map(|number| folder.join(format!("page-{number}.png"))).take_while(|page| page.is_file()).collect()
+    };
+    let made = pages(&folder);
+    if !made.is_empty() {
+        return made;
+    }
+    if std::fs::create_dir_all(&folder).is_err() {
+        return Vec::new();
+    }
+    const SCRIPT: &str = r#"ObjC.import('PDFKit'); ObjC.import('AppKit'); function run(argv) { var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0])); if (doc.isNil()) { return '0'; } var count = Math.min(doc.pageCount, parseInt(argv[2], 10)); for (var i = 0; i < count; i++) { var page = doc.pageAtIndex(i); var box = page.boundsForBox($.kPDFDisplayBoxMediaBox); var scale = 1400 / Math.max(box.size.width, 1); var size = $.NSMakeSize(box.size.width * scale, box.size.height * scale); var image = page.thumbnailOfSizeForBox(size, $.kPDFDisplayBoxMediaBox); var rep = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation); var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({})); png.writeToFileAtomically(argv[1] + '/page-' + (i + 1) + '.png', true); } return String(count); }"#;
+    let os = |text: &'static str| std::ffi::OsStr::new(text);
+    let limit = PDF_PAGE_PICTURES.to_string();
+    run_for_text(
+        "osascript",
+        &[os("-l"), os("JavaScript"), os("-e"), os(SCRIPT), path.as_os_str(), folder.as_os_str(), std::ffi::OsStr::new(&limit)],
+    )
+    .log_err();
+    pages(&folder)
 }
 
 /// What someone reads when a document has no text to show.
@@ -26013,9 +26081,16 @@ impl project::ProjectItem for DocumentItem {
         let project_path = path.clone();
         let name: SharedString = abs_path.file_name().and_then(|name| name.to_str()).unwrap_or("document").to_string().into();
         Some(cx.spawn(async move |cx| {
-            let text = cx.background_spawn(async move { document_text(&abs_path) }).await?;
-            anyhow::ensure!(!text.trim().is_empty(), NO_TEXT_IN_DOCUMENT);
-            Ok(cx.new(|_| DocumentItem { project_path, entry_id, name, text }))
+            let (text, pages) = cx
+                .background_spawn(async move {
+                    let text = document_text(&abs_path)?;
+                    // A PDF with no text is a scan: show its pages as they look.
+                    let pages = if text.trim().is_empty() && ending == "pdf" { pdf_page_pictures(&abs_path) } else { Vec::new() };
+                    anyhow::Ok((text, pages))
+                })
+                .await?;
+            anyhow::ensure!(!text.trim().is_empty() || !pages.is_empty(), NO_TEXT_IN_DOCUMENT);
+            Ok(cx.new(|_| DocumentItem { project_path, entry_id, name, text, pages }))
         }))
     }
 
@@ -26087,7 +26162,23 @@ impl workspace::item::Item for DocumentView {
 
 impl Render for DocumentView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().bg(cx.theme().colors().editor_background).child(self.editor.clone())
+        let pages = self.item.read(cx).pages.clone();
+        let background = cx.theme().colors().editor_background;
+        if pages.is_empty() {
+            return div().size_full().bg(background).child(self.editor.clone()).into_any_element();
+        }
+        // A scan: one picture per page, down the tab.
+        v_flex()
+            .id("document_pages")
+            .track_focus(&self.editor.focus_handle(cx))
+            .size_full()
+            .overflow_y_scroll()
+            .bg(background)
+            .p_4()
+            .gap_4()
+            .items_center()
+            .children(pages.into_iter().map(|page| gpui::img(page).max_w_full().rounded_sm()))
+            .into_any_element()
     }
 }
 
@@ -26295,7 +26386,7 @@ impl Panel for BlueprintPanel {
     }
 
     fn icon_tooltip(&self, _window: &Window, cx: &App) -> Option<&'static str> {
-        Some(if CollabModeSetting::is_multi_user(cx) { "I-mode" } else { "I-mode (off: solo)" })
+        Some(if CollabModeSetting::is_multi_user(cx) { "I" } else { "I (off: Solo)" })
     }
 
     fn toggle_action(&self) -> Box<dyn gpui::Action> {
@@ -26647,8 +26738,8 @@ mod tests {
         // because both were labelled "this person's agent".
         assert_eq!(run_owner_label(true, I_MODE_AGENT, I_MODE_AGENT, "Alice"), "you (this AI), earlier");
         assert_eq!(run_owner_label(true, AGENT_PANEL_AGENT, I_MODE_AGENT, "Alice"), "this person's Agent panel");
-        assert_eq!(run_owner_label(true, I_MODE_AGENT, AGENT_PANEL_AGENT, "Alice"), "this person's I-mode agent");
-        assert_eq!(run_owner_label(false, I_MODE_AGENT, I_MODE_AGENT, "Carol"), "Carol's I-mode agent");
+        assert_eq!(run_owner_label(true, I_MODE_AGENT, AGENT_PANEL_AGENT, "Alice"), "this person's I panel AI");
+        assert_eq!(run_owner_label(false, I_MODE_AGENT, I_MODE_AGENT, "Carol"), "Carol's I panel AI");
     }
 
     #[test]
@@ -28301,7 +28392,7 @@ mod tests {
             // This person's AI was turned away from the file and has stopped.
             panel.blocked_on_files.insert("shop/cart.py".to_string(), String::new());
             panel.handle_incoming_text(
-                r#"{"type":"claims","claims":[{"path":"shop/cart.py","holder":"I-mode agent","user_id":"alice","symbols":[]}]}"#.to_string(),
+                r#"{"type":"claims","claims":[{"path":"shop/cart.py","holder":"I panel AI","user_id":"alice","symbols":[]}]}"#.to_string(),
                 cx,
             );
             assert!(!said_free(panel), "still held: nothing to say yet");

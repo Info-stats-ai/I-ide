@@ -31,7 +31,7 @@ impl LocalAgent {
                 "another thread in your Agent panel"
             }
             (LocalAgent::AgentPanel { .. }, LocalAgent::TeamAgent) => "your Agent panel",
-            (LocalAgent::TeamAgent, _) => "your I-mode agent",
+            (LocalAgent::TeamAgent, _) => "your AI in the I panel",
         }
     }
 }
@@ -584,7 +584,7 @@ mod tests {
             claim_locally_in(cx, "cli.py".to_string(), vec!["parse".to_string()], LocalAgent::TeamAgent);
             let conflict = find_conflict(cx, "cli.py", &["parse".to_string()], thread).unwrap();
             assert!(!conflict.teammate);
-            assert_eq!(conflict.describe(), "your I-mode agent (changing `parse`)");
+            assert_eq!(conflict.describe(), "your AI in the I panel (changing `parse`)");
             assert_eq!(find_conflict(cx, "cli.py", &["render".to_string()], thread), None);
         });
     }

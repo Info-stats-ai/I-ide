@@ -1182,9 +1182,9 @@ impl TitleBar {
     fn render_work_mode_switch(&mut self, cx: &mut Context<Self>) -> Button {
         let i_mode = blueprint_panel::CollabModeSetting::is_multi_user(cx);
         let (label, icon, tooltip) = if i_mode {
-            ("I-mode", IconName::ModeTeam, "I-mode · click for Solo")
+            ("I", IconName::ModeTeam, "I · click for Solo")
         } else {
-            ("Solo", IconName::ModeSolo, "Solo · click for I-mode")
+            ("Solo", IconName::ModeSolo, "Solo · click for I")
         };
         Button::new("work_mode", label)
             .label_size(LabelSize::Small)
@@ -1200,7 +1200,7 @@ impl TitleBar {
         // Opens I-mode's own login, not Zed's account OAuth — see
         // `BlueprintAuthGlobal`'s doc comment on why this slot now reflects
         // that system instead.
-        Button::new("sign_in", "I-mode")
+        Button::new("sign_in", "I")
             .label_size(LabelSize::Small)
             .tab_index(0isize)
             .on_click(move |_, window, cx| {
