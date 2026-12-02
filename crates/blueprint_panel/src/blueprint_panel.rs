@@ -986,6 +986,101 @@ struct ChatInfo {
 }
 
 /// One request to this person's AI that is still being worked on.
+/// One file an AI run changed: what it held before the run touched it
+/// (`None`: it didn't exist) and what the run left in it.
+#[derive(Clone, Debug, PartialEq)]
+struct RunFileChange {
+    path: String,
+    before: Option<String>,
+    after: String,
+}
+
+/// What one AI run changed, kept so one click puts it back.
+struct RunChanges {
+    /// The run's live reply.
+    id: u64,
+    files: Vec<RunFileChange>,
+    undone: bool,
+    /// Its line is in the chat: offered once, when the run ends or is stopped.
+    offered: bool,
+}
+
+/// How many runs' changes are kept for undoing.
+const RUN_CHANGES_KEPT: usize = 40;
+
+/// What putting one file back does: write this text, remove the file, or
+/// leave it because it isn't as the run left it any more.
+#[derive(Debug, PartialEq)]
+enum PutBack {
+    Write(String),
+    Remove,
+    Leave,
+}
+
+/// Now, in milliseconds since 1970: for timing what crosses between apps.
+fn epoch_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_millis()).unwrap_or_default()
+}
+
+/// The start of a step's text, to tell one step from another in the log.
+fn step_mark(text: &str) -> String {
+    text.chars().take(40).collect::<String>().replace('\n', " ")
+}
+
+/// The same text, give or take line ends and space at the end of lines: a
+/// save may tidy those without anyone having changed the file.
+fn same_text(one: &str, other: &str) -> bool {
+    let tidy = |text: &str| text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim_end().to_string();
+    tidy(one) == tidy(other)
+}
+
+/// Undoing (or redoing) one file of a run. A file somebody changed since is
+/// left alone: their work is never overwritten by an undo.
+fn put_back(change: &RunFileChange, current: Option<&str>, redo: bool) -> PutBack {
+    let (expected, target) = if redo {
+        (change.before.as_deref(), Some(change.after.as_str()))
+    } else {
+        (Some(change.after.as_str()), change.before.as_deref())
+    };
+    let as_expected = match (current, expected) {
+        (Some(current), Some(expected)) => same_text(current, expected),
+        (None, None) => true,
+        _ => false,
+    };
+    if !as_expected {
+        return PutBack::Leave;
+    }
+    match target {
+        Some(text) => PutBack::Write(text.to_string()),
+        None => PutBack::Remove,
+    }
+}
+
+/// What the chat says after an undo or a redo.
+fn put_back_note(done: &[String], left: &[String], redo: bool) -> String {
+    let name = |path: &String| path.rsplit('/').next().unwrap_or(path).to_string();
+    let list = |paths: &[String]| paths.iter().map(name).collect::<Vec<_>>().join(", ");
+    let mut note = match (done.len(), redo) {
+        (0, _) => String::new(),
+        (1, false) => format!("Put {} back as it was.", list(done)),
+        (count, false) => format!("Put {count} files back as they were."),
+        (1, true) => format!("Your AI's change is back in {}.", list(done)),
+        (count, true) => format!("Your AI's changes are back in {count} files."),
+    };
+    if !left.is_empty() {
+        if !note.is_empty() {
+            note.push(' ');
+        }
+        note.push_str(&format!(
+            "{} changed since, so {} as {}.",
+            list(left),
+            if left.len() == 1 { "it stays" } else { "they stay" },
+            if left.len() == 1 { "it is" } else { "they are" },
+        ));
+    }
+    note
+}
+
 struct AiRun {
     // The chat it writes in: the one it was asked in, or the first chat
     // once that one is closed.
@@ -1757,6 +1852,12 @@ enum BlueprintMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_hash: Option<String>,
     },
+    // A file removed for the team: only the version named by `base_hash`,
+    // so a teammate's newer change is never thrown away.
+    FileDelete {
+        path: String,
+        base_hash: String,
+    },
     // A saved file as the lines that changed since `base_hash`, the version
     // the team last had. Only sent to a server that takes patches.
     FilePatch {
@@ -2406,6 +2507,15 @@ enum ServerNotice {
         path: String,
         hash: String,
     },
+    // Someone removed a file for the team.
+    FileDeleted {
+        path: String,
+        user_id: String,
+    },
+    // The team's copy had moved on, so the file wasn't removed for them.
+    FileDeleteRefused {
+        path: String,
+    },
     // Something the server wants only this person to know, such as a file
     // it refused to share.
     Notice {
@@ -2579,6 +2689,8 @@ enum ConversationEntry {
     CodeChange { path: SharedString, created: bool, added: usize, removed: usize, markdown: Entity<Markdown> },
     // A command this person's AI ran, with what it printed.
     Terminal { command: SharedString, failed: bool, markdown: Entity<Markdown> },
+    // What one AI run changed, with the way to put it back (see `run_changes`).
+    RunChanges { run: u64 },
     // A line from I-IDE with a tone of its own (see `NoticeTone`).
     Notice { tone: NoticeTone, text: SharedString },
     Incoming(SharedString),
@@ -2747,8 +2859,12 @@ impl ChatMode {
             ChatMode::Ask => {
                 "You are a helpful assistant answering a software team's questions in their \
                  shared session chat. Use the recent conversation and reference doc as context. \
-                 Be concise. You can't change files in this mode: if they want code written or \
-                 changed, say in one line that Agent mode will do it (or Plan mode to design it first)."
+                 You can read this project with your read-only tools (list files, read a file or \
+                 a document, find code, search the web): when a question is about the code or a \
+                 file, look before you answer, and never say you can't see a file without trying \
+                 to read it. Be concise. You can't change files in this mode: if they want code \
+                 written or changed, say in one line that Agent mode will do it (or Plan mode to \
+                 design it first)."
             }
             ChatMode::Plan => {
                 "You are in Plan mode, planning a change with the user before anything is built. \
@@ -2782,6 +2898,11 @@ impl ChatMode {
                  - Use edit_file for targeted changes to existing files.\n\
                  - Use list_files and read_file to explore before editing.\n\
                  - Use run_command for build, test, install, or shell operations.\n\
+                 - Work in as few steps as you can: every step is a round trip your user waits \
+                   for. Call several tools in one step whenever one doesn't need another's result: \
+                   read all the files you need at once, write all the files of a change at once, \
+                   and run the tests in the same step as the last edit (tools run in the order you \
+                   call them).\n\
                  - After using tools, give a brief summary of what you did.\n\
                  - If you genuinely need clarification before acting (ambiguous path, \
                    destructive operation), ask one short question only.\n\
@@ -2942,6 +3063,8 @@ pub struct BlueprintPanel {
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_effort_picker_handle: PopoverMenuHandle<ContextMenu>,
     ask_ai_tasks: Vec<AiRun>,
+    /// What recent AI runs changed, newest last, for undoing.
+    run_changes: Vec<RunChanges>,
     ai_replies_pending: usize,
     live_replies: std::collections::BTreeMap<u64, LiveReply>,
     next_live_reply: u64,
@@ -3224,7 +3347,6 @@ pub struct BlueprintPanel {
     share_mode: Option<ShareMode>,
     /// The sync card whose "Restore mine" is waiting for a yes: with Auto
     /// sharing it puts the old version back for the whole team.
-    confirm_restore: Option<usize>,
     accept_mode: Option<AcceptMode>,
     // Whether AI & sharing shows each AI's live update (long; hidden at first).
     show_brief_preview: bool,
@@ -3660,6 +3782,7 @@ impl BlueprintPanel {
                 reasoning_effort: None,
                 reasoning_effort_picker_handle: PopoverMenuHandle::default(),
                 ask_ai_tasks: Vec::new(),
+                run_changes: Vec::new(),
                 ai_replies_pending: 0,
                 live_replies: std::collections::BTreeMap::new(),
                 next_live_reply: 0,
@@ -3795,7 +3918,6 @@ impl BlueprintPanel {
                 next_claim_request: 1,
                 share_terminal_runs: false,
                 share_mode: Some(DEFAULT_SHARE_MODE),
-                confirm_restore: None,
                 accept_mode: Some(DEFAULT_ACCEPT_MODE),
                 show_brief_preview: false,
                 composer_expanded: false,
@@ -6047,6 +6169,7 @@ impl BlueprintPanel {
                     || entry.size as usize > AUTO_SHARE_MAX_BYTES
                     || path.starts_with(".git/")
                     || path.starts_with(".i-ide/")
+                    || not_synced_as_text(&path)
                 {
                     continue;
                 }
@@ -6571,6 +6694,7 @@ impl BlueprintPanel {
             return;
         }
         let text = self.team_safe(&text, run_id);
+        log::info!("I-mode share: sent an AI step at {} ms: {}", epoch_ms(), step_mark(&text));
         self.send_wire_message(
             BlueprintMessage::AgentStep {
                 agent: agent.to_string(),
@@ -8184,6 +8308,7 @@ impl BlueprintPanel {
         self.ai_replies_pending = self.ai_replies_pending.saturating_sub(stopped.len());
         for (live_id, _) in &stopped {
             self.finish_live_reply(*live_id, cx);
+            self.offer_run_undo(*live_id, cx);
         }
         self.save_pending_agent_edits(cx);
         self.release_agent_held_paths(cx);
@@ -8238,7 +8363,12 @@ impl BlueprintPanel {
     fn allow_site(&mut self, id: usize, site: &str, cx: &mut Context<Self>) {
         self.allowed_sites.insert(site.to_string());
         self.save_ai_permissions(cx);
-        self.push_system_message(format!("Your AI can open {site} without asking. The shield takes it back.").into(), cx);
+        let note = if site == SEARCH_HOST {
+            "Your AI can search the web without asking. The shield takes it back.".to_string()
+        } else {
+            format!("Your AI can open {site} without asking. The shield takes it back.")
+        };
+        self.push_system_message(note.into(), cx);
         self.resolve_command_approval(id, true, cx);
     }
 
@@ -8580,8 +8710,9 @@ impl BlueprintPanel {
         // Every agent task is a run: planned here, finished when the loop ends.
         let run_id = (mode == ChatMode::Agent).then(|| self.start_agent_run(I_MODE_AGENT, &prompt, cx));
         let attachments: Vec<PendingAttachment> = std::mem::take(&mut self.pending_attachments);
-        let agent_tools = if mode == ChatMode::Plan {
-            // Plan reads the code it plans for; it never writes.
+        let agent_tools = if matches!(mode, ChatMode::Plan | ChatMode::Ask) {
+            // Plan reads the code it plans for, Ask the code it's asked
+            // about; neither ever writes.
             agent_tool_definitions()
                 .into_iter()
                 .filter(|tool| PLAN_MODE_TOOLS.contains(&tool.name.as_str()))
@@ -8601,11 +8732,9 @@ impl BlueprintPanel {
 
         // Code already in the project that may do part of this: found in the
         // local index, so it costs nothing to look up.
-        let code_section = if matches!(mode, ChatMode::Agent | ChatMode::Plan) {
+        let code_section = {
             self.refresh_code_index(cx);
             self.code_index_section(&prompt)
-        } else {
-            String::new()
         };
         let live_id = self.start_live_reply(format!("AI ({})", mode.label()), cx);
         let turn_prompt = prompt.clone();
@@ -8628,12 +8757,17 @@ impl BlueprintPanel {
         let task = cx.spawn_in(window, async move |this, cx| {
             let this = RunPanel { panel: this, live_id, chat: run_chat };
             let outcome: anyhow::Result<(String, TokenUsage, Vec<String>, String)> = async {
+                // Where this run's time goes: looking up team memory, asking
+                // the model, running tools, waiting for this person's OK.
+                let run_started = std::time::Instant::now();
                 // Team memory relevant to this request (keyword and, with an
                 // embedding key on the server, semantic search).
                 let memory = match memory_lookup {
                     Some((token, session_id)) => search_team_memory(cx, token, session_id, prompt.clone()).await,
                     None => Vec::new(),
                 };
+                let memory_ms = run_started.elapsed().as_millis();
+                let (mut model_ms, mut tool_ms, mut waiting_ms, mut steps) = (0u128, 0u128, 0u128, 0usize);
                 let mut file_context = String::new();
                 let mut user_content: Vec<MessageContent> = Vec::new();
                 for attachment in attachments {
@@ -8701,6 +8835,7 @@ impl BlueprintPanel {
                         && let Some(brief) = this.update(cx, |panel, _| panel.live_brief(I_MODE_AGENT, None, run_id.as_deref(), true))?
                         && brief.replace("NEW ", "") != last_brief
                     {
+                        log::info!("I-mode share: step {} starts with the team's news at {} ms ({} chars)", turn + 1, epoch_ms(), brief.len());
                         last_brief = brief.replace("NEW ", "");
                         messages.push(LanguageModelRequestMessage {
                             role: Role::User,
@@ -8786,6 +8921,8 @@ impl BlueprintPanel {
                         first_word_after.unwrap_or_default().as_millis(),
                         step_started.elapsed().as_millis(),
                     );
+                    model_ms += step_started.elapsed().as_millis();
+                    steps += 1;
                     total_usage = total_usage + turn_usage;
 
                     if !turn_text.trim().is_empty() {
@@ -8840,6 +8977,7 @@ impl BlueprintPanel {
                                 panel.point_agent_at(path, line.map(|line| line as u32), cx);
                             }
                         })?;
+                        let asked_at = std::time::Instant::now();
                         let approved = if tool_use.name.as_ref() == "run_command" {
                             let command = input["command"].as_str().unwrap_or_default().to_string();
                             let always = this.update(cx, |panel, cx| {
@@ -8931,6 +9069,9 @@ impl BlueprintPanel {
                         } else {
                             None
                         };
+                        // Up to here the step was waiting for this person, if at all.
+                        waiting_ms += asked_at.elapsed().as_millis();
+                        let tool_started = std::time::Instant::now();
                         // In a team session the server is asked first, so this
                         // AI and a teammate's can't both take the same code.
                         let taken = if declined.is_some() {
@@ -8968,6 +9109,14 @@ impl BlueprintPanel {
                                 },
                                 None => None,
                             }
+                        } else {
+                            None
+                        };
+                        // The file as it is before this step writes it, so
+                        // the run can be undone.
+                        let before_write = if approved && taken.is_none() && matches!(tool_use.name.as_ref(), "create_file" | "edit_file") {
+                            let path = input["path"].as_str().unwrap_or_default().to_string();
+                            Some(this.update(cx, |panel, cx| panel.project_file_text(&path, cx))?)
                         } else {
                             None
                         };
@@ -9022,6 +9171,9 @@ impl BlueprintPanel {
                                 "command declined".into(),
                             )
                         };
+                        let tool_took = tool_started.elapsed().as_millis();
+                        tool_ms += tool_took;
+                        log::info!("I-mode AI tool {}: {} ms", tool_use.name, tool_took);
 
                         this.update(cx, |panel, cx| {
                             if let Some(run_id) = run_id.as_deref() {
@@ -9058,6 +9210,12 @@ impl BlueprintPanel {
                                     result.is_error,
                                     cx,
                                 );
+                            }
+                            if let Some((path, content)) = &result.written_file
+                                && !result.is_error
+                                && let Some(before) = before_write.clone()
+                            {
+                                panel.note_run_change(live_id, path, before, content);
                             }
                             if let Some((path, content)) = &result.written_file {
                                 panel.point_agent_at(path, None, cx);
@@ -9104,6 +9262,24 @@ impl BlueprintPanel {
                         reasoning_details: None,
                     });
                 }
+                let total_ms = run_started.elapsed().as_millis();
+                log::info!(
+                    "I-mode AI run ({}): {} ms in all; memory {} ms, model {} ms over {} steps, tools {} ms, waiting for an OK {} ms, the rest {} ms; \
+                     tokens: {} new, {} from cache, {} to cache, {} out; about ${:.4}",
+                    mode.label(),
+                    total_ms,
+                    memory_ms,
+                    model_ms,
+                    steps,
+                    tool_ms,
+                    waiting_ms,
+                    total_ms.saturating_sub(memory_ms + model_ms + tool_ms + waiting_ms),
+                    total_usage.input_tokens,
+                    total_usage.cache_read_input_tokens,
+                    total_usage.cache_creation_input_tokens,
+                    total_usage.output_tokens,
+                    estimate_local_cost_usd(&model, &total_usage).unwrap_or_default(),
+                );
                 Ok((full_reply.trim().to_string(), total_usage, written_this_run, final_answer))
             }
             .await;
@@ -9200,10 +9376,163 @@ impl BlueprintPanel {
                         panel.push_system_message(message.into(), cx);
                     }
                 }
+                panel.offer_run_undo(live_id, cx);
             })
             .log_err();
         });
         self.ask_ai_tasks.push(AiRun { chat: asked_in, live_id, run_id: kept_run_id, done: false, _task: task });
+    }
+
+    /// A project file's text right now: the open editor's, else the disk's.
+    /// `None`: there is no such file.
+    fn project_file_text(&self, path: &str, cx: &App) -> Option<String> {
+        if let Some(editor) = self.open_editor_for(path, cx) {
+            return Some(editor.read(cx).text(cx));
+        }
+        let (_, root) = self.project_root(cx)?;
+        std::fs::read_to_string(root.join(path)).ok().map(shared_text)
+    }
+
+    /// Run `run` changed `path` from `before` to `after`. The first change
+    /// keeps the "before"; later ones only move the "after".
+    fn note_run_change(&mut self, run: u64, path: &str, before: Option<String>, after: &str) {
+        let index = match self.run_changes.iter().position(|changes| changes.id == run) {
+            Some(index) => index,
+            None => {
+                if self.run_changes.len() >= RUN_CHANGES_KEPT {
+                    self.run_changes.remove(0);
+                }
+                self.run_changes.push(RunChanges { id: run, files: Vec::new(), undone: false, offered: false });
+                self.run_changes.len() - 1
+            }
+        };
+        let files = &mut self.run_changes[index].files;
+        match files.iter_mut().find(|file| file.path == path) {
+            Some(file) => file.after = after.to_string(),
+            None => files.push(RunFileChange { path: path.to_string(), before, after: after.to_string() }),
+        }
+    }
+
+    /// The run is over (finished, failed or stopped): if it changed files,
+    /// its line with the undo goes under it, once.
+    fn offer_run_undo(&mut self, run: u64, cx: &mut Context<Self>) {
+        let Some(changes) = self.run_changes.iter_mut().find(|changes| changes.id == run) else {
+            return;
+        };
+        // A file left exactly as it was is no change.
+        changes.files.retain(|file| file.before.as_deref() != Some(file.after.as_str()));
+        if changes.offered || changes.files.is_empty() {
+            return;
+        }
+        changes.offered = true;
+        self.push_conversation(ConversationEntry::RunChanges { run }, cx);
+    }
+
+    /// A teammate removed `path` for the team. This person's copy goes too,
+    /// unless it holds changes of their own.
+    fn team_removed_file(&mut self, path: String, by: String, cx: &mut Context<Self>) {
+        let team_version = self.team_versions.remove(&path);
+        // It's no longer one of the team's files, for anyone's lists.
+        self.team_changes.retain(|change| change.path != path);
+        self.file_sync.remove(&path);
+        self.unsynced_agent_paths.retain(|unsynced| unsynced != &path);
+        cx.notify();
+        if self.is_own_sender(&by) {
+            return;
+        }
+        let Some(mine) = self.project_file_text(&path, cx) else {
+            return;
+        };
+        let name = self.display_name(&by);
+        let file = path.rsplit('/').next().unwrap_or(&path).to_string();
+        if !team_version.is_some_and(|team| same_text(&mine, &team)) {
+            self.push_notice(NoticeTone::Info, format!("{name} removed {file}. Yours has changes, so it stays.").into(), cx);
+            return;
+        }
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let target = root.join(&path);
+        cx.spawn(async move |this, cx| {
+            fs.remove_file(&target, fs::RemoveOptions { recursive: false, ignore_if_not_exists: true }).await?;
+            this.update(cx, |panel, cx| {
+                panel.push_conversation(ConversationEntry::Incoming(format!("{name} removed {file}").into()), cx)
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Puts back what run `run` changed, or applies it again after an undo.
+    /// A file that isn't as the run left it is somebody's newer work: it stays.
+    fn undo_run_changes(&mut self, run: u64, cx: &mut Context<Self>) {
+        let Some((fs, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Some(index) = self.run_changes.iter().position(|changes| changes.id == run) else {
+            return;
+        };
+        let redo = self.run_changes[index].undone;
+        let files = self.run_changes[index].files.clone();
+        let mut writes: Vec<(String, PutBack)> = Vec::new();
+        let mut left: Vec<String> = Vec::new();
+        for file in &files {
+            let current = self.project_file_text(&file.path, cx);
+            match put_back(file, current.as_deref(), redo) {
+                PutBack::Leave => left.push(file.path.clone()),
+                action => writes.push((file.path.clone(), action)),
+            }
+        }
+        if writes.is_empty() {
+            self.push_notice(NoticeTone::Info, put_back_note(&[], &left, redo).into(), cx);
+            return;
+        }
+        self.run_changes[index].undone = !redo;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut done: Vec<String> = Vec::new();
+            let mut removed: Vec<String> = Vec::new();
+            for (path, action) in writes {
+                let file = root.join(&path);
+                if action == PutBack::Remove {
+                    removed.push(path.clone());
+                }
+                let result = match action {
+                    PutBack::Write(text) => {
+                        if let Some(folder) = file.parent() {
+                            fs.create_dir(folder).await.log_err();
+                        }
+                        write_shared(&fs, &file, text).await
+                    }
+                    PutBack::Remove => fs.remove_file(&file, fs::RemoveOptions { recursive: false, ignore_if_not_exists: true }).await,
+                    PutBack::Leave => continue,
+                };
+                match result {
+                    Ok(()) => done.push(path),
+                    Err(error) => {
+                        log::warn!("blueprint: couldn't put {path} back: {error:#}");
+                        left.push(path);
+                    }
+                }
+            }
+            this.update(cx, |panel, cx| {
+                panel.push_notice(NoticeTone::Files, put_back_note(&done, &left, redo).into(), cx);
+                // A file the run created and the team already has goes for
+                // them too, as long as nobody has changed it since.
+                for path in removed.iter().filter(|path| done.contains(path)) {
+                    if let Some(team) = panel.team_versions.get(path).cloned()
+                        && panel.connection == ConnectionState::Connected
+                    {
+                        panel.send_wire_message(
+                            BlueprintMessage::FileDelete { path: path.clone(), base_hash: file_patch::content_hash(&team) },
+                            cx,
+                        );
+                    }
+                }
+                // The team got the run's version of these; it gets this one too.
+                panel.auto_sync_run_files(done, cx);
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     /// The agent wrote `path`: the team doesn't have it until it's synced,
@@ -9410,6 +9739,14 @@ impl BlueprintPanel {
         };
         cx.spawn(async move |this, cx| {
             for path in paths {
+                // A document, a picture or a build leftover isn't text:
+                // nothing to send, and nothing wrong either.
+                if not_synced_as_text(&path) {
+                    if !automatic {
+                        this.update(cx, |panel, cx| panel.push_notice(NoticeTone::Info, not_text_note(&path).into(), cx))?;
+                    }
+                    continue;
+                }
                 // An open editor may hold edits that aren't on disk yet.
                 let open_text = this.read_with(cx, |panel, cx| {
                     panel
@@ -9426,8 +9763,12 @@ impl BlueprintPanel {
                             if !root.join(&path).exists() {
                                 continue;
                             }
-                            log::warn!("blueprint: couldn't read {path} to sync it: {error:#}");
-                            this.update(cx, |panel, cx| panel.push_system_message(format!("Couldn't read {path} to sync it.").into(), cx))?;
+                            // What's left is a file that isn't text. On its
+                            // own that's no news; asked for, it gets a line.
+                            log::info!("blueprint: {path} isn't synced, it doesn't read as text: {error:#}");
+                            if !automatic {
+                                this.update(cx, |panel, cx| panel.push_notice(NoticeTone::Info, not_text_note(&path).into(), cx))?;
+                            }
                             continue;
                         }
                     },
@@ -15200,6 +15541,10 @@ impl BlueprintPanel {
                         None => {}
                     }
                 }
+                ServerNotice::FileDeleted { path, user_id } => self.team_removed_file(path, user_id, cx),
+                ServerNotice::FileDeleteRefused { path } => {
+                    log::info!("blueprint: {path} wasn't removed for the team, their copy has moved on");
+                }
                 ServerNotice::FileAccepted { path, hash } => {
                     if self
                         .unconfirmed_saves
@@ -15367,6 +15712,7 @@ impl BlueprintPanel {
                 }
                 ServerNotice::AgentStep(mut step) => {
                     if !self.is_own_sender(&step.user_id) {
+                        log::info!("I-mode share: heard a teammate's AI step at {} ms: {}", epoch_ms(), step_mark(&step.text));
                         self.step_seq += 1;
                         step.seq = self.step_seq;
                         self.team_agent_steps.push_back(step);
@@ -15703,6 +16049,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::UnflagContext { .. })
             | Ok(BlueprintMessage::AgentRunReview { .. })
             | Ok(BlueprintMessage::SetClaims { .. })
+            | Ok(BlueprintMessage::FileDelete { .. })
             | Ok(BlueprintMessage::ClaimRequest { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
             // into the feed as raw JSON.
@@ -15819,6 +16166,47 @@ impl BlueprintPanel {
                     ),
                     cx,
                 )
+            }
+            ConversationEntry::RunChanges { run } => {
+                let run = *run;
+                let Some(changes) = self.run_changes.iter().find(|changes| changes.id == run) else {
+                    return div().id(id.clone()).into_any_element();
+                };
+                let count = changes.files.len();
+                let undone = changes.undone;
+                let files = if count == 1 {
+                    changes.files[0].path.rsplit('/').next().unwrap_or_default().to_string()
+                } else {
+                    format!("{count} files")
+                };
+                h_flex()
+                    .id(id.clone())
+                    .w_full()
+                    .px_2()
+                    .gap_1p5()
+                    .child(Icon::new(if undone { IconName::Undo } else { IconName::Pencil }).size(IconSize::XSmall).color(Color::Muted))
+                    .child(
+                        Label::new(if undone { format!("{files} put back") } else { format!("Your AI changed {files}") })
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("blueprint_run_undo_{run}")),
+                            if undone { IconName::RotateCw } else { IconName::Undo },
+                        )
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(if undone {
+                            "Apply your AI's changes again"
+                        } else {
+                            "Undo: put the files back as they were before this run. Commands it ran aren't undone."
+                        }))
+                        .on_click(cx.listener(move |panel, _, _, cx| panel.undo_run_changes(run, cx))),
+                    )
+                    .into_any_element()
             }
             ConversationEntry::System(text) => status_line(IconName::Info, Color::Muted, text.clone()),
             ConversationEntry::Notice { tone, text } => {
@@ -16095,57 +16483,19 @@ impl BlueprintPanel {
                                         })),
                                 )
                             })
-                            .when(*applied && !is_own && !outdated && previous.is_some() && differs && self.confirm_restore != Some(index), |this| {
+                            .when(*applied && !is_own && !outdated && previous.is_some() && differs, |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!("blueprint_sync_restore_{index}")), "Undo")
                                         .label_size(LabelSize::Small)
-                                        .tooltip(Tooltip::text("Put your version back"))
+                                        .tooltip(Tooltip::text("Put your version back on your computer. Theirs waits here: view, merge or take it."))
                                         .on_click(cx.listener(move |panel, _, _window, cx| {
-                                            // Auto sharing sends it on to everyone: ask first.
-                                            if panel.share_mode == Some(ShareMode::EverySave) {
-                                                panel.confirm_restore = Some(index);
-                                                // The card grows: re-measure it, or the new
-                                                // buttons sit outside its clickable area.
-                                                panel.conversation_entry_changed(index, cx);
-                                            } else {
-                                                panel.switch_synced_version(index, false, cx);
-                                            }
+                                            // Only this person's copy changes: the team keeps
+                                            // the teammate's version until a merge says otherwise.
+                                            panel.switch_synced_version(index, false, cx);
                                         })),
                                 )
                             }),
                     )
-                    .when(self.confirm_restore == Some(index), |this| {
-                        this.child(
-                            v_flex()
-                                .gap_1()
-                                .child(muted_text(
-                                    "Auto sharing is on, so this puts your old version back for everyone in the session too.",
-                                    cx,
-                                ))
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .child(
-                                            Button::new(SharedString::from(format!("blueprint_sync_restore_yes_{index}")), "Restore for everyone")
-                                                .label_size(LabelSize::Small)
-                                                .style(ButtonStyle::Filled)
-                                                .on_click(cx.listener(move |panel, _, _window, cx| {
-                                                    panel.confirm_restore = None;
-                                                    panel.switch_synced_version(index, false, cx);
-                                                    panel.conversation_entry_changed(index, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!("blueprint_sync_restore_no_{index}")), "Cancel")
-                                                .label_size(LabelSize::Small)
-                                                .on_click(cx.listener(move |panel, _, _window, cx| {
-                                                    panel.confirm_restore = None;
-                                                    panel.conversation_entry_changed(index, cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                    })
                     .into_any_element()
             }
             ConversationEntry::CommandApproval {
@@ -16206,6 +16556,8 @@ impl BlueprintPanel {
                 let approval_id = *approval_id;
                 let colors = cx.theme().colors();
                 let site = site.clone();
+                // A search sends words and reads results; a page check opens a browser.
+                let searching = site.as_ref() == SEARCH_HOST;
                 v_flex()
                     .id(id)
                     .mx_2()
@@ -16219,12 +16571,23 @@ impl BlueprintPanel {
                         h_flex()
                             .gap_1()
                             .child(Icon::new(IconName::ToolWeb).size(IconSize::Small).color(Color::Muted))
-                            .child(Label::new(format!("Your AI wants to open {site}")).size(LabelSize::Small)),
+                            .child(
+                                Label::new(if searching {
+                                    "Your AI wants to search the web".to_string()
+                                } else {
+                                    format!("Your AI wants to open {site}")
+                                })
+                                .size(LabelSize::Small),
+                            ),
                     )
                     .child(
-                        Label::new("It's a website, not your app on this computer. It opens in a private browser with no saved logins, and the AI may click and type there.")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
+                        Label::new(if searching {
+                            format!("Its search words go to {site}. It reads the results.")
+                        } else {
+                            "It's a website, not your app on this computer. It opens in a private browser with no saved logins, and the AI may click and type there.".to_string()
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
                     )
                     .child(match decision {
                         None => h_flex()
@@ -16232,21 +16595,31 @@ impl BlueprintPanel {
                             .gap_1()
                             .justify_end()
                             .child(
-                                Button::new(SharedString::from(format!("blueprint_site_deny_{approval_id}")), "Don't open")
+                                Button::new(
+                                    SharedString::from(format!("blueprint_site_deny_{approval_id}")),
+                                    if searching { "Don't search" } else { "Don't open" },
+                                )
                                     .on_click(cx.listener(move |panel, _, _window, cx| {
                                         panel.resolve_command_approval(approval_id, false, cx);
                                     })),
                             )
                             .child(
                                 Button::new(SharedString::from(format!("blueprint_site_always_{approval_id}")), "Always allow")
-                                    .tooltip(Tooltip::text(format!("Open pages on {site} without asking, until you close this window")))
+                                    .tooltip(Tooltip::text(if searching {
+                                        "Search the web without asking. The shield takes it back.".to_string()
+                                    } else {
+                                        format!("Open pages on {site} without asking. The shield takes it back.")
+                                    }))
                                     .on_click(cx.listener({
                                         let site = site.clone();
                                         move |panel, _, _window, cx| panel.allow_site(approval_id, &site, cx)
                                     })),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("blueprint_site_once_{approval_id}")), "Open once")
+                                Button::new(
+                                    SharedString::from(format!("blueprint_site_once_{approval_id}")),
+                                    if searching { "Search once" } else { "Open once" },
+                                )
                                     .style(ButtonStyle::Filled)
                                     .on_click(cx.listener(move |panel, _, _window, cx| {
                                         panel.resolve_command_approval(approval_id, true, cx);
@@ -16254,7 +16627,10 @@ impl BlueprintPanel {
                             )
                             .into_any_element(),
                         Some(true) => Label::new("Allowed").size(LabelSize::Small).color(Color::Success).into_any_element(),
-                        Some(false) => Label::new("Not opened").size(LabelSize::Small).color(Color::Muted).into_any_element(),
+                        Some(false) => Label::new(if searching { "Not searched" } else { "Not opened" })
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .into_any_element(),
                     })
                     .into_any_element()
             }
@@ -18555,7 +18931,9 @@ impl BlueprintPanel {
             items.extend(self.render_outgoing_impacts(cx));
             items.extend(self.render_intents(cx));
         }
-        items.extend(self.feed_runs(cx));
+        // Runs of people who are in the session sit under them; what's
+        // left is the work of people who have gone.
+        items.extend(self.feed_runs(None, cx));
         items.push(self.render_files_section(true, cx).into_any_element());
         if everyone || self.test_runs.last().is_some_and(|run| self.in_focus(&run.sender)) {
             items.extend(self.feed_tests(cx));
@@ -18837,6 +19215,12 @@ impl BlueprintPanel {
                     })
                     .into_any_element(),
             );
+            // Their AI's work hangs off them, on a line of their own
+            // colour: the same tree Track draws.
+            let runs = self.feed_runs(Some(&person), cx);
+            if !runs.is_empty() {
+                items.push(v_flex().ml_3().pl_4().gap_1().border_l_1().border_color(color).children(runs).into_any_element());
+            }
         }
         items
     }
@@ -19301,20 +19685,32 @@ impl BlueprintPanel {
 
     /// Each AI's recent work, one item per run: whose AI and what it set out
     /// to do, the files it changed as branches, and reviews as icons.
-    fn feed_runs(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+    /// The newest AI runs as rows: one person's (`of`), which go under
+    /// that person, or, with nobody named, those of people no longer here.
+    fn feed_runs(&self, of: Option<&str>, cx: &Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme().colors();
         let in_session = self.connection == ConnectionState::Connected;
+        let people = self.team_people();
         self.agent_runs
             .iter()
             .rev()
             .filter(|run| self.in_focus(&run.user_id))
-            .take(5)
+            .filter(|run| match of {
+                Some(person) => self.same_person(&run.user_id, person),
+                None => !people.iter().any(|person| self.same_person(&run.user_id, person)),
+            })
+            .take(if of.is_some() { 3 } else { 5 })
             .map(|run| {
                 let own = run.user_id == LOCAL_SENDER_ID;
                 let key = format!("{}/{}", run.user_id, run.run_id);
                 let expanded = self.expanded_runs.contains(&key);
                 let (status_icon, status_color, status_label) = run_status_look(&run.status);
-                let who = if own { "Your AI".to_string() } else { format!("{}'s AI", self.display_name(&run.user_id)) };
+                // Under its person the name is already said.
+                let who = match (of.is_some(), own) {
+                    (true, _) => "AI".to_string(),
+                    (false, true) => "Your AI".to_string(),
+                    (false, false) => format!("{}'s AI", self.display_name(&run.user_id)),
+                };
                 let accepted: Vec<&RunReviewRecord> = run.accepted_by().collect();
                 let changes: Vec<&RunReviewRecord> = run.changes_from().collect();
                 let my_verdict = run.reviews.iter().find(|review| self.is_own_sender(&review.reviewer_id)).map(|review| review.verdict.clone());
@@ -22041,6 +22437,35 @@ fn ensure_no_symlink_escape(
 /// Files that conventionally hold credentials. An agent's replies and the
 /// files it writes are shared with the whole session, so these never pass
 /// through an agent or a sync.
+/// File endings that are never text: documents, pictures, sound and video,
+/// archives, compiled code, fonts, databases.
+const NOT_TEXT_ENDINGS: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "pages", "numbers", "png", "jpg", "jpeg",
+    "gif", "webp", "bmp", "ico", "icns", "tif", "tiff", "heic", "psd", "mp3", "wav", "m4a", "ogg", "flac", "mp4", "mov",
+    "avi", "mkv", "webm", "zip", "gz", "tgz", "tar", "bz2", "xz", "7z", "rar", "jar", "war", "dmg", "iso", "exe", "dll",
+    "so", "dylib", "a", "o", "obj", "class", "pyc", "pyo", "wasm", "bin", "db", "sqlite", "sqlite3", "ttf", "otf",
+    "woff", "woff2", "eot",
+];
+
+/// Folders tools fill on their own; nobody writes them, nobody needs them sent.
+const LEFTOVER_FOLDERS: &[&str] =
+    &["__pycache__", "node_modules", ".venv", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle", ".idea"];
+
+/// A file that never goes to the team as text: a build leftover, or a file
+/// that isn't text at all. The AI still reads documents with `read_document`.
+fn not_synced_as_text(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.split('/').rev();
+    let name = parts.next().unwrap_or_default();
+    let ending = name.rsplit_once('.').map(|(_, ending)| ending).unwrap_or_default();
+    name == ".ds_store" || NOT_TEXT_ENDINGS.contains(&ending) || parts.any(|folder| LEFTOVER_FOLDERS.contains(&folder))
+}
+
+/// What someone reads after asking to sync a file that isn't text.
+fn not_text_note(path: &str) -> String {
+    format!("{path} isn't text, so it stays on your computer.")
+}
+
 fn is_sensitive_path(path: &str) -> bool {
     if path.starts_with(".i-ide/") {
         return true;
@@ -23418,6 +23843,8 @@ fn path_outside_project(path: &str, root: Option<&std::path::Path>) -> bool {
 /// The search engine the AI's web search goes through. Its public results
 /// page needs no account or key.
 const SEARCH_SITE: &str = "https://duckduckgo.com/";
+/// The search site as the ask-first card names it.
+const SEARCH_HOST: &str = "duckduckgo.com";
 const SEARCH_PAGE: &str = "https://html.duckduckgo.com/html/";
 const SEARCH_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
@@ -23977,22 +24404,53 @@ fn replay_shared_buffer(
 /// user, so it stays correct as pricing changes without a second place to
 /// update. `None` when the provider doesn't advertise pricing at all.
 fn estimate_local_cost_usd(model: &LanguageModel, usage: &TokenUsage) -> Option<f64> {
-    match model.cost_info.as_ref()? {
-        LanguageModelCostInfo::TokenCost {
+    let model_id = model.id.0.as_ref();
+    let (input_per_1m, output_per_1m) = match model.cost_info.as_ref() {
+        Some(LanguageModelCostInfo::TokenCost {
             input_token_cost_per_1m,
             output_token_cost_per_1m,
-        } => Some(
-            // A cache write costs a quarter more than a new input token. A
-            // cache read costs a fraction of one, and the fraction depends
-            // on the model.
-            ((usage.input_tokens as f64
-                + usage.cache_read_input_tokens as f64 * cache_read_fraction(model.id.0.as_ref())
-                + usage.cache_creation_input_tokens as f64 * 1.25)
-                / 1_000_000.0)
-                * input_token_cost_per_1m
-                + (usage.output_tokens as f64 / 1_000_000.0) * output_token_cost_per_1m,
-        ),
-        LanguageModelCostInfo::RequestCost { cost_per_request } => Some(*cost_per_request),
+        }) => (*input_token_cost_per_1m, *output_token_cost_per_1m),
+        Some(LanguageModelCostInfo::RequestCost { cost_per_request }) => return Some(*cost_per_request),
+        // The provider didn't say: Anthropic's own price list, for its models.
+        None => listed_token_prices(model_id)?,
+    };
+    Some(token_cost_usd(usage, model_id, input_per_1m, output_per_1m))
+}
+
+/// What `usage` costs at these prices per million tokens. A cache write
+/// costs a quarter more than a new input token; a cache read costs a
+/// fraction of one, and the fraction depends on the model.
+fn token_cost_usd(usage: &TokenUsage, model_id: &str, input_per_1m: f64, output_per_1m: f64) -> f64 {
+    ((usage.input_tokens as f64
+        + usage.cache_read_input_tokens as f64 * cache_read_fraction(model_id)
+        + usage.cache_creation_input_tokens as f64 * 1.25)
+        / 1_000_000.0)
+        * input_per_1m
+        + (usage.output_tokens as f64 / 1_000_000.0) * output_per_1m
+}
+
+/// Anthropic's listed prices in dollars per million tokens (input, output),
+/// by model id, for when the provider doesn't give any. `None` for a model
+/// that isn't on the list: no number is better than a made-up one.
+fn listed_token_prices(model_id: &str) -> Option<(f64, f64)> {
+    let id = model_id.to_ascii_lowercase();
+    let is = |names: &[&str]| names.iter().any(|name| id.contains(name));
+    if is(&["fable-5-2", "mythos-5-2"]) {
+        Some((8.0, 40.0))
+    } else if is(&["fable-5", "mythos-5"]) {
+        Some((10.0, 50.0))
+    } else if is(&["opus-5-5"]) {
+        Some((4.0, 20.0))
+    } else if is(&["opus-5", "opus-4-8"]) {
+        Some((5.0, 25.0))
+    } else if is(&["sonnet-5"]) {
+        Some((2.0, 10.0))
+    } else if is(&["sonnet-4"]) {
+        Some((3.0, 15.0))
+    } else if is(&["haiku-4-5"]) {
+        Some((1.0, 5.0))
+    } else {
+        None
     }
 }
 
@@ -26083,6 +26541,90 @@ mod tests {
         assert_eq!(agent_mention_prompt("hi team"), None);
         assert_eq!(agent_mention_prompt("@agentic stuff"), None);
         assert_eq!(agent_mention_prompt("email@agent.com"), None);
+    }
+
+    #[test]
+    fn documents_and_leftovers_are_not_synced_as_text() {
+        for path in [
+            "docs/budget.xlsx",
+            "docs/Kickoff.PPTX",
+            "docs/shipping-policy.pdf",
+            "shop/__pycache__/cart.cpython-315.pyc",
+            "web/node_modules/left-pad/index.js",
+            "assets/logo.png",
+            ".DS_Store",
+            "design/.DS_Store",
+        ] {
+            assert!(not_synced_as_text(path), "{path}");
+        }
+        for path in ["shop/cart.py", "README.md", "assets/logo.svg", "Cargo.lock", "docs/notes.txt", "Makefile", "pdf/readme.md"] {
+            assert!(!not_synced_as_text(path), "{path}");
+        }
+        assert_eq!(not_text_note("docs/budget.xlsx"), "docs/budget.xlsx isn't text, so it stays on your computer.");
+        assert_eq!(NoticeTone::of(&not_text_note("a.pdf")), NoticeTone::Info);
+    }
+
+    #[test]
+    fn undo_puts_a_run_back_and_never_overwrites_newer_work() {
+        let edited = RunFileChange { path: "shop/cart.py".into(), before: Some("a = 1\n".into()), after: "a = 2\n".into() };
+        let created = RunFileChange { path: "shop/new.py".into(), before: None, after: "b = 1\n".into() };
+        // Undo: an edited file gets its old text, a created one goes away.
+        assert_eq!(put_back(&edited, Some("a = 2\n"), false), PutBack::Write("a = 1\n".into()));
+        assert_eq!(put_back(&created, Some("b = 1\n"), false), PutBack::Remove);
+        // A save that only tidied line ends or trailing space isn't a change.
+        assert_eq!(put_back(&edited, Some("a = 2  \r\n\n"), false), PutBack::Write("a = 1\n".into()));
+        // Somebody changed it since, or it's gone: it stays.
+        assert_eq!(put_back(&edited, Some("a = 3\n"), false), PutBack::Leave);
+        assert_eq!(put_back(&edited, None, false), PutBack::Leave);
+        // Redo is the same the other way round.
+        assert_eq!(put_back(&edited, Some("a = 1\n"), true), PutBack::Write("a = 2\n".into()));
+        assert_eq!(put_back(&created, None, true), PutBack::Write("b = 1\n".into()));
+        assert_eq!(put_back(&created, Some("mine\n"), true), PutBack::Leave);
+
+        let one = vec!["shop/cart.py".to_string()];
+        let two = vec!["shop/cart.py".to_string(), "shop/new.py".to_string()];
+        assert_eq!(put_back_note(&one, &[], false), "Put cart.py back as it was.");
+        assert_eq!(put_back_note(&two, &[], false), "Put 2 files back as they were.");
+        assert_eq!(put_back_note(&one, &[], true), "Your AI's change is back in cart.py.");
+        assert_eq!(
+            put_back_note(&one, &["shop/money.py".to_string()], false),
+            "Put cart.py back as it was. money.py changed since, so it stays as it is."
+        );
+        assert_eq!(put_back_note(&[], &two, false), "cart.py, new.py changed since, so they stay as they are.");
+        assert_eq!(NoticeTone::of(&put_back_note(&one, &[], false)), NoticeTone::Info);
+    }
+
+    #[test]
+    fn a_run_is_priced_from_the_list_when_the_provider_gives_no_price() {
+        assert_eq!(listed_token_prices("claude-sonnet-5-5"), Some((2.0, 10.0)));
+        assert_eq!(listed_token_prices("claude-opus-5-5"), Some((4.0, 20.0)));
+        assert_eq!(listed_token_prices("claude-fable-5-2"), Some((8.0, 40.0)));
+        assert_eq!(listed_token_prices("claude-sonnet-4-6"), Some((3.0, 15.0)));
+        assert_eq!(listed_token_prices("some-other-model"), None);
+        // The measured gift-wrap run: 16 new, 18,619 read from cache, 8,319 written to it, 1,471 out.
+        let usage = TokenUsage {
+            input_tokens: 16,
+            output_tokens: 1471,
+            cache_creation_input_tokens: 8319,
+            cache_read_input_tokens: 18619,
+        };
+        let cost = token_cost_usd(&usage, "claude-sonnet-5-5", 2.0, 10.0);
+        assert!((cost - 0.0374).abs() < 0.0005, "{cost}");
+        // Uncached, the same run would cost more.
+        let uncached = TokenUsage { input_tokens: 16 + 8319 + 18619, output_tokens: 1471, ..Default::default() };
+        assert!(token_cost_usd(&uncached, "claude-sonnet-5-5", 2.0, 10.0) > cost);
+    }
+
+    #[test]
+    fn ask_mode_reads_but_never_writes() {
+        // Ask and Plan get the same read-only tools; none of them changes a file or runs a command.
+        for tool in ["create_file", "edit_file", "run_command", "delete_file", "rename_symbol"] {
+            assert!(!PLAN_MODE_TOOLS.contains(&tool), "{tool}");
+        }
+        for tool in ["read_file", "list_files", "find_code", "read_document", "web_search"] {
+            assert!(PLAN_MODE_TOOLS.contains(&tool), "{tool}");
+        }
+        assert!(ChatMode::Ask.system_prompt().contains("look before you answer"));
     }
 
     #[test]
