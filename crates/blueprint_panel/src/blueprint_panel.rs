@@ -22981,13 +22981,11 @@ fn attachment_from_path(path: &std::path::Path) -> Option<PendingAttachment> {
     Some(PendingAttachment::File { name, content })
 }
 
-/// What the chat says about files that couldn't be attached.
+/// What the chat says about files that couldn't be attached. Each name is
+/// in quotes: a file may be called anything, the app's own name included.
 fn not_attached_note(names: &[String]) -> String {
-    format!(
-        "{} {} attached: not a picture, text or a document I-IDE can read.",
-        names.join(", "),
-        if names.len() == 1 { "wasn't" } else { "weren't" }
-    )
+    let quoted: Vec<String> = names.iter().map(|name| format!("\u{201c}{name}\u{201d}")).collect();
+    format!("{} can't be attached. Pictures, text and documents can.", quoted.join(", "))
 }
 
 /// Whose version a restore went back to, as it reads in a sentence:
@@ -27387,9 +27385,10 @@ mod tests {
         // Neither a picture nor text: left out, and the chat says so.
         assert!(attachment_from_path(&root.join("app.bin")).is_none());
         assert!(attachment_from_path(&root.join("missing.txt")).is_none());
+        assert_eq!(not_attached_note(&["app.bin".to_string()]), "\u{201c}app.bin\u{201d} can't be attached. Pictures, text and documents can.");
         assert_eq!(
-            not_attached_note(&["app.bin".to_string()]),
-            "app.bin wasn't attached: not a picture, text or a document I-IDE can read."
+            not_attached_note(&["I".to_string(), "a.zip".to_string()]),
+            "\u{201c}I\u{201d}, \u{201c}a.zip\u{201d} can't be attached. Pictures, text and documents can."
         );
         // A very long file brings only its start.
         std::fs::write(root.join("long.txt"), "x".repeat(ATTACHMENT_MAX_CHARS + 50)).unwrap();
