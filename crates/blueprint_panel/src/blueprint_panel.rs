@@ -9767,6 +9767,9 @@ impl BlueprintPanel {
         let team_version = self.team_versions.remove(&path);
         // It's no longer one of the team's files, for anyone's lists.
         self.team_changes.retain(|change| change.path != path);
+        self.session_changes.retain(|change| change.path != path);
+        self.tracked_files.remove(&path);
+        self.unsent_outlines.remove(&path);
         self.file_sync.remove(&path);
         self.unsynced_agent_paths.retain(|unsynced| unsynced != &path);
         cx.notify();
@@ -21586,9 +21589,10 @@ impl BlueprintPanel {
         let offer_a_session = CollabModeSetting::is_multi_user(cx)
             && self.connection == ConnectionState::Disconnected
             && self.session_form.is_none();
-        // One line saying why the session is gone (its owner ended it) still
-        // leaves room for the way into the next one.
-        let after_a_notice = self.conversation.len() == 1 && matches!(self.conversation.first(), Some(ConversationEntry::Notice { .. }));
+        // Lines saying why there is no session (its owner ended it, a join
+        // was refused) still leave room for the way into the next one.
+        let after_a_notice =
+            !self.conversation.is_empty() && self.conversation.iter().all(|entry| matches!(entry, ConversationEntry::Notice { .. }));
         let mut working: Vec<(&String, &AgentActivity)> = self
             .peer_agent_activity
             .iter()
