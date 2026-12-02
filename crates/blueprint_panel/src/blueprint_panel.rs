@@ -7533,6 +7533,33 @@ impl BlueprintPanel {
             self.push_system_message("Enter a join code or an invite link.".into(), cx);
             return;
         }
+        // The code is taken, so the box is empty next time: a new code
+        // pasted after a failed try never lands on the end of the old one.
+        self.join_session_editor.update(cx, |editor, cx| editor.clear(window, cx));
+        // In a session already: a code that doesn't work must not cost the
+        // session you're in, so the code is checked before leaving it.
+        if self.connection == ConnectionState::Connected && looks_like_join_code(&invite) {
+            let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
+                return;
+            };
+            self.session_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let checked = resolve_join_code(cx, token, &invite).await;
+                this.update_in(cx, |panel, window, cx| {
+                    panel.session_task = None;
+                    match checked {
+                        Ok(invite) => panel.join_checked(invite, window, cx),
+                        Err(error) => panel.push_system_message(format!("Couldn't join: {error}").into(), cx),
+                    }
+                })
+                .log_err();
+            }));
+            return;
+        }
+        self.join_checked(invite, window, cx);
+    }
+
+    /// Leaves the session this window is in, if any, and joins the other.
+    fn join_checked(&mut self, invite: String, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_for_another_session(cx);
         // Typed in a window with a project: that project is where it joins.
         // A window with nothing open gets the session's own folder.
