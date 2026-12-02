@@ -339,6 +339,26 @@ pub fn finish_turn(cx: &mut App, agent: LocalAgent) {
     }
 }
 
+/// Drops what finished agents still hold on files where `nothing_left` says
+/// there is nothing of theirs any more: the file was removed, or put back
+/// as the team has it. An agent still working keeps its claim.
+pub fn release_finished(cx: &mut App, nothing_left: impl Fn(&str) -> bool) {
+    let claims = cx.default_global::<FileClaims>();
+    let mut emptied: Vec<String> = Vec::new();
+    for (path, held) in claims.local.iter_mut() {
+        if held.iter().any(|claim| !claim.working) && nothing_left(path) {
+            held.retain(|claim| claim.working);
+            if held.is_empty() {
+                emptied.push(path.clone());
+            }
+        }
+    }
+    for path in emptied {
+        claims.local.remove(&path);
+        claims.confirmed.remove(&path);
+    }
+}
+
 pub fn release_local(cx: &mut App, path: &str) {
     let claims = cx.default_global::<FileClaims>();
     claims.local.remove(path);

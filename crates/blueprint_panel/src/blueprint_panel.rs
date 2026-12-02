@@ -161,10 +161,10 @@ impl SharingLevel {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Off => "Share nothing",
-            Self::Actions => "Share actions",
-            Self::Reasoning => "Share actions and reasoning",
-            Self::Everything => "Share everything",
+            Self::Off => "Nothing",
+            Self::Actions => "Steps",
+            Self::Reasoning => "Steps and why",
+            Self::Everything => "Everything",
         }
     }
 
@@ -847,9 +847,9 @@ impl ShareMode {
 
     fn label(self) -> &'static str {
         match self {
-            ShareMode::EverySave => "Every save",
-            ShareMode::AgentsFinished => "After my AI",
-            ShareMode::Manual => "On Sync",
+            ShareMode::EverySave => "On every save",
+            ShareMode::AgentsFinished => "When my AI is done",
+            ShareMode::Manual => "When I press sync",
         }
     }
 }
@@ -970,8 +970,7 @@ fn path_is_private(path: &str, private_paths: &[String]) -> bool {
 const JOIN_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What sync means for someone's code, shown before they create or join.
-const SYNC_DATA_NOTICE: &str = "This session's chat, plans and synced code are stored on I-IDE's server. \
-     Text sent to shared AI features, including chat when the team AI is listening, goes to the AI provider.";
+const SYNC_DATA_NOTICE: &str = "Chat and synced files are kept on I-IDE's server. Shared AI features send text to the AI provider.";
 
 /// One chat inside the session, besides the first ("Main").
 #[derive(Clone, Debug, Deserialize)]
@@ -1526,6 +1525,8 @@ pub async fn add_at_startup(workspace: WeakEntity<Workspace>, mut cx: AsyncWindo
 }
 
 pub fn init(cx: &mut App) {
+    // A PDF, a Word file, slides or a spreadsheet opens as the text in it.
+    workspace::register_project_item::<DocumentView>(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|workspace, _: &ToggleTeamActivity, window, cx| {
             if workspace.toggle_panel_focus::<TeamActivityPanel>(window, cx)
@@ -1854,6 +1855,17 @@ enum BlueprintMessage {
     },
     // The owner ends the session for everyone.
     EndSession,
+    // A document or picture, whole, as base64: files that aren't text.
+    FileBlob {
+        path: String,
+        data: String,
+    },
+    // Which documents and pictures the team has.
+    BlobsRequest,
+    // One of them, whole.
+    BlobGet {
+        path: String,
+    },
     // A file removed for the team: only the version named by `base_hash`,
     // so a teammate's newer change is never thrown away.
     FileDelete {
@@ -2513,6 +2525,23 @@ enum ServerNotice {
     SessionEnded {
         user_id: String,
     },
+    // A teammate's document or picture, whole.
+    FileBlob {
+        path: String,
+        data: String,
+        hash: String,
+        #[serde(default)]
+        user_id: String,
+    },
+    // The documents and pictures the team has, by path and version.
+    SessionBlobs {
+        files: Vec<BlobListing>,
+    },
+    // The server took this person's document or picture.
+    FileBlobAccepted {
+        path: String,
+        hash: String,
+    },
     // Someone removed a file for the team.
     FileDeleted {
         path: String,
@@ -2783,9 +2812,9 @@ impl RunMode {
 
     fn label(self) -> &'static str {
         match self {
-            RunMode::Ask => "Ask every time",
-            RunMode::Sandbox => "Run in sandbox",
-            RunMode::Everything => "Run everything",
+            RunMode::Ask => "Ask first",
+            RunMode::Sandbox => "In this project",
+            RunMode::Everything => "Anywhere",
         }
     }
 }
@@ -2802,7 +2831,23 @@ struct SavedAiPermissions {
     commands: Vec<String>,
     #[serde(default)]
     sites: Vec<String>,
+    /// This person picked the mode themselves. Until they do, commands run
+    /// in the sandbox: the mode saved before that was never a choice.
+    #[serde(default)]
+    chosen: bool,
+    /// They have been told once that commands run without asking.
+    #[serde(default)]
+    told: bool,
 }
+
+/// How commands run for someone with these saved permissions: what they
+/// chose, or the sandbox if they never chose.
+fn starting_run_mode(saved: &SavedAiPermissions) -> RunMode {
+    if saved.chosen { RunMode::from_key(&saved.mode) } else { RunMode::Sandbox }
+}
+
+/// What someone reads the first time a command runs without a click.
+const SANDBOX_DEFAULT_NOTE: &str = "Commands run inside this project without asking. Delete and push still ask. The shield changes this.";
 
 /// What this person let their AI do without asking, from last time.
 fn load_ai_permissions(cx: &App) -> SavedAiPermissions {
@@ -3437,6 +3482,14 @@ pub struct BlueprintPanel {
     server_has_safeguards: bool,
     // The server answers "may this agent change this code?" before it does.
     server_confirms_claims: bool,
+    /// This person picked how commands run; until then it's the sandbox.
+    run_mode_chosen: bool,
+    /// They were told once that commands run without asking.
+    sandbox_default_told: bool,
+    /// The server passes documents and pictures on whole.
+    server_takes_whole_files: bool,
+    /// The team's version of each document and picture, as far as this app knows: path to version.
+    team_blobs: HashMap<String, String>,
     // Teammates' task files this person let their AI change, until the
     // window closes.
     allowed_teammate_files: HashSet<String>,
@@ -3924,6 +3977,8 @@ impl BlueprintPanel {
                 decision_check: None,
                 server_has_safeguards: false,
                 server_confirms_claims: false,
+                server_takes_whole_files: false,
+                team_blobs: HashMap::default(),
                 allowed_teammate_files: HashSet::default(),
                 claim_replies: HashMap::default(),
                 next_claim_request: 1,
@@ -3959,7 +4014,9 @@ impl BlueprintPanel {
                 next_i_mode_turn: 1,
                 i_mode_turns_seen: Default::default(),
                 always_run_commands: load_ai_permissions(cx).commands.into_iter().collect(),
-                run_mode: RunMode::from_key(&load_ai_permissions(cx).mode),
+                run_mode: starting_run_mode(&load_ai_permissions(cx)),
+                run_mode_chosen: load_ai_permissions(cx).chosen,
+                sandbox_default_told: load_ai_permissions(cx).told,
                 allowed_sites: load_ai_permissions(cx).sites.into_iter().collect(),
                 partner_waiting: None,
                 decisions: Vec::new(),
@@ -5031,7 +5088,7 @@ impl BlueprintPanel {
                             if may_close {
                                 let panel = weak_panel.clone();
                                 let id = active.clone();
-                                menu = menu.entry("Close this chat for everyone", None, move |_, cx| {
+                                menu = menu.entry("Close chat", None, move |_, cx| {
                                     let id = id.clone();
                                     panel.update(cx, |panel, cx| panel.close_chat(id, cx)).ok();
                                 });
@@ -5265,7 +5322,7 @@ impl BlueprintPanel {
         self.sharing_level = level;
         self.sharing_paused = false;
         self.save_sharing_preference(sharing_level_key, level.key().to_string(), cx);
-        self.push_notice(NoticeTone::Setting, format!("Agents share: {}", level.label().to_lowercase()).into(), cx);
+        self.push_notice(NoticeTone::Setting, format!("My AI shows: {}", level.label().to_lowercase()).into(), cx);
     }
 
     fn toggle_sharing_paused(&mut self, cx: &mut Context<Self>) {
@@ -6163,6 +6220,8 @@ impl BlueprintPanel {
             let worktree = worktree.read(cx);
             let mut added = false;
             let mut held = Vec::new();
+            // Documents and pictures to send whole, once the list is read.
+            let mut whole: Vec<String> = Vec::new();
             for (path, _, change) in changes.iter() {
                 if !matches!(
                     change,
@@ -6180,8 +6239,21 @@ impl BlueprintPanel {
                     || entry.size as usize > AUTO_SHARE_MAX_BYTES
                     || path.starts_with(".git/")
                     || path.starts_with(".i-ide/")
-                    || not_synced_as_text(&path)
                 {
+                    continue;
+                }
+                // A document or a picture goes to the team whole; other
+                // files that aren't text stay here.
+                if not_synced_as_text(&path) {
+                    if sent_whole(&path)
+                        && panel.connection == ConnectionState::Connected
+                        && panel.share_mode == Some(ShareMode::EverySave)
+                        && !panel.sharing_paused
+                        && !is_sensitive_path(&path)
+                        && !path_is_private(&path, &panel.private_paths)
+                    {
+                        whole.push(path);
+                    }
                     continue;
                 }
                 if is_sensitive_path(&path) || path_is_private(&path, &panel.private_paths) {
@@ -6196,6 +6268,9 @@ impl BlueprintPanel {
             }
             for path in held {
                 panel.set_file_sync(&path, FileSyncState::HeldBack, None, cx);
+            }
+            for path in whole {
+                panel.share_whole_file(path, true, cx);
             }
             if added {
                 panel.save_share_task = Some(cx.spawn(async move |this, cx| {
@@ -7340,14 +7415,30 @@ impl BlueprintPanel {
         self.presence_refresh_task = Some(task);
     }
 
+    /// In a session and starting or joining another: this window leaves the
+    /// current one first. The person stays a member of it and can come back
+    /// with its code.
+    fn leave_for_another_session(&mut self, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        self.cancel_join(cx);
+        self.remember_session(None, cx);
+        self.disconnect(cx);
+        self.conversation.clear();
+        self.conversation_list.reset(0);
+        self.forget_chats();
+    }
+
     fn create_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
+        if self.session_task.is_some() || self.connection == ConnectionState::Connecting {
             return;
         }
         let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
             self.push_system_message("Sign in to start a session.".into(), cx);
             return;
         };
+        self.leave_for_another_session(cx);
         let name = self.session_name_editor.read(cx).text(cx).trim().to_string();
         let name = if name.is_empty() { "New Session".to_string() } else { name };
         let display_name = name.clone();
@@ -7395,7 +7486,7 @@ impl BlueprintPanel {
     }
 
     fn join_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session_task.is_some() || self.connection != ConnectionState::Disconnected {
+        if self.session_task.is_some() || self.connection == ConnectionState::Connecting {
             return;
         }
         if !matches!(self.auth, AuthState::LoggedIn { .. }) {
@@ -7409,6 +7500,7 @@ impl BlueprintPanel {
             self.push_system_message("Enter a join code or an invite link.".into(), cx);
             return;
         }
+        self.leave_for_another_session(cx);
         // Typed in a window with a project: that project is where it joins.
         // A window with nothing open gets the session's own folder.
         let here = self.workspace.read_with(cx, |workspace, cx| window_has_project(workspace, cx)).unwrap_or(false);
@@ -7669,6 +7761,13 @@ impl BlueprintPanel {
             for path in paths {
                 if already_tracked.contains(&path) {
                     already_live += 1;
+                    continue;
+                }
+                if sent_whole(&path) {
+                    if this.update(cx, |panel, cx| panel.share_whole_file(path.clone(), true, cx)).is_err() {
+                        break;
+                    }
+                    shared += 1;
                     continue;
                 }
                 let abs_path = root.join(&path);
@@ -8441,7 +8540,9 @@ impl BlueprintPanel {
             RunMode::Ask => false,
             // Without a working sandbox there's nothing to contain the
             // command, so it asks.
-            RunMode::Sandbox => sandboxed && !is_risky_command(command),
+            // The internet is off inside the fence, so a command that needs
+            // it asks first and then runs with it on.
+            RunMode::Sandbox => sandboxed && !is_risky_command(command) && !needs_internet(command),
             RunMode::Everything => !is_risky_command(command),
         }
     }
@@ -8451,7 +8552,13 @@ impl BlueprintPanel {
         commands.sort();
         let mut sites: Vec<String> = self.allowed_sites.iter().cloned().collect();
         sites.sort();
-        let saved = SavedAiPermissions { mode: self.run_mode.key().to_string(), commands, sites };
+        let saved = SavedAiPermissions {
+            mode: self.run_mode.key().to_string(),
+            commands,
+            sites,
+            chosen: self.run_mode_chosen,
+            told: self.sandbox_default_told,
+        };
         let Ok(value) = serde_json::to_string(&saved) else {
             return;
         };
@@ -8462,6 +8569,7 @@ impl BlueprintPanel {
 
     fn set_run_mode(&mut self, mode: RunMode, cx: &mut Context<Self>) {
         self.run_mode = mode;
+        self.run_mode_chosen = true;
         self.save_ai_permissions(cx);
         if mode == RunMode::Ask {
             return;
@@ -9021,7 +9129,20 @@ impl BlueprintPanel {
                             let command = input["command"].as_str().unwrap_or_default().to_string();
                             let always = this.update(cx, |panel, cx| {
                                 let root = panel.project_root(cx).map(|(_, root)| root);
-                                panel.always_runs(&command, command_sandbox_rules(cx).is_some(), root.as_deref())
+                                let always = panel.always_runs(&command, command_sandbox_rules(cx).is_some(), root.as_deref());
+                                // The first command that runs without a click, for
+                                // someone who never picked a mode: say so, once.
+                                if always
+                                    && panel.run_mode == RunMode::Sandbox
+                                    && !panel.run_mode_chosen
+                                    && !panel.sandbox_default_told
+                                    && !is_read_only_command(&command)
+                                {
+                                    panel.sandbox_default_told = true;
+                                    panel.save_ai_permissions(cx);
+                                    panel.push_notice(NoticeTone::Info, SANDBOX_DEFAULT_NOTE.into(), cx);
+                                }
+                                always
                             })?;
                             if always {
                                 true
@@ -9192,7 +9313,15 @@ impl BlueprintPanel {
                             cx.background_spawn({
                                 let name = tool_use.name.to_string();
                                 let workspace_root = workspace_root.clone();
-                                let sandbox_rules = sandbox_rules.clone();
+                                // A command that needs the internet was asked about (or
+                                // allowed for good): it gets it, and still writes only
+                                // inside the project.
+                                let sandbox_rules = sandbox_rules.clone().map(|mut rules| {
+                                    if name == "run_command" && input["command"].as_str().is_some_and(needs_internet) {
+                                        rules.network = sandbox::SandboxNetPolicy::Unrestricted;
+                                    }
+                                    rules
+                                });
                                 let input = input.clone();
                                 async move {
                                     execute_agent_tool(&name, &input, workspace_root.as_deref(), sandbox_rules.as_ref(), &executor).await
@@ -9467,6 +9596,146 @@ impl BlueprintPanel {
         self.push_conversation(ConversationEntry::RunChanges { run }, cx);
     }
 
+    /// Sends a document or a picture to the team as it is on disk. Unchanged
+    /// since the team's version, it isn't sent again; `automatic` keeps
+    /// quiet about what can't go.
+    fn share_whole_file(&mut self, path: String, automatic: bool, cx: &mut Context<Self>) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
+        if !self.server_takes_whole_files {
+            if !automatic {
+                self.push_notice(NoticeTone::Info, not_text_note(&path).into(), cx);
+            }
+            return;
+        }
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Ok((abs_path, path)) = resolve_project_path(&root, &path) else {
+            return;
+        };
+        if is_sensitive_path(&path) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    let bytes = std::fs::read(&abs_path).ok()?;
+                    Some(whole_file_data(&bytes))
+                })
+                .await;
+            this.update(cx, |panel, cx| {
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                match read {
+                    // Gone since it was noticed: nothing to send.
+                    None => {}
+                    Some(Err(note)) => {
+                        if !automatic {
+                            panel.push_notice(NoticeTone::Info, format!("{name} {note}").into(), cx);
+                        }
+                    }
+                    Some(Ok((data, hash))) => {
+                        if panel.team_blobs.get(&path) == Some(&hash) {
+                            return;
+                        }
+                        panel.team_blobs.insert(path.clone(), hash);
+                        panel.send_wire_message(BlueprintMessage::FileBlob { path, data }, cx);
+                        panel.push_conversation(ConversationEntry::Tool { summary: format!("Sent {name}").into(), is_error: false }, cx);
+                    }
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// A teammate's document or picture arrived. It is written here unless
+    /// this person's copy holds something of their own: a copy that differs
+    /// from the last version the team had is never replaced.
+    fn take_whole_file(&mut self, path: String, data: String, hash: String, by: String, cx: &mut Context<Self>) {
+        if !sent_whole(&path) || is_sensitive_path(&path) {
+            return;
+        }
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Ok((abs_path, path)) = resolve_project_path(&root, &path) else {
+            return;
+        };
+        let before = self.team_blobs.insert(path.clone(), hash.clone());
+        let name = self.display_name(&by);
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    use base64::Engine as _;
+                    let mine = std::fs::read(&abs_path).ok().map(|bytes| whole_file_hash(&bytes));
+                    match whole_file_step(mine.as_deref(), before.as_deref(), &hash) {
+                        WholeFileStep::Write => {
+                            let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes())?;
+                            if let Some(folder) = abs_path.parent() {
+                                std::fs::create_dir_all(folder)?;
+                            }
+                            std::fs::write(&abs_path, bytes)?;
+                            anyhow::Ok(WholeFileStep::Write)
+                        }
+                        step => Ok(step),
+                    }
+                })
+                .await;
+            this.update(cx, |panel, cx| {
+                let file = path.rsplit('/').next().unwrap_or(&path).to_string();
+                match outcome {
+                    Ok(WholeFileStep::Write) => {
+                        panel.push_conversation(ConversationEntry::Incoming(format!("{name} sent {file}").into()), cx)
+                    }
+                    Ok(WholeFileStep::Same) => {}
+                    Ok(WholeFileStep::KeepMine) => {
+                        panel.push_notice(NoticeTone::Info, format!("{name} sent {file}. Yours is different, so it stays.").into(), cx)
+                    }
+                    Err(error) => {
+                        log::warn!("blueprint: couldn't save {path} from {name}: {error:#}");
+                        panel.push_system_message(format!("Couldn't save {file} from {name}.").into(), cx);
+                    }
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// After joining: of the team's documents and pictures, asks for the ones
+    /// this computer doesn't have, or has in another version.
+    fn fetch_missing_whole_files(&mut self, files: Vec<BlobListing>, cx: &mut Context<Self>) {
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let wanted = cx
+                .background_spawn(async move {
+                    files
+                        .into_iter()
+                        .filter(|file| sent_whole(&file.path) && !is_sensitive_path(&file.path))
+                        .filter_map(|file| {
+                            let (abs_path, path) = resolve_project_path(&root, &file.path).ok()?;
+                            let mine = std::fs::read(&abs_path).ok().map(|bytes| whole_file_hash(&bytes));
+                            Some((path, file.hash, mine))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |panel, cx| {
+                for (path, hash, mine) in wanted {
+                    if mine.as_deref() == Some(hash.as_str()) {
+                        // Already the team's version.
+                        panel.team_blobs.insert(path, hash);
+                    } else {
+                        panel.send_wire_message(BlueprintMessage::BlobGet { path }, cx);
+                    }
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     /// A teammate removed `path` for the team. This person's copy goes too,
     /// unless it holds changes of their own.
     fn team_removed_file(&mut self, path: String, by: String, cx: &mut Context<Self>) {
@@ -9616,6 +9885,10 @@ impl BlueprintPanel {
         );
         self.unsynced_agent_paths.sort();
         self.unsynced_agent_paths.dedup();
+        // A file that's gone again (its change was rejected) is nothing to send.
+        let gone: Vec<String> =
+            self.unsynced_agent_paths.iter().filter(|path| self.project_file_text(path, cx).is_none()).cloned().collect();
+        self.unsynced_agent_paths.retain(|path| !gone.contains(path));
         if self.unsynced_agent_paths.len() != before {
             cx.notify();
         }
@@ -9778,7 +10051,12 @@ impl BlueprintPanel {
         };
         cx.spawn(async move |this, cx| {
             for path in paths {
-                // A document, a picture or a build leftover isn't text:
+                // A document or a picture goes whole.
+                if sent_whole(&path) {
+                    this.update(cx, |panel, cx| panel.share_whole_file(path.clone(), automatic, cx))?;
+                    continue;
+                }
+                // A build leftover or another file that isn't text:
                 // nothing to send, and nothing wrong either.
                 if not_synced_as_text(&path) {
                     if !automatic {
@@ -10869,6 +11147,20 @@ impl BlueprintPanel {
     fn sync_claims(&mut self, cx: &mut Context<Self>) {
         if self.connection != ConnectionState::Connected {
             return;
+        }
+        // A finished AI holds a file for the team only while its work is
+        // still in it. A file that's gone, or back as the team has it, is free.
+        let nothing_left: HashSet<String> = file_claims::local_claims(cx)
+            .into_iter()
+            .map(|(path, _, _)| path)
+            .filter(|path| match (self.project_file_text(path, cx), self.team_versions.get(path)) {
+                (None, _) => true,
+                (Some(mine), Some(team)) => same_text(&mine, team),
+                (Some(_), None) => false,
+            })
+            .collect();
+        if !nothing_left.is_empty() {
+            file_claims::release_finished(cx, |path| nothing_left.contains(path));
         }
         let local = file_claims::local_claims(cx);
         if local == self.last_sent_claims {
@@ -15158,6 +15450,7 @@ impl BlueprintPanel {
                     self.server_compresses = features.iter().any(|feature| feature == "zstd_frames");
                     self.server_has_safeguards = features.iter().any(|feature| feature == "context_safeguards");
                     self.server_confirms_claims = features.iter().any(|feature| feature == "claim_requests");
+                    self.server_takes_whole_files = features.iter().any(|feature| feature == "file_blob");
                     if self.server_confirms_claims {
                         self.start_confirming_claims(cx);
                     }
@@ -15348,6 +15641,9 @@ impl BlueprintPanel {
                         self.start_catch_up(cx);
                     } else {
                         self.send_wire_message(BlueprintMessage::FilesRequest, cx);
+                    }
+                    if self.server_takes_whole_files {
+                        self.send_wire_message(BlueprintMessage::BlobsRequest, cx);
                     }
                     self.send_saved_while_offline(offline, cx);
                 }
@@ -15585,6 +15881,11 @@ impl BlueprintPanel {
                     }
                 }
                 ServerNotice::SessionEnded { user_id } => self.session_was_ended(user_id, cx),
+                ServerNotice::FileBlob { path, data, hash, user_id } => self.take_whole_file(path, data, hash, user_id, cx),
+                ServerNotice::SessionBlobs { files } => self.fetch_missing_whole_files(files, cx),
+                ServerNotice::FileBlobAccepted { path, hash } => {
+                    self.team_blobs.insert(path, hash);
+                }
                 ServerNotice::FileDeleted { path, user_id } => self.team_removed_file(path, user_id, cx),
                 ServerNotice::FileDeleteRefused { path } => {
                     log::info!("blueprint: {path} wasn't removed for the team, their copy has moved on");
@@ -16095,6 +16396,9 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::SetClaims { .. })
             | Ok(BlueprintMessage::FileDelete { .. })
             | Ok(BlueprintMessage::EndSession)
+            | Ok(BlueprintMessage::FileBlob { .. })
+            | Ok(BlueprintMessage::BlobsRequest)
+            | Ok(BlueprintMessage::BlobGet { .. })
             | Ok(BlueprintMessage::ClaimRequest { .. }) => {}
             // Any other/unrecognized message type is ignored rather than dumped
             // into the feed as raw JSON.
@@ -16696,7 +17000,7 @@ impl BlueprintPanel {
                     .border_color(colors.border)
                     .bg(colors.editor_background)
                     .child(
-                        Label::new("Your AI wants to run a command")
+                        Label::new(if needs_internet(command) { "Your AI wants to run a command that uses the internet" } else { "Your AI wants to run a command" })
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )
@@ -17189,6 +17493,11 @@ impl BlueprintPanel {
                             if is_owner {
                                 menu = menu.item(line(IconName::Stop, "End session").handler(action(SessionForm::End)));
                             }
+                            // Another session, without leaving this one by hand first.
+                            menu = menu
+                                .separator()
+                                .item(line(IconName::Plus, "New session").handler(action(SessionForm::Create)))
+                                .item(line(IconName::ArrowRight, "Join").handler(action(SessionForm::Join)));
                         }
                         ConnectionState::Connecting => {
                             let weak_panel = weak_panel.clone();
@@ -20776,7 +21085,7 @@ impl BlueprintPanel {
                             let send_path = action_path.clone();
                             actions.push(
                                 file_action(format!("send_{index}"), IconName::ArrowCircle, "Send", counts, cx)
-                                    .tooltip(Tooltip::text("Send this file to the team"))
+                                    .tooltip(Tooltip::text("Send this file"))
                                     .on_click(cx.listener(move |panel, _, window, cx| panel.send_file_as_edited(&send_path, window, cx)))
                                     .into_any_element(),
                             );
@@ -21401,25 +21710,25 @@ impl BlueprintPanel {
                                 }
                             };
                             menu.item(
-                                ui::ContextMenuEntry::new("Add an image")
+                                ui::ContextMenuEntry::new("Add image")
                                     .icon(IconName::Image)
                                     .handler(on(|panel, window, cx| panel.pick_image_attachments(window, cx))),
                             )
                             .item(
-                                ui::ContextMenuEntry::new("Send this file to the team")
+                                ui::ContextMenuEntry::new("Send this file")
                                     .icon(IconName::ArrowCircle)
                                     .disabled(!in_session)
                                     .handler(on(|panel, _, cx| panel.sync_active_file(cx))),
                             )
                             .separator()
                             .item(
-                                ui::ContextMenuEntry::new(if is_scoping { "Write the team plan now" } else { "Write the team plan" })
+                                ui::ContextMenuEntry::new(if is_scoping { "Write the plan now" } else { "Write the plan" })
                                     .icon(IconName::FileDoc)
                                     .disabled(!in_session || is_generating)
                                     .handler(on(|panel, window, cx| panel.handle_reference_button(window, cx))),
                             )
                             .item(
-                                ui::ContextMenuEntry::new("What needs attention? (owner)")
+                                ui::ContextMenuEntry::new("What needs attention?")
                                     .icon(IconName::ListTree)
                                     .disabled(!in_session || !is_owner)
                                     .handler(on(|panel, _, cx| panel.run_triage(cx))),
@@ -21437,7 +21746,7 @@ impl BlueprintPanel {
                 always_run.sort();
                 let mut sites: Vec<String> = self.allowed_sites.iter().cloned().collect();
                 sites.sort();
-                let any = run_mode != RunMode::Ask || !always_run.is_empty() || !sites.is_empty();
+                let any = run_mode == RunMode::Everything || !always_run.is_empty() || !sites.is_empty();
                 PopoverMenu::new("blueprint_permissions")
                     .trigger_with_tooltip(
                         IconButton::new("blueprint_permissions_trigger", IconName::ShieldCheck)
@@ -21454,7 +21763,7 @@ impl BlueprintPanel {
                         let weak_panel = weak_panel.clone();
                         let (always_run, sites) = (always_run.clone(), sites.clone());
                         Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                            menu = menu.header("Commands");
+                            menu = menu.header("Run commands");
                             for mode in [RunMode::Ask, RunMode::Sandbox, RunMode::Everything] {
                                 // No sandbox on this computer (or it's off in
                                 // settings): that level can't be offered.
@@ -21466,10 +21775,10 @@ impl BlueprintPanel {
                                     weak_panel.update(cx, |panel, cx| panel.set_run_mode(mode, cx)).ok();
                                 });
                             }
-                            menu = menu.label("Delete, push, admin: always ask");
+                            menu = menu.label("Delete and push always ask");
                             if !always_run.is_empty() || !sites.is_empty() {
                                 // A tick is allowed without asking; a click takes it back.
-                                menu = menu.separator().header("Allowed");
+                                menu = menu.separator().header("Never asks for");
                             }
                             for prefix in always_run.clone() {
                                 let weak_panel = weak_panel.clone();
@@ -21603,7 +21912,7 @@ impl BlueprintPanel {
                 .menu(move |window, cx| {
                     let weak_panel = weak_panel.clone();
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        menu = menu.header("Send");
+                        menu = menu.header("I send");
                         for mode in [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual] {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
@@ -21617,7 +21926,7 @@ impl BlueprintPanel {
                             );
                         }
                         menu = menu.toggleable_entry(
-                            "Outlines of unsent files",
+                            "What I'm working on",
                             share_outlines,
                             ui::IconPosition::Start,
                             None,
@@ -21640,10 +21949,10 @@ impl BlueprintPanel {
                                 }
                             },
                         );
-                        menu = menu.separator().header("Receive");
+                        menu = menu.separator().header("I get");
                         for (mode, label) in [
-                            (AcceptMode::Automatic, "Automatic"),
-                            (AcceptMode::Review, "Review first"),
+                            (AcceptMode::Automatic, "Right away"),
+                            (AcceptMode::Review, "After I look"),
                         ] {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
@@ -21684,9 +21993,9 @@ impl BlueprintPanel {
                         let weak_panel = weak_panel.clone();
                         menu.entry(
                             if private_count == 0 {
-                                "Private paths".to_string()
+                                "Private files".to_string()
                             } else {
-                                format!("Private paths · {private_count}")
+                                format!("Private files · {private_count}")
                             },
                             None,
                             move |window, cx| {
@@ -22535,6 +22844,73 @@ fn not_synced_as_text(path: &str) -> bool {
     name == ".ds_store" || NOT_TEXT_ENDINGS.contains(&ending) || parts.any(|folder| LEFTOVER_FOLDERS.contains(&folder))
 }
 
+/// One of the team's documents or pictures, as the server lists them.
+#[derive(Debug, Deserialize)]
+struct BlobListing {
+    path: String,
+    hash: String,
+}
+
+/// File endings that go to the team whole, as they are: documents and pictures.
+const SENT_WHOLE: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "pages", "numbers", "png", "jpg", "jpeg", "gif",
+    "webp", "bmp", "ico", "tif", "tiff", "heic",
+];
+
+/// The largest document or picture that is sent.
+const WHOLE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Whether `path` is a document or a picture that goes to the team whole
+/// (and isn't in a folder tools fill on their own).
+fn sent_whole(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.split('/').rev();
+    let name = parts.next().unwrap_or_default();
+    let ending = name.rsplit_once('.').map(|(_, ending)| ending).unwrap_or_default();
+    SENT_WHOLE.contains(&ending) && !parts.any(|folder| LEFTOVER_FOLDERS.contains(&folder))
+}
+
+/// A file's bytes as they travel (base64) and the version that names them,
+/// or why it can't go.
+fn whole_file_data(bytes: &[u8]) -> Result<(String, String), &'static str> {
+    if bytes.is_empty() {
+        return Err("is empty, so it isn't sent.");
+    }
+    if bytes.len() > WHOLE_FILE_MAX_BYTES {
+        return Err("is larger than 4 MB, so it stays on your computer.");
+    }
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let hash = file_patch::content_hash(&data);
+    Ok((data, hash))
+}
+
+/// The version name of a file's bytes: the same one the server gives them.
+fn whole_file_hash(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    file_patch::content_hash(&base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// What to do with a teammate's document or picture.
+#[derive(Debug, PartialEq)]
+enum WholeFileStep {
+    /// Not here yet, or here unchanged since the team's last version: take it.
+    Write,
+    /// Already exactly this.
+    Same,
+    /// This person's copy is their own: it stays.
+    KeepMine,
+}
+
+fn whole_file_step(mine: Option<&str>, team_before: Option<&str>, incoming: &str) -> WholeFileStep {
+    match mine {
+        None => WholeFileStep::Write,
+        Some(mine) if mine == incoming => WholeFileStep::Same,
+        Some(mine) if Some(mine) == team_before => WholeFileStep::Write,
+        Some(_) => WholeFileStep::KeepMine,
+    }
+}
+
 /// The kind of picture a file is, by its ending, if the AI takes it as one.
 fn picture_kind(path: &std::path::Path) -> Option<&'static str> {
     match path.extension().and_then(|ending| ending.to_str())?.to_ascii_lowercase().as_str() {
@@ -22855,10 +23231,10 @@ fn compose_mode_look(mode: Option<ChatMode>) -> (IconName, &'static str) {
 
 fn compose_mode_help(mode: Option<ChatMode>) -> &'static str {
     match mode {
-        None => "Message the people in this session. No AI.",
-        Some(ChatMode::Ask) => "Your AI answers questions about the code. It changes nothing.",
-        Some(ChatMode::Plan) => "Your AI reads the code, asks what it needs, then writes a plan you can edit and build.",
-        Some(ChatMode::Agent) => "Your AI writes code and runs commands, asking before it runs one.",
+        None => "Talk to people",
+        Some(ChatMode::Ask) => "Ask about the code",
+        Some(ChatMode::Plan) => "Plan before building",
+        Some(ChatMode::Agent) => "Build and change code",
     }
 }
 
@@ -23741,6 +24117,39 @@ enum ShellJoin {
 /// Commands that still need a yes after "Allow all this session": ones that
 /// delete, overwrite history, push, need admin rights, stop processes, or run
 /// a downloaded script. A command that can't be read for sure counts as risky.
+/// Whether a command needs the internet to do its job: installing
+/// packages, fetching from a remote. Inside the fence the internet is off,
+/// so these ask first and then run with it on.
+fn needs_internet(command: &str) -> bool {
+    let Some(parts) = shell_parts(command) else {
+        return false;
+    };
+    parts.iter().any(|(_, part)| {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let Some(first) = words.first() else {
+            return false;
+        };
+        let first = first.rsplit('/').next().unwrap_or(first);
+        let second = words.get(1).copied().unwrap_or_default();
+        let third = words.get(2).copied().unwrap_or_default();
+        match first {
+            "curl" | "wget" | "brew" | "apt" | "apt-get" | "npx" | "bunx" | "pipx" | "uvx" => true,
+            "pip" | "pip3" | "poetry" | "conda" | "gem" | "bundle" | "composer" => {
+                matches!(second, "install" | "add" | "update" | "upgrade" | "download" | "lock" | "sync")
+            }
+            "uv" => matches!(second, "add" | "sync" | "lock" | "pip" | "tool"),
+            "npm" | "pnpm" | "bun" => matches!(second, "install" | "i" | "add" | "ci" | "update" | "upgrade" | "create" | "dlx" | "publish"),
+            "yarn" => words.len() == 1 || matches!(second, "install" | "add" | "upgrade" | "create" | "dlx" | "publish"),
+            "cargo" => matches!(second, "install" | "add" | "update" | "fetch" | "publish" | "search"),
+            "go" => matches!(second, "get" | "install") || (second == "mod" && matches!(third, "download" | "tidy")),
+            "git" => matches!(second, "clone" | "pull" | "fetch" | "push" | "ls-remote") || (second == "submodule" && third == "update"),
+            "docker" => matches!(second, "pull" | "push" | "build" | "login"),
+            "python" | "python3" => second == "-m" && third == "pip" && matches!(words.get(3).copied(), Some("install" | "download")),
+            _ => false,
+        }
+    })
+}
+
 fn is_risky_command(command: &str) -> bool {
     let Some(parts) = shell_parts(command) else {
         return true;
@@ -25577,6 +25986,111 @@ impl Render for BlueprintPanel {
 /// Track: a tab beside the code showing main as one straight line and each
 /// person's branch forking off it. It draws from the chat panel's state,
 /// like Team activity does.
+/// A document in the project (PDF, Word, slides, a spreadsheet), opened to
+/// read: the text in it, got with what this computer already has.
+pub struct DocumentItem {
+    project_path: project::ProjectPath,
+    entry_id: Option<project::ProjectEntryId>,
+    name: SharedString,
+    text: String,
+}
+
+/// What someone reads when a document has no text to show.
+const NO_TEXT_IN_DOCUMENT: &str = "There is no text in this document to show. It may be a scan.";
+
+impl project::ProjectItem for DocumentItem {
+    fn try_open(
+        project: &Entity<project::Project>,
+        path: &project::ProjectPath,
+        cx: &mut App,
+    ) -> Option<Task<anyhow::Result<Entity<Self>>>> {
+        let abs_path = project.read(cx).absolute_path(path, cx)?;
+        let ending = abs_path.extension()?.to_str()?.to_ascii_lowercase();
+        if !ATTACHED_AS_TEXT.contains(&ending.as_str()) {
+            return None;
+        }
+        let entry_id = project.read(cx).entry_for_path(path, cx).map(|entry| entry.id);
+        let project_path = path.clone();
+        let name: SharedString = abs_path.file_name().and_then(|name| name.to_str()).unwrap_or("document").to_string().into();
+        Some(cx.spawn(async move |cx| {
+            let text = cx.background_spawn(async move { document_text(&abs_path) }).await?;
+            anyhow::ensure!(!text.trim().is_empty(), NO_TEXT_IN_DOCUMENT);
+            Ok(cx.new(|_| DocumentItem { project_path, entry_id, name, text }))
+        }))
+    }
+
+    fn entry_id(&self, _: &App) -> Option<project::ProjectEntryId> {
+        self.entry_id
+    }
+
+    fn project_path(&self, _: &App) -> Option<project::ProjectPath> {
+        Some(self.project_path.clone())
+    }
+
+    fn is_dirty(&self) -> bool {
+        false
+    }
+}
+
+/// The tab a document opens in: its text, wrapped to the tab, read-only.
+pub struct DocumentView {
+    item: Entity<DocumentItem>,
+    editor: Entity<Editor>,
+}
+
+impl workspace::item::ProjectItem for DocumentView {
+    type Item = DocumentItem;
+
+    fn for_project_item(
+        _project: Entity<project::Project>,
+        _pane: Option<&workspace::Pane>,
+        item: Entity<Self::Item>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let text = item.read(cx).text.clone();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::multi_line(window, cx);
+            editor.set_text(text, window, cx);
+            editor.set_read_only(true);
+            editor.set_soft_wrap_mode(language::language_settings::SoftWrap::EditorWidth, cx);
+            editor.set_show_gutter(false, cx);
+            editor
+        });
+        Self { item, editor }
+    }
+}
+
+impl Focusable for DocumentView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl EventEmitter<()> for DocumentView {}
+
+impl workspace::item::Item for DocumentView {
+    type Event = ();
+
+    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+        self.item.read(cx).name.clone()
+    }
+
+    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::FileDoc))
+    }
+
+    fn for_each_project_item(&self, cx: &App, f: &mut dyn FnMut(gpui::EntityId, &dyn project::ProjectItem)) {
+        f(self.item.entity_id(), self.item.read(cx))
+    }
+}
+
+impl Render for DocumentView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().bg(cx.theme().colors().editor_background).child(self.editor.clone())
+    }
+}
+
 pub struct TrackView {
     blueprint: Entity<BlueprintPanel>,
     focus_handle: FocusHandle,
@@ -26800,6 +27314,85 @@ mod tests {
         assert_eq!(whose_version("Your AI"), "your AI's");
         assert_eq!(whose_version("bob"), "bob's");
         assert_eq!(whose_version("bob's AI"), "bob's AI's");
+    }
+
+    #[test]
+    fn documents_and_pictures_go_whole_and_never_replace_your_own_copy() {
+        for path in ["docs/budget.xlsx", "docs/Plan.PDF", "assets/logo.png", "slides/kickoff.pptx"] {
+            assert!(sent_whole(path), "{path}");
+        }
+        // Code, archives, build leftovers and pictures inside them don't.
+        for path in ["shop/cart.py", "dist/app.zip", "shop/__pycache__/cart.pyc", "web/node_modules/pkg/logo.png", "notes.txt"] {
+            assert!(!sent_whole(path), "{path}");
+        }
+        // The version is the one the server computes: over the base64 text.
+        let (data, hash) = whole_file_data(b"hello").unwrap();
+        assert_eq!(data, "aGVsbG8=");
+        assert_eq!(hash, file_patch::content_hash("aGVsbG8="));
+        assert_eq!(whole_file_hash(b"hello"), hash);
+        assert!(whole_file_data(b"").is_err());
+        assert!(whole_file_data(&vec![0u8; WHOLE_FILE_MAX_BYTES + 1]).unwrap_err().contains("4 MB"));
+
+        // Not here: take it. The same: nothing. Unchanged since the team's last: take the newer.
+        assert_eq!(whole_file_step(None, None, "v2"), WholeFileStep::Write);
+        assert_eq!(whole_file_step(Some("v2"), Some("v1"), "v2"), WholeFileStep::Same);
+        assert_eq!(whole_file_step(Some("v1"), Some("v1"), "v2"), WholeFileStep::Write);
+        // A copy of this person's own, known to the team or not, stays.
+        assert_eq!(whole_file_step(Some("mine"), Some("v1"), "v2"), WholeFileStep::KeepMine);
+        assert_eq!(whole_file_step(Some("mine"), None, "v2"), WholeFileStep::KeepMine);
+    }
+
+    #[test]
+    fn commands_start_in_the_sandbox_until_someone_chooses() {
+        // Nothing saved, or a mode saved before there was a choice: the sandbox.
+        assert_eq!(starting_run_mode(&SavedAiPermissions::default()), RunMode::Sandbox);
+        let old_save = SavedAiPermissions { mode: "ask".into(), ..Default::default() };
+        assert_eq!(starting_run_mode(&old_save), RunMode::Sandbox);
+        // A choice is kept, whichever it is.
+        for (mode, expected) in [("ask", RunMode::Ask), ("sandbox", RunMode::Sandbox), ("everything", RunMode::Everything)] {
+            let chosen = SavedAiPermissions { mode: mode.into(), chosen: true, ..Default::default() };
+            assert_eq!(starting_run_mode(&chosen), expected);
+        }
+        // An older save without the new fields still loads.
+        let loaded: SavedAiPermissions = serde_json::from_str(r#"{"mode":"ask","commands":["python3 -m unittest"],"sites":[]}"#).unwrap();
+        assert!(!loaded.chosen && !loaded.told);
+        assert_eq!(starting_run_mode(&loaded), RunMode::Sandbox);
+        assert_eq!(NoticeTone::of(SANDBOX_DEFAULT_NOTE), NoticeTone::Info);
+    }
+
+    #[test]
+    fn commands_that_need_the_internet_are_told_apart() {
+        for command in [
+            "pip install requests",
+            "python3 -m pip install -r requirements.txt",
+            "npm install",
+            "npm i left-pad && npm test",
+            "yarn",
+            "cargo add serde",
+            "go mod download",
+            "git pull",
+            "git clone https://example.com/repo.git",
+            "curl -s https://example.com",
+            "brew install jq",
+            "cd web && pnpm install",
+        ] {
+            assert!(needs_internet(command), "{command}");
+        }
+        for command in [
+            "python3 -m unittest",
+            "npm test",
+            "npm run build",
+            "cargo test",
+            "cargo build",
+            "git status",
+            "git commit -m wip",
+            "go test ./...",
+            "pytest -q",
+            "ls -la",
+            "pip list",
+        ] {
+            assert!(!needs_internet(command), "{command}");
+        }
     }
 
     #[test]
