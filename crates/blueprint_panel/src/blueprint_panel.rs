@@ -6996,13 +6996,21 @@ impl BlueprintPanel {
             return;
         };
         let key = last_session_key(user_id);
-        let folder_key = self.project_root(cx).map(|(_, root)| folder_session_key(user_id, &root));
+        let root = self.project_root(cx).map(|(_, root)| root);
+        let folder_key = root.as_ref().map(|root| folder_session_key(user_id, root));
         let kvp = db::kvp::KeyValueStore::global(cx);
         db::write_and_log(cx, move || async move {
             match session_id {
                 Some(session_id) => {
                     if let Some(folder_key) = folder_key {
                         kvp.write_kvp(folder_key, session_id.clone()).await?;
+                    }
+                    // The folder this session is worked on in, however it was
+                    // joined (created here, a typed code, a link). It outlives
+                    // leaving, so a link opened later comes back to this
+                    // folder instead of a new, empty one.
+                    if let Some(root) = root {
+                        kvp.write_kvp(session_folder_key(split_invite(&session_id).0), root.to_string_lossy().to_string()).await?;
                     }
                     kvp.write_kvp(key, session_id).await
                 }
@@ -15663,6 +15671,11 @@ impl BlueprintPanel {
                         format!("You joined {session_name}")
                     };
                     self.show_toast(NoticeTone::Info, message.into(), cx);
+                    // In the session, in this folder: remembered on every
+                    // connect, so a link opened later comes back here.
+                    if let Some(session_id) = self.current_session_id.as_ref().map(|id| id.to_string()) {
+                        self.remember_session(Some(session_id), cx);
+                    }
                     self.restore_remembered_versions();
                     let offline: Vec<String> = self.saved_while_offline.drain().collect();
                     self.catch_up_skip = offline.iter().cloned().collect();
