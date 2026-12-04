@@ -34,7 +34,7 @@ const HAND_BACK_ALLOWANCE_CENTS: u32 = 40;
 const LONGEST_RUN: Duration = Duration::from_secs(4 * 60 * 60);
 /// Bumped whenever the agent's instructions or tools change, so a saved
 /// agent made with older ones is replaced.
-const AGENT_VERSION: u32 = 2;
+const AGENT_VERSION: u32 = 4;
 
 /// The helper the machine runs to unpack the project and to pack what
 /// changed. Plain `sh`, so it runs anywhere.
@@ -47,7 +47,8 @@ case "$1" in
 start)
   mkdir -p "$P"
   cd "$P"
-  tar -xzf /mnt/session/uploads/project.tgz
+  # (A Mac's packing leaves notes in the archive that mean nothing here.)
+  tar --warning=no-unknown-keyword -xzf /mnt/session/uploads/project.tgz 2>/dev/null || tar -xzf /mnt/session/uploads/project.tgz
   git init -q .
   # Never hand back what an install or a build leaves behind.
   printf '%s\n' node_modules/ target/ dist/ build/ .venv/ venv/ __pycache__/ .next/ .cache/ .pytest_cache/ '*.pyc' .DS_Store >> .git/info/exclude
@@ -72,8 +73,22 @@ finish)
   echo "$changed $removed" > "$OUT/handed-back.txt"
   echo "Handed back: $changed changed, $removed removed"
   ;;
+check)
+  # Runs one build or test command in the project and writes down how it
+  # ended, so the person sees what was really checked.
+  shift
+  cd "$P"
+  mkdir -p "$OUT"
+  began=$(date +%s)
+  set +e
+  sh -c "$*"
+  code=$?
+  set -e
+  printf '%s\t%s\t%s\n' "$code" "$(( $(date +%s) - began ))" "$(printf '%s' "$*" | tr '\n\t' '  ')" >> "$OUT/checks.tsv"
+  exit $code
+  ;;
 *)
-  echo "usage: i-cloud.sh start|finish" >&2
+  echo "usage: i-cloud.sh start|check <command>|finish" >&2
   exit 2
   ;;
 esac
@@ -86,6 +101,10 @@ First, always: run `sh /mnt/session/uploads/i-cloud.sh start`. The project is th
 Then do the task there. Install what the project needs. When it has tests, run them before your change and \
 after it; if something you did breaks, fix it. Keep to what was asked: no rewrites nobody asked for. This \
 machine reaches package sites (pip, npm, cargo and the like) and nothing else on the internet.\n\n\
+Run every build, test or other check through the helper, like \
+`sh /mnt/session/uploads/i-cloud.sh check 'python3 -m unittest'`: it runs the command in the project folder \
+and writes down how it ended, and that record is what the person is shown as checked. A check you run any \
+other way does not count.\n\n\
 Last, always, even when you could not finish:\n\
 1. Write /mnt/session/outputs/summary.md for the person, short and in plain words, with no title line: what \
 you changed and why; what you ran and whether it passed (name the commands); anything they should look at \
@@ -202,6 +221,7 @@ pub fn pack_project(root: &Path, keep_here: &dyn Fn(&str) -> bool) -> Result<Pac
     let packed = util::command::new_std_command("tar")
         // No "._" companion files from a Mac.
         .env("COPYFILE_DISABLE", "1")
+        .arg("--no-xattrs")
         .arg("--null")
         .arg("-czf")
         .arg(&archive_file)
@@ -313,6 +333,9 @@ pub struct Outcome {
     pub summary: String,
     pub changed: Vec<(String, Vec<u8>)>,
     pub deleted: Vec<String>,
+    /// The checks the machine's helper recorded: the command, how it ended
+    /// (0 is a pass) and how many seconds it took.
+    pub checks: Vec<(String, i32, u64)>,
     /// What the run cost at listed prices, when the service said.
     pub cost_usd: Option<f64>,
     /// How long the machine worked.
@@ -448,7 +471,13 @@ fn agent_request(model: &str) -> Value {
         "system": INSTRUCTIONS,
         "tools": [{
             "type": "agent_toolset_20260401",
-            "default_config": {"enabled": true, "permission_policy": {"type": "auto"}},
+            // Everything runs without a check on the machine. What keeps
+            // this safe is the machine itself: it is thrown away after the
+            // run, holds a copy of the project without its secrets, reaches
+            // package sites only, and stops at the spending cap. (The
+            // service's own screening of each step can refuse an ordinary
+            // command, with no way to let it through, and the task is lost.)
+            "default_config": {"enabled": true, "permission_policy": {"type": "always_allow"}},
             "configs": [
                 {"name": "web_fetch", "enabled": false},
                 {"name": "web_search", "enabled": false}
@@ -570,6 +599,21 @@ fn read_event(event: &Value, asks: &mut HashMap<String, String>, progress: &mpsc
         }
         _ => Next::Go,
     }
+}
+
+/// The helper's record of checks: one per line, "code, seconds, command"
+/// with tabs between.
+fn read_checks(record: &str) -> Vec<(String, i32, u64)> {
+    record
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let code = parts.next()?.trim().parse().ok()?;
+            let seconds = parts.next()?.trim().parse().ok()?;
+            let command = parts.next()?.trim();
+            (!command.is_empty()).then(|| (command.to_string(), code, seconds))
+        })
+        .collect()
 }
 
 /// Adds something that went wrong to what the person is told, keeping
@@ -903,6 +947,11 @@ pub async fn run(
             .map(str::to_string)
             .collect();
     }
+    if let Some(id) = outputs.get("checks.tsv")
+        && let Ok(bytes) = api.download(id).await
+    {
+        outcome.checks = read_checks(&String::from_utf8_lossy(&bytes));
+    }
     if let Some(id) = outputs.get("changes.tgz") {
         let archive = api.download(id).await.context("couldn't fetch the changes from the cloud machine")?;
         outcome.changed = tokio::task::spawn_blocking(move || unpack_changes(&archive)).await??;
@@ -1016,11 +1065,18 @@ mod tests {
         let agent = agent_request("claude-sonnet-5-5");
         assert!(agent["system"].as_str().unwrap().contains("i-cloud.sh finish"));
         assert_eq!(agent["tools"][0]["configs"][1], json!({"name": "web_search", "enabled": false}));
+        assert_eq!(agent["tools"][0]["default_config"]["permission_policy"], json!({"type": "always_allow"}));
         let (kind, body) = one_file_form("project.tgz", b"\x1f\x8bdata");
         let boundary = kind.strip_prefix("multipart/form-data; boundary=").unwrap();
         let body = String::from_utf8_lossy(&body).to_string();
         assert!(body.starts_with(&format!("--{boundary}\r\n")) && body.ends_with(&format!("\r\n--{boundary}--\r\n")));
         assert!(body.contains("filename=\"project.tgz\""));
+        assert_eq!(
+            read_checks("0\t1\tpython3 -m unittest\n3\t12\tnpm test -- --ci\nnot a line\n\n"),
+            vec![("python3 -m unittest".to_string(), 0, 1), ("npm test -- --ci".to_string(), 3, 12)]
+        );
+        assert!(agent["system"].as_str().unwrap().contains("i-cloud.sh check"));
+        assert!(HELPER.contains("checks.tsv"));
         assert_eq!(dollars(&json!("137")), Some(1.37));
         assert_eq!(dollars(&json!("1.37")), Some(1.37));
         assert_eq!(dollars(&json!(40)), Some(0.4));

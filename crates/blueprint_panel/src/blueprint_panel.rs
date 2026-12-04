@@ -25566,6 +25566,22 @@ fn cloud_hand_back(
     if steps.is_empty() && changed_here.is_empty() && not_text.is_empty() {
         answer.push_str("\n\nIt changed no files.");
     }
+    // What the machine's own helper recorded, not what the AI says it ran.
+    if !outcome.checks.is_empty() {
+        answer.push_str("\n\nChecked on the machine:");
+        let earlier = outcome.checks.len().saturating_sub(8);
+        if earlier > 0 {
+            answer.push_str(&format!("\n- … {earlier} earlier"));
+        }
+        for (command, code, seconds) in outcome.checks.iter().skip(earlier) {
+            let command = truncate_for_prompt(command, 90);
+            if *code == 0 {
+                answer.push_str(&format!("\n- ✓ `{command}` ({seconds} s)"));
+            } else {
+                answer.push_str(&format!("\n- ✗ `{command}` ended with {code}"));
+            }
+        }
+    }
     if !changed_here.is_empty() {
         answer.push_str(&format!(
             "\n\nLeft as they are here, because they changed on this computer while the cloud machine worked: {}.",
