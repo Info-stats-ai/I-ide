@@ -2571,6 +2571,11 @@ enum ServerNotice {
     SessionEnded {
         user_id: String,
     },
+    // A task this person sent from their phone, for their AI here.
+    RemoteAsk {
+        text: String,
+        mode: String,
+    },
     // A teammate's document or picture, whole.
     FileBlob {
         path: String,
@@ -3217,6 +3222,9 @@ pub struct BlueprintPanel {
     current_session_id: Option<SharedString>,
     /// The session this window left when it went Solo, to rejoin on the way back.
     session_left_for_solo: Option<SharedString>,
+    /// Until when tasks from this person's phone are taken: set when they
+    /// make a phone link from this window, for as long as the link works.
+    phone_tasks_until: Option<std::time::Instant>,
     /// The chat lines only this machine has (this person's AI's answers),
     /// kept across a switch to Solo: back in the same session, they go back
     /// among the team's messages.
@@ -3976,6 +3984,7 @@ impl BlueprintPanel {
                 connection: ConnectionState::Disconnected,
                 current_session_id: None,
                 session_left_for_solo: None,
+                phone_tasks_until: None,
                 lines_kept_for_solo: None,
                 activity_opened_for: None,
                 held_back: HashSet::new(),
@@ -8222,6 +8231,68 @@ impl BlueprintPanel {
     /// (no OS-level URL scheme is registered for this app). Any connected
     /// member can invite, same authority they already have by just handing
     /// the session id to someone directly.
+    /// Makes a link that opens this session on the person's phone: there
+    /// they follow the team's work, talk to the team, and can hand their AI
+    /// here a task (Ask, Plan or Cloud). The link goes to the clipboard.
+    fn open_on_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (AuthState::LoggedIn { token, .. }, Some(session_id)) =
+            (self.auth.clone(), self.current_session_id.clone().map(|id| id.to_string()))
+        else {
+            return;
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            #[derive(Deserialize)]
+            struct PhoneLink {
+                path: String,
+            }
+            let result: anyhow::Result<PhoneLink> =
+                blueprint_request(cx, reqwest::Method::POST, format!("/sessions/{session_id}/phone-link"), Some(token), None).await;
+            this.update(cx, |panel, cx| match result {
+                Ok(link) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("{}{}", blueprint_http_base_url(), link.path)));
+                    panel.phone_tasks_until = Some(std::time::Instant::now() + PHONE_LINK_LASTS);
+                    panel.push_notice(
+                        NoticeTone::Info,
+                        "Link copied. Open it on your phone: for 12 hours it follows this session and can give your AI here a task (Ask, Plan or Cloud). Keep it to yourself.".into(),
+                        cx,
+                    );
+                }
+                Err(error) => panel.push_system_message(format!("Couldn't make a phone link: {error}").into(), cx),
+            })
+            .log_err();
+        });
+        task.detach();
+    }
+
+    /// A task this person sent from their phone, for their AI here. Taken
+    /// only while a phone link made from this window still works, and only
+    /// in a mode that runs no commands on this computer.
+    fn take_phone_task(&mut self, text: String, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = match mode {
+            "ask" => ChatMode::Ask,
+            "plan" => ChatMode::Plan,
+            "cloud" => ChatMode::Cloud,
+            _ => return,
+        };
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if !self.phone_tasks_until.is_some_and(|until| std::time::Instant::now() < until) {
+            self.push_notice(
+                NoticeTone::Info,
+                "A task came from your phone and wasn't started. Choose Open on phone in the session menu here to allow it.".into(),
+                cx,
+            );
+            return;
+        }
+        self.set_compose_mode(Some(mode), window, cx);
+        self.push_notice(NoticeTone::Info, format!("From your phone ({}):", mode.label()).into(), cx);
+        let sender = self.local_sender_id();
+        self.push_local_only(LocalOnlyEntry::Chat { sender, text: text.clone().into() }, cx);
+        self.ask_ai(text, window, cx);
+    }
+
     fn send_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
             self.push_system_message("Sign in before inviting someone.".into(), cx);
@@ -16705,6 +16776,18 @@ impl BlueprintPanel {
                     }
                 }
                 ServerNotice::SessionEnded { user_id } => self.session_was_ended(user_id, cx),
+                ServerNotice::RemoteAsk { text, mode } => {
+                    // Starting the AI needs this panel's window.
+                    let window = self.window_handle;
+                    cx.spawn(async move |this, cx| {
+                        window
+                            .update(cx, |_, window, cx| {
+                                this.update(cx, |panel, cx| panel.take_phone_task(text, &mode, window, cx)).ok();
+                            })
+                            .ok();
+                    })
+                    .detach();
+                }
                 ServerNotice::FileBlob { path, data, hash, user_id } => self.take_whole_file(path, data, hash, user_id, cx),
                 ServerNotice::FileBlobPart { path, data, hash, index, total, user_id } => {
                     self.take_whole_file_part(path, data, hash, index, total, user_id, cx)
@@ -18309,6 +18392,12 @@ impl BlueprintPanel {
                                 }))
                                 .separator()
                                 .item(line(IconName::Envelope, "Invite").handler(action(SessionForm::Invite)))
+                                .item(line(IconName::Screen, "Open on phone").handler({
+                                    let weak_panel = weak_panel.clone();
+                                    move |window, cx| {
+                                        weak_panel.update(cx, |panel, cx| panel.open_on_phone(window, cx)).ok();
+                                    }
+                                }))
                                 // Members still send single files with the tab's
                                 // Sync button; only the lead sends the lot.
                                 .item(line(IconName::FolderShare, "Share files").disabled(!may_share).handler(action(SessionForm::Share)));
@@ -25426,6 +25515,9 @@ fn editor_file_is_gone(editor: &Entity<Editor>, cx: &App) -> bool {
 const SEARCH_SITE: &str = "https://duckduckgo.com/";
 /// The search site as the ask-first card names it.
 const SEARCH_HOST: &str = "duckduckgo.com";
+/// How long a phone link works; the server gives its pass the same life.
+const PHONE_LINK_LASTS: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+
 /// The most one cloud run may spend, in cents, at Claude's listed prices.
 const CLOUD_RUN_CAP_CENTS: u32 = 100;
 
