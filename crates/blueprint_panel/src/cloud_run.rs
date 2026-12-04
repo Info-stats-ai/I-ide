@@ -314,8 +314,10 @@ pub enum Progress {
     /// A few words for the "working" line.
     Status(String),
     /// One step the machine took, named like the local AI's own tools
-    /// (`run_command`, `edit_file`, ...), with the file it concerns.
-    Step { tool: &'static str, detail: String, path: Option<String> },
+    /// (`run_command`, `edit_file`, ...), with the file it concerns and,
+    /// when it wrote to a project file, what it wrote: shown as it happens,
+    /// before anything reaches this computer.
+    Step { tool: &'static str, detail: String, path: Option<String>, wrote: Option<Wrote> },
     /// Something the AI said along the way.
     Said(String),
     /// A step that waits for the person's yes: answer with its `id`.
@@ -325,6 +327,15 @@ pub enum Progress {
     /// The machine that is now working, as (session, the project's copy):
     /// remembered until the run ends, in case the app doesn't see it end.
     Machine(String, String),
+}
+
+/// What one step of the machine wrote to a project file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Wrote {
+    /// These lines in place of those.
+    Edit { old: String, new: String },
+    /// The whole file.
+    Whole(String),
 }
 
 /// What a finished run hands back.
@@ -528,20 +539,24 @@ fn first_line(text: &str, most: usize) -> String {
 
 /// A step of the machine's, named like the local AI's own tools so the
 /// team sees it the same way.
-fn describe_step(name: &str, input: &Value) -> (&'static str, String, Option<String>) {
-    let path = input["file_path"]
-        .as_str()
-        .or(input["path"].as_str())
-        .map(|path| path.strip_prefix("/workspace/project/").unwrap_or(path).to_string());
-    let file = path.clone().unwrap_or_else(|| "a file".to_string());
-    match name {
-        "bash" => ("run_command", first_line(input["command"].as_str().unwrap_or("a command"), 140), None),
-        "read" => ("read_file", file, path),
-        "write" => ("create_file", file, path),
-        "edit" => ("edit_file", file, path),
-        "glob" | "grep" => ("find_code", first_line(input["pattern"].as_str().unwrap_or("the code"), 80), None),
-        _ => ("run_command", name.to_string(), None),
+/// `None` for a step on a file that isn't the project's (the machine's own
+/// notes for the hand-back): nobody needs to see those.
+fn describe_step(name: &str, input: &Value) -> Option<(&'static str, String, Option<String>, Option<Wrote>)> {
+    let anywhere = input["file_path"].as_str().or(input["path"].as_str());
+    let path = anywhere.and_then(|path| path.strip_prefix("/workspace/project/")).map(str::to_string);
+    if matches!(name, "read" | "write" | "edit") && anywhere.is_some() && path.is_none() {
+        return None;
     }
+    let file = path.clone().unwrap_or_else(|| "a file".to_string());
+    let text = |key: &str| input[key].as_str().unwrap_or_default().to_string();
+    Some(match name {
+        "bash" => ("run_command", first_line(input["command"].as_str().unwrap_or("a command"), 140), None, None),
+        "read" => ("read_file", file, path, None),
+        "write" => ("create_file", file, path, Some(Wrote::Whole(text("content")))),
+        "edit" => ("edit_file", file, path, Some(Wrote::Edit { old: text("old_string"), new: text("new_string") })),
+        "glob" | "grep" => ("find_code", first_line(input["pattern"].as_str().unwrap_or("the code"), 80), None, None),
+        _ => ("run_command", name.to_string(), None, None),
+    })
 }
 
 /// What one event from the session means for the run.
@@ -571,13 +586,15 @@ fn read_event(event: &Value, asks: &mut HashMap<String, String>, progress: &mpsc
             Next::Go
         }
         "agent.tool_use" => {
-            let (tool, detail, path) = describe_step(event["name"].as_str().unwrap_or_default(), &event["input"]);
+            let Some((tool, detail, path, wrote)) = describe_step(event["name"].as_str().unwrap_or_default(), &event["input"]) else {
+                return Next::Go;
+            };
             if event["evaluated_permission"].as_str() == Some("ask")
                 && let Some(id) = event["id"].as_str()
             {
                 asks.insert(id.to_string(), detail.clone());
             } else {
-                progress.unbounded_send(Progress::Step { tool, detail, path }).ok();
+                progress.unbounded_send(Progress::Step { tool, detail, path, wrote }).ok();
             }
             Next::Go
         }
@@ -1022,14 +1039,26 @@ mod tests {
         assert_eq!(read_event(&step, &mut asks, &sender), Next::Go);
         assert_eq!(
             receiver.try_recv().ok(),
-            Some(Progress::Step { tool: "run_command", detail: "pytest -q".into(), path: None })
+            Some(Progress::Step { tool: "run_command", detail: "pytest -q".into(), path: None, wrote: None })
         );
-        let edit = json!({"type": "agent.tool_use", "id": "sevt_2", "name": "edit", "input": {"file_path": "/workspace/project/shop/cart.py"}});
+        let edit = json!({"type": "agent.tool_use", "id": "sevt_2", "name": "edit", "input": {"file_path": "/workspace/project/shop/cart.py", "old_string": "a", "new_string": "b"}});
         read_event(&edit, &mut asks, &sender);
         assert_eq!(
             receiver.try_recv().ok(),
-            Some(Progress::Step { tool: "edit_file", detail: "shop/cart.py".into(), path: Some("shop/cart.py".into()) })
+            Some(Progress::Step {
+                tool: "edit_file",
+                detail: "shop/cart.py".into(),
+                path: Some("shop/cart.py".into()),
+                wrote: Some(Wrote::Edit { old: "a".into(), new: "b".into() })
+            })
         );
+        let new_file = json!({"type": "agent.tool_use", "id": "sevt_2b", "name": "write", "input": {"file_path": "/workspace/project/shop/wish.py", "content": "x = 1\n"}});
+        read_event(&new_file, &mut asks, &sender);
+        assert!(matches!(receiver.try_recv().ok(), Some(Progress::Step { tool: "create_file", wrote: Some(Wrote::Whole(_)), .. })));
+        // The machine's own notes for the hand-back aren't steps to show.
+        let note = json!({"type": "agent.tool_use", "id": "sevt_2c", "name": "write", "input": {"file_path": "/mnt/session/outputs/summary.md", "content": "Done"}});
+        assert_eq!(read_event(&note, &mut asks, &sender), Next::Go);
+        assert!(receiver.try_recv().is_err(), "nothing shown for it");
         // A step that waits for a yes is shown when the session asks.
         let risky = json!({"type": "agent.tool_use", "id": "sevt_3", "name": "bash", "input": {"command": "rm -rf build"}, "evaluated_permission": "ask"});
         read_event(&risky, &mut asks, &sender);

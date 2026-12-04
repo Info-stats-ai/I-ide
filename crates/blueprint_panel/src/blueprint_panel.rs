@@ -9489,6 +9489,9 @@ impl BlueprintPanel {
                 // changed is carried out here step by step, like this AI's
                 // own writes, and its summary is the answer.
                 let mut cloud_steps: std::collections::VecDeque<(String, Vec<LanguageModelToolUse>)> = Default::default();
+                // Files whose changes were already shown while the cloud
+                // machine wrote them: not shown again when they come in.
+                let mut cloud_shown: HashSet<String> = HashSet::default();
                 if mode == ChatMode::Cloud {
                     let claude_key = this.update(cx, |_, cx| {
                         (model.provider_id.0.as_ref() == "anthropic").then(|| provider.api_key(&model, cx)).flatten()
@@ -9555,8 +9558,26 @@ impl BlueprintPanel {
                                     }
                                 })?;
                             }
-                            cloud_run::Progress::Step { tool, detail, path } => {
+                            cloud_run::Progress::Step { tool, detail, path, wrote } => {
                                 this.update(cx, |panel, cx| {
+                                    // What the machine writes shows as it writes it,
+                                    // before any of it reaches this computer.
+                                    if let (Some(path), Some(wrote)) = (path.as_deref(), wrote) {
+                                        let (tool, input) = match wrote {
+                                            cloud_run::Wrote::Edit { old, new } => {
+                                                ("edit_file", serde_json::json!({"old_str": old, "new_str": new}))
+                                            }
+                                            cloud_run::Wrote::Whole(content) => {
+                                                let mut input = serde_json::json!({"content": content});
+                                                if let Some(before) = panel.project_file_text(path, cx) {
+                                                    input["before"] = serde_json::Value::String(before);
+                                                }
+                                                ("create_file", input)
+                                            }
+                                        };
+                                        panel.show_code_change(tool, &input, path, cx);
+                                        cloud_shown.insert(path.to_string());
+                                    }
                                     panel.set_live_status(live_id, cloud_step_status(tool, &detail), cx);
                                     if let Some(run_id) = run_id.as_deref() {
                                         panel.share_agent_step(
@@ -10104,6 +10125,7 @@ impl BlueprintPanel {
                             }
                             if let Some((path, _)) = &result.written_file
                                 && !result.is_error
+                                && !cloud_shown.contains(path)
                             {
                                 panel.show_code_change(tool_use.name.as_ref(), &input, path, cx);
                             }
