@@ -75,8 +75,52 @@ mod test_context;
 mod visual_test_context;
 
 /// The duration for which native applications wait for futures returned from
-/// [Context::on_app_quit] before fully quitting.
-pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+/// [Context::on_app_quit] before fully quitting. The windows are already
+/// closed by then, so nobody watches this wait. Quit work must not need the
+/// main thread, which is blocked for this long: whatever is still going at
+/// the end is named in the log.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// The quit work that hasn't finished, each named by where it was
+    /// registered.
+    static QUIT_WORK_GOING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks one piece of quit work as going until this is dropped.
+pub(crate) struct QuitWork {
+    name: String,
+    started: std::time::Instant,
+}
+
+impl QuitWork {
+    pub(crate) fn start(name: String) -> Self {
+        QUIT_WORK_GOING.with(|going| going.borrow_mut().push(name.clone()));
+        Self { name, started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for QuitWork {
+    fn drop(&mut self) {
+        QUIT_WORK_GOING.with(|going| {
+            let mut going = going.borrow_mut();
+            if let Some(index) = going.iter().position(|name| *name == self.name) {
+                going.remove(index);
+            }
+        });
+        let took = self.started.elapsed();
+        if took > Duration::from_millis(50) {
+            log::info!("quit work from {} took {} ms", self.name, took.as_millis());
+        }
+    }
+}
+
+fn quit_work_still_going() -> String {
+    QUIT_WORK_GOING.with(|going| {
+        let going = going.borrow();
+        if going.is_empty() { "nothing that says its name".to_string() } else { going.join(", ") }
+    })
+}
 
 /// Temporary(?) wrapper around [`RefCell<App>`] to help us debug any double borrows.
 /// Strongly consider removing after stabilization.
@@ -1208,6 +1252,7 @@ impl App {
         if let Some(flushed) = hang_monitor_flush {
             futures.push(
                 async move {
+                    let _going = QuitWork::start("the hang monitor's last look".to_string());
                     if flushed.await.is_err() {
                         log::warn!("hang monitor exited before flushing");
                     }
@@ -1223,12 +1268,20 @@ impl App {
 
         let futures = futures::future::join_all(futures);
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .foreground_executor
-            .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
-            .is_err()
         {
-            log::error!("timed out waiting on app_will_quit");
+            let started = std::time::Instant::now();
+            // Held until after the note below, so what was still going can
+            // be named before it is dropped.
+            let unfinished = self
+                .foreground_executor
+                .block_with_timeout(SHUTDOWN_TIMEOUT, futures);
+            if unfinished.is_err() {
+                log::error!(
+                    "timed out waiting on app_will_quit after {} ms; still going: {}",
+                    started.elapsed().as_millis(),
+                    quit_work_still_going()
+                );
+            }
         }
         #[cfg(target_family = "wasm")]
         self.foreground_executor.spawn(futures).detach();
@@ -2795,6 +2848,7 @@ impl App {
 
     /// Register a callback to be invoked when the application is about to quit.
     /// It is not possible to cancel the quit event at this point.
+    #[track_caller]
     pub fn on_app_quit<Fut>(
         &self,
         mut on_quit: impl FnMut(&mut App) -> Fut + 'static,
@@ -2802,11 +2856,18 @@ impl App {
     where
         Fut: 'static + Future<Output = ()>,
     {
+        // Named by where it was registered, so a slow quit can say what it
+        // waited for.
+        let registered_at = std::panic::Location::caller();
         let (subscription, activate) = self.quit_observers.insert(
             (),
             Box::new(move |cx| {
                 let future = on_quit(cx);
-                future.boxed_local()
+                async move {
+                    let _going = QuitWork::start(format!("{}:{}", registered_at.file(), registered_at.line()));
+                    future.await;
+                }
+                .boxed_local()
             }),
         );
         activate();

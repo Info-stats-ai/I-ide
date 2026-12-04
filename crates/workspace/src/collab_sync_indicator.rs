@@ -116,3 +116,36 @@ pub fn agent_edited_paths(cx: &App) -> Vec<String> {
     paths.sort();
     paths
 }
+
+/// What each file held before an AI agent's still-unreviewed edits to it,
+/// by project-relative path. Whatever runs the agent notes it when the file
+/// first shows up as changed. It stays after the edits are kept or rejected,
+/// so a collaboration feature can tell a change that was put back from one
+/// that stands.
+#[derive(Default)]
+struct AgentBaseTexts(HashMap<String, String>);
+
+impl Global for AgentBaseTexts {}
+
+/// Larger files aren't remembered: their runs simply stay listed.
+const AGENT_BASE_MAX_BYTES: usize = 1024 * 1024;
+const AGENT_BASES_KEPT: usize = 200;
+
+pub fn note_agent_base(cx: &mut App, path: String, text: String) {
+    let bases = &mut cx.default_global::<AgentBaseTexts>().0;
+    if text.len() > AGENT_BASE_MAX_BYTES {
+        bases.remove(&path);
+        return;
+    }
+    if bases.len() >= AGENT_BASES_KEPT
+        && !bases.contains_key(&path)
+        && let Some(oldest) = bases.keys().next().cloned()
+    {
+        bases.remove(&oldest);
+    }
+    bases.insert(path, text);
+}
+
+pub fn agent_base(cx: &App, path: &str) -> Option<String> {
+    cx.try_global::<AgentBaseTexts>().and_then(|bases| bases.0.get(path).cloned())
+}

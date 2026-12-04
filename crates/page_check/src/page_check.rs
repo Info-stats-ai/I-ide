@@ -8,13 +8,21 @@
 //! site it opened: the page can't navigate itself somewhere else. Each check
 //! runs in a fresh browser profile (no saved logins) that is thrown away
 //! afterwards, with a time limit.
+//!
+//! Browsing the web is the second use: the AI gets a browser window of its
+//! own (see [`Browser`]), kept open from one step to the next, in which it
+//! searches, follows links and reads like a person would. It has none of the
+//! person's logins, only opens pages on the public web, and the person can
+//! watch it.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_tungstenite::tungstenite::{self, Message};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// The most steps one check may take.
@@ -227,6 +235,9 @@ struct Devtools {
     start: Option<url::Url>,
     main_frame: Option<String>,
     blocked: Vec<String>,
+    /// Browsing the web rather than checking one site: any page may open,
+    /// as long as it passes this test (the public web, outside of tests).
+    browsing: Option<fn(&url::Url) -> bool>,
 }
 
 impl Devtools {
@@ -235,7 +246,7 @@ impl Devtools {
         if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_ref() {
             stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         }
-        Ok(Self { socket, next_id: 0, session: None, started, start: None, main_frame: None, blocked: Vec::new() })
+        Ok(Self { socket, next_id: 0, session: None, started, start: None, main_frame: None, blocked: Vec::new(), browsing: None })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -255,11 +266,18 @@ impl Devtools {
         let request_id = params["requestId"].as_str().unwrap_or_default().to_string();
         let to = params["request"]["url"].as_str().unwrap_or_default();
         let top_frame = params["frameId"].as_str().is_some_and(|frame| Some(frame) == self.main_frame.as_deref());
-        let allowed = !top_frame
-            || match (&self.start, url::Url::parse(to)) {
-                (Some(start), Ok(to)) => same_site(start, &to),
-                _ => false,
-            };
+        let allowed = match self.browsing {
+            // Browsing: no page, framed or not, from this machine or a
+            // private network.
+            Some(may_open) => url::Url::parse(to).is_ok_and(|to| may_open(&to)),
+            None => {
+                !top_frame
+                    || match (&self.start, url::Url::parse(to)) {
+                        (Some(start), Ok(to)) => same_site(start, &to),
+                        _ => false,
+                    }
+            }
+        };
         if allowed {
             self.send("Fetch.continueRequest", json!({"requestId": request_id}))?;
         } else {
@@ -389,6 +407,447 @@ impl Devtools {
         }
         Ok(PageCheck { url: url.to_string(), title, text, steps: done, blocked: std::mem::take(&mut self.blocked), screenshot })
     }
+}
+
+/// The most text one browsing step may type.
+pub const TYPE_LIMIT: usize = 300;
+/// How many of a page's links go back to the AI.
+const LINK_LIMIT: usize = 60;
+
+/// One thing the AI does in its browser window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BrowseAction {
+    /// Go to an address.
+    Open(url::Url),
+    /// Click the link or button with these words on it.
+    ClickText(String),
+    /// Click the first element matching a CSS selector.
+    ClickSelector(String),
+    /// Click a point of the screenshot.
+    ClickAt(f64, f64),
+    /// Type into the element matching `selector` (or whatever has the
+    /// cursor), then press Enter if `enter`.
+    Type { selector: Option<String>, text: String, enter: bool },
+    /// Move most of a screen down, or up.
+    Scroll { up: bool },
+    /// The page before this one.
+    Back,
+    /// Just read: the page's text from character `from`.
+    Look { from: usize },
+}
+
+/// What the window shows after a step.
+#[derive(Debug)]
+pub struct BrowseView {
+    pub url: String,
+    pub title: String,
+    /// What the step did, in a few words.
+    pub note: String,
+    /// The page's visible text from character `text_from`, up to the limit.
+    pub text: String,
+    pub text_from: usize,
+    pub text_total: usize,
+    /// Links on the page: the words on each and where it goes.
+    pub links: Vec<(String, String)>,
+    /// Places the page tried to go that it may not, so it was stopped.
+    pub blocked: Vec<String>,
+    /// A PNG of the window, base64-encoded, one image pixel per page pixel,
+    /// so a point in it is a point to click.
+    pub screenshot: String,
+}
+
+/// Whether `url` is a page on the public web: http or https, and not this
+/// machine or a private network. (A public name that points at a private
+/// address isn't caught here.)
+pub fn is_public(url: &url::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_lowercase();
+            host.contains('.')
+                && host != "localhost"
+                && ![".localhost", ".local", ".internal", ".lan", ".home", ".corp"].iter().any(|end| host.ends_with(end))
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast())
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let first = ip.segments()[0];
+            // Not loopback, unspecified, unique local (fc00::/7) or link local (fe80::/10).
+            !(ip.is_loopback() || ip.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80)
+        }
+        None => false,
+    }
+}
+
+/// The page of search results for `query`.
+pub fn search_url(query: &str) -> url::Url {
+    let mut url = url::Url::parse("https://duckduckgo.com/").expect("a fixed address");
+    url.query_pairs_mut().append_pair("q", query.trim());
+    url
+}
+
+/// Reads the step the AI asked for, refusing anything malformed rather than
+/// guessing.
+pub fn parse_browse(input: &Value) -> Result<BrowseAction> {
+    let text = |key: &str| input[key].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    match input["action"].as_str().unwrap_or_default() {
+        "open" => Ok(BrowseAction::Open(page_url(&text("url").context("open needs a url")?)?)),
+        "search" => Ok(BrowseAction::Open(search_url(&text("query").context("search needs a query")?))),
+        "click" => {
+            if let Some(words) = text("text") {
+                Ok(BrowseAction::ClickText(words))
+            } else if let Some(selector) = text("selector") {
+                Ok(BrowseAction::ClickSelector(selector))
+            } else if let (Some(x), Some(y)) = (input["x"].as_f64(), input["y"].as_f64()) {
+                Ok(BrowseAction::ClickAt(x, y))
+            } else {
+                Err(anyhow!("click needs text (the words on a link or button), a selector, or x and y from the screenshot"))
+            }
+        }
+        "type" => {
+            let typed = input["text"].as_str().filter(|typed| !typed.is_empty()).context("type needs text")?;
+            if typed.chars().count() > TYPE_LIMIT {
+                bail!("at most {TYPE_LIMIT} characters per step");
+            }
+            Ok(BrowseAction::Type { selector: text("selector"), text: typed.to_string(), enter: input["enter"].as_bool().unwrap_or(false) })
+        }
+        "scroll" => Ok(BrowseAction::Scroll { up: input["direction"].as_str() == Some("up") }),
+        "back" => Ok(BrowseAction::Back),
+        "look" => Ok(BrowseAction::Look { from: input["from"].as_u64().unwrap_or(0) as usize }),
+        other => Err(anyhow!("action is one of open, search, click, type, scroll, back, look; got {other:?}")),
+    }
+}
+
+/// Keeps a page in the one tab the AI is looking at: a link or a script
+/// that would open a new tab opens here instead.
+const KEEP_IN_ONE_TAB: &str = "window.open = (to) => { if (to) location.assign(to); return null; }; \
+    document.addEventListener('click', (event) => { \
+        const link = event.target && event.target.closest ? event.target.closest('a[target]') : null; \
+        if (link) link.removeAttribute('target'); \
+    }, true);";
+
+/// Clicks the link or button whose words match, an exact match first.
+const CLICK_TEXT: &str = "(want) => { \
+    want = want.trim().replace(/\\s+/g, ' ').toLowerCase(); \
+    const shown = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; \
+    const words = (e) => (e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') || '').trim().replace(/\\s+/g, ' ').toLowerCase(); \
+    const all = [...document.querySelectorAll('a, button, [role=button], [role=link], [role=tab], [role=menuitem], input[type=submit], input[type=button], summary, label')].filter(shown); \
+    const found = all.find((e) => words(e) === want) || all.find((e) => words(e).startsWith(want)) || all.find((e) => words(e).includes(want)); \
+    if (!found) return 'not found'; \
+    if (found.tagName === 'A') found.removeAttribute('target'); \
+    found.scrollIntoView({block: 'center'}); found.click(); return 'clicked'; }";
+
+/// What the page shows: its text, its links and the window's size.
+const VIEW: &str = "(() => { \
+    const seen = new Set(); const links = []; \
+    for (const a of document.querySelectorAll('a[href]')) { \
+        const r = a.getBoundingClientRect(); \
+        if (r.width < 1 || r.height < 1) continue; \
+        const words = (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '').trim().replace(/\\s+/g, ' ').slice(0, 90); \
+        const to = a.href; \
+        if (!words || !/^https?:/.test(to) || seen.has(to)) continue; \
+        seen.add(to); links.push([words, to]); \
+        if (links.length >= LINK_LIMIT) break; \
+    } \
+    return { title: document.title, url: location.href, text: document.body ? document.body.innerText : '', links, \
+        width: window.innerWidth, height: window.innerHeight, ratio: window.devicePixelRatio || 1, \
+        left: window.scrollX, top: window.scrollY }; })()";
+
+impl Devtools {
+    /// Takes over the browser's first tab (or opens one), ready to browse.
+    fn attach_tab(&mut self, may_open: fn(&url::Url) -> bool) -> Result<()> {
+        let targets = self.call("Target.getTargets", json!({}))?;
+        let open_tab = targets["targetInfos"]
+            .as_array()
+            .and_then(|infos| infos.iter().find(|info| info["type"].as_str() == Some("page")))
+            .and_then(|info| info["targetId"].as_str())
+            .map(str::to_string);
+        let target_id = match open_tab {
+            Some(target_id) => target_id,
+            None => {
+                let target = self.call("Target.createTarget", json!({"url": "about:blank"}))?;
+                target["targetId"].as_str().context("no tab")?.to_string()
+            }
+        };
+        let attached = self.call("Target.attachToTarget", json!({"targetId": target_id, "flatten": true}))?;
+        self.session = Some(attached["sessionId"].as_str().context("no tab session")?.to_string());
+        self.main_frame = Some(target_id);
+        self.browsing = Some(may_open);
+        self.call("Page.enable", json!({}))?;
+        self.call("Fetch.enable", json!({"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]}))?;
+        self.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": KEEP_IN_ONE_TAB}))?;
+        Ok(())
+    }
+
+    fn press_enter(&mut self) -> Result<()> {
+        let key = json!({"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13});
+        let mut down = key.clone();
+        down["type"] = json!("keyDown");
+        down["text"] = json!("\r");
+        self.call("Input.dispatchKeyEvent", down)?;
+        let mut up = key;
+        up["type"] = json!("keyUp");
+        self.call("Input.dispatchKeyEvent", up)?;
+        Ok(())
+    }
+
+    fn browse(&mut self, action: &BrowseAction) -> Result<BrowseView> {
+        // Each step has the time limit to itself.
+        self.started = Instant::now();
+        self.blocked.clear();
+        let mut text_from = 0;
+        let note = match action {
+            BrowseAction::Open(url) => {
+                if !self.browsing.is_some_and(|may_open| may_open(url)) {
+                    bail!("{url} isn't a page on the web; for the app on this machine use check_page");
+                }
+                let navigation = self.call("Page.navigate", json!({"url": url.as_str()}))?;
+                if let Some(error) = navigation["errorText"].as_str().filter(|error| !error.is_empty()) {
+                    bail!("couldn't open {url}: {error}");
+                }
+                format!("opened {url}")
+            }
+            BrowseAction::ClickText(words) => {
+                let outcome = self.evaluate(&format!("({CLICK_TEXT})({})", json!(words)))?;
+                if outcome.as_str() != Some("clicked") {
+                    bail!("nothing to click on this page says {words:?}; pick from the links listed, or click by x and y from the screenshot");
+                }
+                format!("clicked {words:?}")
+            }
+            BrowseAction::ClickSelector(selector) => {
+                let outcome = self.evaluate(&format!(
+                    "(() => {{ const e = document.querySelector({sel}); if (!e) return 'not found'; if (e.tagName === 'A') e.removeAttribute('target'); e.scrollIntoView({{block: 'center'}}); e.click(); return 'clicked'; }})()",
+                    sel = json!(selector)
+                ))?;
+                if outcome.as_str() != Some("clicked") {
+                    bail!("nothing on this page matches {selector}");
+                }
+                format!("clicked {selector}")
+            }
+            BrowseAction::ClickAt(x, y) => {
+                self.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}))?;
+                for kind in ["mousePressed", "mouseReleased"] {
+                    self.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}))?;
+                }
+                format!("clicked at {x:.0}, {y:.0}")
+            }
+            BrowseAction::Type { selector, text, enter } => {
+                if let Some(selector) = selector {
+                    let outcome = self.evaluate(&format!(
+                        "(() => {{ const e = document.querySelector({sel}); if (!e) return 'not found'; e.scrollIntoView({{block: 'center'}}); e.focus(); if (e.select) e.select(); return 'ready'; }})()",
+                        sel = json!(selector)
+                    ))?;
+                    if outcome.as_str() != Some("ready") {
+                        bail!("nothing on this page matches {selector}");
+                    }
+                }
+                self.call("Input.insertText", json!({"text": text}))?;
+                if *enter {
+                    self.press_enter()?;
+                }
+                format!("typed {} character{}{}", text.chars().count(), if text.chars().count() == 1 { "" } else { "s" }, if *enter { " and pressed Enter" } else { "" })
+            }
+            BrowseAction::Scroll { up } => {
+                self.evaluate(&format!("window.scrollBy(0, {}window.innerHeight * 0.85)", if *up { "-" } else { "" }))?;
+                if *up { "scrolled up".to_string() } else { "scrolled down".to_string() }
+            }
+            BrowseAction::Back => {
+                self.evaluate("history.back()")?;
+                "went back".to_string()
+            }
+            BrowseAction::Look { from } => {
+                text_from = *from;
+                "looked".to_string()
+            }
+        };
+        // Let the page react, then wait for whatever it started loading.
+        if !matches!(action, BrowseAction::Look { .. }) {
+            std::thread::sleep(Duration::from_millis(350));
+            self.wait_for_load()?;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        self.view(note, text_from)
+    }
+
+    fn view(&mut self, note: String, text_from: usize) -> Result<BrowseView> {
+        let page = self.evaluate(&VIEW.replace("LINK_LIMIT", &LINK_LIMIT.to_string()))?;
+        let whole = page["text"].as_str().unwrap_or_default();
+        let text_total = whole.chars().count();
+        let text_from = text_from.min(text_total);
+        let text: String = whole.chars().skip(text_from).take(TEXT_LIMIT).collect();
+        let links = page["links"]
+            .as_array()
+            .map(|links| {
+                links
+                    .iter()
+                    .filter_map(|link| Some((link[0].as_str()?.to_string(), link[1].as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let number = |key: &str, otherwise: f64| page[key].as_f64().filter(|value| *value > 0.).unwrap_or(otherwise);
+        // One image pixel per page pixel, whatever the screen's sharpness.
+        let shot = self.call(
+            "Page.captureScreenshot",
+            json!({"format": "png", "clip": {
+                "x": page["left"].as_f64().unwrap_or(0.),
+                "y": page["top"].as_f64().unwrap_or(0.),
+                "width": number("width", 1180.),
+                "height": number("height", 760.),
+                "scale": 1. / number("ratio", 1.),
+            }}),
+        )?;
+        Ok(BrowseView {
+            url: page["url"].as_str().unwrap_or_default().to_string(),
+            title: page["title"].as_str().unwrap_or_default().to_string(),
+            note,
+            text,
+            text_from,
+            text_total,
+            links,
+            blocked: std::mem::take(&mut self.blocked),
+            screenshot: shot["data"].as_str().context("no screenshot")?.to_string(),
+        })
+    }
+}
+
+/// The AI's own browser window: a Chromium-based browser started with a
+/// fresh profile (none of the person's logins), kept open from one step to
+/// the next. Closing it, or dropping this, ends the browser and throws the
+/// profile away.
+pub struct Browser {
+    child: std::process::Child,
+    _profile: tempfile::TempDir,
+    devtools: Devtools,
+}
+
+impl Browser {
+    /// Opens the window. `visible`: on the person's screen, so they can
+    /// watch; otherwise the same browser without a window. `place`: where
+    /// on the screen its top left corner goes (beside the editor, say).
+    pub fn start(visible: bool, place: Option<(i32, i32)>) -> Result<Self> {
+        Self::start_for(visible, place, is_public)
+    }
+
+    fn start_for(visible: bool, place: Option<(i32, i32)>, may_open: fn(&url::Url) -> bool) -> Result<Self> {
+        let browser = find_browser().context("no Chrome, Chromium, Edge or Brave on this machine to browse with")?;
+        let profile = tempfile::tempdir().context("couldn't make a browser profile")?;
+        let started = Instant::now();
+        let mut command = util::command::new_std_command(&browser);
+        if !visible {
+            command.arg("--headless=new");
+        }
+        if let Some((x, y)) = place {
+            command.arg(format!("--window-position={x},{y}"));
+        }
+        let mut child = command
+            .args([
+                "--remote-debugging-port=0",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--window-size=1180,860",
+            ])
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .arg("about:blank")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("couldn't start the browser")?;
+        let devtools = (|| {
+            let stderr = child.stderr.take().context("no browser output")?;
+            // The browser keeps writing for as long as it runs: one thread
+            // finds where to reach it, then lets the rest go.
+            let (found, endpoint) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut found = Some(found);
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    if let Some(endpoint) = line.trim().strip_prefix("DevTools listening on ")
+                        && let Some(found) = found.take()
+                    {
+                        found.send(endpoint.to_string()).ok();
+                    }
+                }
+            });
+            let endpoint = endpoint.recv_timeout(TIME_LIMIT).map_err(|_| anyhow!("the browser didn't start"))?;
+            let mut devtools = Devtools::connect(&endpoint, started)?;
+            devtools.attach_tab(may_open)?;
+            Ok(devtools)
+        })();
+        match devtools {
+            Ok(devtools) => Ok(Self { child, _profile: profile, devtools }),
+            Err(error) => {
+                child.kill().ok();
+                child.wait().ok();
+                Err(error)
+            }
+        }
+    }
+
+    /// Does one step and returns what the window shows. Blocking: call it
+    /// off the main thread.
+    pub fn act(&mut self, action: &BrowseAction) -> Result<BrowseView> {
+        self.devtools.browse(action)
+    }
+
+    /// Whether the window is still there to work in (the person may have
+    /// closed it).
+    fn is_open(&mut self) -> bool {
+        self.devtools.started = Instant::now();
+        matches!(self.child.try_wait(), Ok(None)) && self.devtools.evaluate("1").is_ok()
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+type BrowserSlot = Arc<Mutex<Option<Browser>>>;
+
+/// The browser windows that are open, one per AI task.
+static BROWSERS: LazyLock<Mutex<HashMap<String, BrowserSlot>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Does one step in the browser window kept for `key` (one per AI task),
+/// opening the window on the first step. Blocking: call it off the main
+/// thread. Also says whether a window was just opened; `place` is where a
+/// new window's top left corner goes.
+pub fn browse(key: &str, visible: bool, place: Option<(i32, i32)>, action: &BrowseAction) -> Result<(BrowseView, bool)> {
+    let slot = {
+        let mut browsers = BROWSERS.lock().map_err(|_| anyhow!("the browser list is broken"))?;
+        browsers.entry(key.to_string()).or_default().clone()
+    };
+    let mut slot = slot.lock().map_err(|_| anyhow!("the browser window is broken"))?;
+    let mut opened = false;
+    if slot.as_mut().is_none_or(|browser| !browser.is_open()) {
+        // Never opened, or the person closed it: a new window.
+        *slot = None;
+        *slot = Some(Browser::start(visible, place)?);
+        opened = true;
+    }
+    let browser = slot.as_mut().context("no browser window")?;
+    browser.act(action).map(|view| (view, opened))
+}
+
+/// Closes the browser window kept for `key`, if there is one.
+pub fn close_browser(key: &str) {
+    let slot = BROWSERS.lock().ok().and_then(|mut browsers| browsers.remove(key));
+    // Dropped outside the list's lock: ending a browser takes a moment.
+    drop(slot);
+}
+
+/// Closes every browser window, when the app quits.
+pub fn close_all_browsers() {
+    let all: Vec<BrowserSlot> = BROWSERS.lock().map(|mut browsers| browsers.drain().map(|(_, slot)| slot).collect()).unwrap_or_default();
+    drop(all);
 }
 
 /// A project folder of plain files served on 127.0.0.1 for one check, so the
@@ -596,6 +1055,139 @@ mod tests {
         assert!(parse_steps(&json!("click #x")).is_err());
         let too_many: Vec<Value> = (0..=MAX_STEPS).map(|_| json!({"wait_ms": 1})).collect();
         assert!(parse_steps(&Value::Array(too_many)).is_err());
+    }
+
+    #[test]
+    fn browsing_is_for_the_public_web_only() {
+        let url = |raw: &str| url::Url::parse(raw).unwrap();
+        for public in ["https://example.com/a", "http://docs.rs", "https://8.8.8.8/", "https://[2606:4700::1111]/"] {
+            assert!(is_public(&url(public)), "{public}");
+        }
+        for private in [
+            "http://localhost:3000/",
+            "http://app.localhost/",
+            "http://127.0.0.1:8080/",
+            "http://10.0.0.5/",
+            "http://192.168.1.1/admin",
+            "http://172.16.4.4/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0/",
+            "http://[::1]:9000/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://printer.local/",
+            "http://intranet/",
+            "http://build.corp/",
+            "file:///etc/passwd",
+            "chrome://settings",
+        ] {
+            assert!(!is_public(&url(private)), "{private}");
+        }
+        assert_eq!(search_url(" rust async & await ").as_str(), "https://duckduckgo.com/?q=rust+async+%26+await");
+    }
+
+    #[test]
+    fn browsing_steps_are_read_exactly_or_refused() {
+        assert_eq!(
+            parse_browse(&json!({"action": "open", "url": "https://docs.rs/tokio"})).unwrap(),
+            BrowseAction::Open(url::Url::parse("https://docs.rs/tokio").unwrap())
+        );
+        assert_eq!(
+            parse_browse(&json!({"action": "search", "query": "tokio select"})).unwrap(),
+            BrowseAction::Open(search_url("tokio select"))
+        );
+        assert_eq!(parse_browse(&json!({"action": "click", "text": " Pricing "})).unwrap(), BrowseAction::ClickText("Pricing".into()));
+        assert_eq!(parse_browse(&json!({"action": "click", "selector": "#go"})).unwrap(), BrowseAction::ClickSelector("#go".into()));
+        assert_eq!(parse_browse(&json!({"action": "click", "x": 120, "y": 40.5})).unwrap(), BrowseAction::ClickAt(120., 40.5));
+        assert_eq!(
+            parse_browse(&json!({"action": "type", "text": "socks", "enter": true})).unwrap(),
+            BrowseAction::Type { selector: None, text: "socks".into(), enter: true }
+        );
+        assert_eq!(parse_browse(&json!({"action": "scroll", "direction": "up"})).unwrap(), BrowseAction::Scroll { up: true });
+        assert_eq!(parse_browse(&json!({"action": "scroll"})).unwrap(), BrowseAction::Scroll { up: false });
+        assert_eq!(parse_browse(&json!({"action": "back"})).unwrap(), BrowseAction::Back);
+        assert_eq!(parse_browse(&json!({"action": "look", "from": 6000})).unwrap(), BrowseAction::Look { from: 6000 });
+        for refused in [
+            json!({"action": "open"}),
+            json!({"action": "open", "url": "file:///etc/passwd"}),
+            json!({"action": "click"}),
+            json!({"action": "type", "text": ""}),
+            json!({"action": "type", "text": "x".repeat(TYPE_LIMIT + 1)}),
+            json!({"action": "download", "url": "https://example.com/a.zip"}),
+            json!({}),
+        ] {
+            assert!(parse_browse(&refused).is_err(), "{refused}");
+        }
+    }
+
+    /// A real browser kept open across steps: follow a link by its words,
+    /// type and press Enter, read on, go back; a page on this machine stays
+    /// out of reach of a browser that is for the web.
+    #[test]
+    fn browses_real_pages_step_by_step() {
+        let Some(_) = find_browser() else {
+            panic!("this test needs Chrome, Chromium, Edge or Brave installed");
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                use std::io::{Read as _, Write as _};
+                let mut stream = stream;
+                let mut request = [0u8; 2048];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let body = if path.starts_with("/docs") {
+                    let long: String = (0..400).map(|line| format!("<p>Line {line} of the guide.</p>")).collect();
+                    format!("<!doctype html><title>Guide</title><h1>The guide</h1>{long}")
+                } else if path.starts_with("/find") {
+                    format!("<!doctype html><title>Results</title><p>Results for {}</p>", path.split("q=").nth(1).unwrap_or(""))
+                } else {
+                    "<!doctype html><title>Home</title><h1>Home</h1>\
+                     <a href=\"/docs\" target=\"_blank\">Read the guide</a> <a href=\"/find?q=old\">Old search</a>\
+                     <form action=\"/find\"><input name=\"q\" id=\"q\"></form>"
+                        .to_string()
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        let home = url::Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+
+        // The test's own pages are on this machine, so it lets those open.
+        let mut browser = Browser::start_for(false, None, |url| is_local(url)).expect("the browser starts");
+        let view = browser.act(&BrowseAction::Open(home.clone())).expect("opens the page");
+        assert_eq!(view.title, "Home");
+        assert!(view.links.iter().any(|(words, to)| words == "Read the guide" && to.ends_with("/docs")), "{:?}", view.links);
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.decode(&view.screenshot).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "a real PNG screenshot");
+
+        // A link that wants a new tab opens in the one being watched.
+        let guide = browser.act(&BrowseAction::ClickText("read the guide".into())).expect("follows the link");
+        assert_eq!(guide.title, "Guide");
+        assert!(guide.text.starts_with("The guide"), "{}", &guide.text[..40]);
+        assert!(guide.text_total > TEXT_LIMIT, "a long page: {}", guide.text_total);
+        // Reading on from where the first part stopped.
+        let more = browser.act(&BrowseAction::Look { from: TEXT_LIMIT }).expect("reads on");
+        assert_eq!(more.text_from, TEXT_LIMIT);
+        assert!(more.text.contains("of the guide") && !more.text.starts_with("The guide"));
+
+        let back = browser.act(&BrowseAction::Back).expect("goes back");
+        assert_eq!(back.title, "Home");
+        let typed = browser
+            .act(&BrowseAction::Type { selector: Some("#q".into()), text: "warm socks".into(), enter: true })
+            .expect("types and sends");
+        assert_eq!(typed.title, "Results");
+        assert!(typed.text.contains("Results for warm+socks"), "{}", typed.text);
+        assert!(browser.act(&BrowseAction::ClickText("no such words".into())).is_err());
+        drop(browser);
+
+        // The real thing is for the public web: this machine stays out of reach.
+        let mut web_only = Browser::start_for(false, None, is_public).expect("the browser starts");
+        let refused = web_only.act(&BrowseAction::Open(home)).unwrap_err().to_string();
+        assert!(refused.contains("isn't a page on the web"), "{refused}");
     }
 
     /// A real browser on a real local page: click a button, type into a box,

@@ -64,6 +64,9 @@ workspace.workspace = true
 zed_actions.workspace = true
 zed_credentials_provider.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics.workspace = true
+
 [dev-dependencies]
 db = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }

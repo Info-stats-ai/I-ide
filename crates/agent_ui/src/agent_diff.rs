@@ -1320,17 +1320,26 @@ impl AgentDiff {
 
         let action_log_subscription = cx.observe_in(&action_log, window, {
             let workspace = workspace.clone();
+            // The files that had unreviewed edits at the last look, so what
+            // a file held before the agent touched it is noted once.
+            let mut changed_before: HashSet<String> = HashSet::default();
             move |this, action_log, window, cx| {
-                let edited_paths: Vec<String> = action_log
+                let changed: Vec<(String, Entity<buffer_diff::BufferDiff>)> = action_log
                     .read(cx)
                     .changed_buffers(cx)
-                    .filter_map(|(buffer, _)| {
-                        Some(buffer.read(cx).file()?.path().as_unix_str().to_string())
+                    .filter_map(|(buffer, diff)| {
+                        Some((buffer.read(cx).file()?.path().as_unix_str().to_string(), diff))
                     })
                     .collect();
-                for path in edited_paths {
-                    workspace::collab_sync_indicator::mark_agent_edited(cx, path);
+                for (path, diff) in &changed {
+                    if !changed_before.contains(path)
+                        && let Some(base) = diff.read(cx).base_text_string(cx)
+                    {
+                        workspace::collab_sync_indicator::note_agent_base(cx, path.clone(), base);
+                    }
+                    workspace::collab_sync_indicator::mark_agent_edited(cx, path.clone());
                 }
+                changed_before = changed.into_iter().map(|(path, _)| path).collect();
                 this.update_reviewing_editors(&workspace, window, cx);
             }
         });
