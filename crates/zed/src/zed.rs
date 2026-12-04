@@ -428,6 +428,102 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
     }
 }
 
+/// A folder the system won't let the app read opens as a project with no
+/// files in it, and nothing says why. On a Mac that is what happens when
+/// access to Documents, Desktop or Downloads was not allowed. This says so
+/// in the window, with the way to the setting.
+fn say_when_a_folder_is_blocked(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let folders: Vec<std::path::PathBuf> = project
+        .read(cx)
+        .visible_worktrees(cx)
+        .filter(|worktree| worktree.read(cx).is_local())
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .collect();
+    for folder in folders {
+        check_folder_can_be_read(folder, window, cx);
+    }
+    cx.subscribe_in(
+        &project,
+        window,
+        |_, project, event: &project::Event, window, cx| {
+            let project::Event::WorktreeAdded(worktree_id) = event else {
+                return;
+            };
+            let Some(worktree) = project.read(cx).worktree_for_id(*worktree_id, cx) else {
+                return;
+            };
+            let worktree = worktree.read(cx);
+            if !worktree.is_local() || !worktree.is_visible() {
+                return;
+            }
+            let folder = worktree.abs_path().to_path_buf();
+            check_folder_can_be_read(folder, window, cx);
+        },
+    )
+    .detach();
+}
+
+/// Whether reading `folder` is refused for lack of permission. A folder
+/// that isn't there, or a single file opened as a project, is not that.
+fn folder_is_blocked(folder: &std::path::Path) -> bool {
+    matches!(
+        std::fs::read_dir(folder),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+fn check_folder_can_be_read(
+    folder: std::path::PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    cx.spawn_in(window, async move |workspace, cx| {
+        let name = folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| folder.to_string_lossy().into_owned());
+        // Off the main thread: on a Mac the first read of a guarded folder
+        // waits for the person's answer to the system's question.
+        let blocked = cx
+            .background_spawn(async move { folder_is_blocked(&folder) })
+            .await;
+        if !blocked {
+            return;
+        }
+        workspace
+            .update(cx, |workspace, cx| {
+                struct FolderBlocked;
+                let toast = if cfg!(target_os = "macos") {
+                    Toast::new(
+                        NotificationId::unique::<FolderBlocked>(),
+                        format!(
+                            "Your Mac is blocking “{name}”, so its files can't be shown. \
+                             Allow I under Files and Folders, then open the project again."
+                        ),
+                    )
+                    .on_click("Open Settings", |_, cx| {
+                        cx.open_url(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+                        )
+                    })
+                } else {
+                    Toast::new(
+                        NotificationId::unique::<FolderBlocked>(),
+                        format!("“{name}” can't be read, so its files can't be shown. Check the folder's permissions."),
+                    )
+                };
+                workspace.show_toast(toast, cx);
+            })
+            .ok();
+    })
+    .detach();
+}
+
 pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
     let mut _on_close_subscription = bind_on_window_closed(cx);
     cx.observe_global::<SettingsStore>(move |cx| {
@@ -576,6 +672,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
 
         #[cfg(not(any(test, target_os = "macos")))]
         initialize_file_watcher(workspace.app_state().fs.as_ref(), window, cx);
+
+        say_when_a_folder_is_blocked(workspace, window, cx);
 
         if let Some(specs) = window.gpu_specs() {
             log::info!("Using GPU: {:?}", specs);

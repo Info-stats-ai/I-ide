@@ -1860,6 +1860,15 @@ enum BlueprintMessage {
         path: String,
         data: String,
     },
+    // One too big for a single message, a part at a time: `total` parts in
+    // order from 0, of the file whose version is `hash`.
+    FileBlobPart {
+        path: String,
+        hash: String,
+        index: usize,
+        total: usize,
+        data: String,
+    },
     // Which documents and pictures the team has.
     BlobsRequest,
     // One of them, whole.
@@ -2533,6 +2542,17 @@ enum ServerNotice {
         #[serde(default)]
         user_id: String,
     },
+    // One part of a teammate's document or picture that is too big for a
+    // single message; the parts come in order.
+    FileBlobPart {
+        path: String,
+        data: String,
+        hash: String,
+        index: usize,
+        total: usize,
+        #[serde(default)]
+        user_id: String,
+    },
     // The documents and pictures the team has, by path and version.
     SessionBlobs {
         files: Vec<BlobListing>,
@@ -3117,6 +3137,9 @@ pub struct BlueprintPanel {
     /// Files this person's own AI runs wrote that aren't there any more
     /// (rejected, undone or deleted): not listed under the run.
     gone_run_files: HashSet<String>,
+    // Files removed for the team while this window was in the session: a
+    // card about one has nothing left to open.
+    removed_files: HashSet<String>,
     /// Sessions their owner ended while this window was in them: never reconnected to.
     ended_sessions: HashSet<String>,
     /// What recent AI runs changed, newest last, for undoing.
@@ -3495,6 +3518,21 @@ pub struct BlueprintPanel {
     sandbox_default_told: bool,
     /// The server passes documents and pictures on whole.
     server_takes_whole_files: bool,
+    // Whether it also takes ones too big for one message, in parts.
+    server_takes_file_parts: bool,
+    // A teammate's document or picture arriving in parts, by path and version.
+    incoming_file_parts: HashMap<(String, String), Vec<String>>,
+    // Parts of this person's big documents still to go: one file after
+    // another, a part at a time, so chat and AI steps aren't held up
+    // behind a large file.
+    outgoing_file_parts: VecDeque<BlueprintMessage>,
+    outgoing_file_parts_task: Option<Task<()>>,
+    // Documents and pictures that changed on disk, each waiting for the
+    // writing to stop before it is sent: a file still being saved or
+    // copied in would go half done.
+    whole_files_settling: HashMap<String, Task<()>>,
+    // Documents too big to send that this person has been told about.
+    oversize_noted: HashSet<String>,
     /// The team's version of each document and picture, as far as this app knows: path to version.
     team_blobs: HashMap<String, String>,
     // Teammates' task files this person let their AI change, until the
@@ -3787,10 +3825,14 @@ impl BlueprintPanel {
                                 .read(cx)
                                 .active_item(cx)
                                 .and_then(|item| item.project_path(cx));
-                            if let Some(project_path) = project_path {
-                                let path = project_path.path.as_unix_str().to_string();
-                                panel.broadcast_file_open(path, cx);
-                            }
+                            // No file in front (the last tab closed, or a
+                            // tab that isn't a project file): say so, as an
+                            // empty path, so nobody shows this person on a
+                            // file they left.
+                            let path = project_path
+                                .map(|project_path| project_path.path.as_unix_str().to_string())
+                                .unwrap_or_default();
+                            panel.broadcast_file_open(path, cx);
                         }
                         // Fires for a file opened in *any* tab, including a
                         // background split that never becomes active — this
@@ -3855,6 +3897,7 @@ impl BlueprintPanel {
                 reasoning_effort_picker_handle: PopoverMenuHandle::default(),
                 ask_ai_tasks: Vec::new(),
                 gone_run_files: HashSet::default(),
+                removed_files: HashSet::default(),
                 ended_sessions: HashSet::default(),
                 run_changes: Vec::new(),
                 ai_replies_pending: 0,
@@ -3990,6 +4033,12 @@ impl BlueprintPanel {
                 server_has_safeguards: false,
                 server_confirms_claims: false,
                 server_takes_whole_files: false,
+                server_takes_file_parts: false,
+                incoming_file_parts: HashMap::default(),
+                outgoing_file_parts: VecDeque::new(),
+                outgoing_file_parts_task: None,
+                whole_files_settling: HashMap::default(),
+                oversize_noted: HashSet::default(),
                 team_blobs: HashMap::default(),
                 allowed_teammate_files: HashSet::default(),
                 claim_replies: HashMap::default(),
@@ -4263,6 +4312,31 @@ impl BlueprintPanel {
             self.hide_panel(window, cx);
         }
         cx.notify();
+    }
+
+    /// Whether this panel's project is still one of its window's projects.
+    /// One closed with File > Close Project can outlive its place in the
+    /// window; where that can't be told, it counts as still there.
+    fn still_in_a_window(&self, window: &Window, cx: &App) -> bool {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return false;
+        };
+        let multi = if self.window_handle == window.window_handle() {
+            match window.root::<workspace::MultiWorkspace>() {
+                Some(Some(multi)) => multi,
+                _ => return true,
+            }
+        } else {
+            match self.window_handle.downcast::<workspace::MultiWorkspace>() {
+                // A window that is closed shows nothing.
+                Some(handle) => match handle.entity(cx) {
+                    Ok(multi) => multi,
+                    Err(_) => return false,
+                },
+                None => return true,
+            }
+        };
+        multi.read(cx).workspaces().any(|shown| *shown == workspace)
     }
 
     /// Whether this window is on its way into a session without being
@@ -5287,6 +5361,8 @@ impl BlueprintPanel {
             // Remembered here too, so a click back lands in the same
             // session even where nothing is saved between runs.
             self.session_left_for_solo = self.current_session_id.clone();
+            // Solo puts Team activity away; coming back opens it again.
+            self.activity_opened_for = None;
             if self.connection != ConnectionState::Disconnected {
                 self.disconnect(cx);
             }
@@ -6249,6 +6325,11 @@ impl BlueprintPanel {
             let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event else {
                 return;
             };
+            // A file that left the disk (a rejected or undone change) may
+            // have been the last of a run: with or without a session.
+            if changes.iter().any(|(_, _, change)| matches!(change, project::PathChange::Removed)) {
+                panel.refresh_gone_run_files(cx);
+            }
             let reconnecting = panel.connection != ConnectionState::Connected && panel.is_reconnecting();
             if panel.connection != ConnectionState::Connected && !reconnecting {
                 return;
@@ -6275,14 +6356,13 @@ impl BlueprintPanel {
                 if !entry.is_file()
                     || entry.is_ignored
                     || entry.is_external
-                    || entry.size as usize > AUTO_SHARE_MAX_BYTES
                     || path.starts_with(".git/")
                     || path.starts_with(".i-ide/")
                 {
                     continue;
                 }
-                // A document or a picture goes to the team whole; other
-                // files that aren't text stay here.
+                // A document or a picture goes to the team whole, up to its
+                // own size limit; other files that aren't text stay here.
                 if not_synced_as_text(&path) {
                     if sent_whole(&path)
                         && panel.connection == ConnectionState::Connected
@@ -6293,6 +6373,10 @@ impl BlueprintPanel {
                     {
                         whole.push(path);
                     }
+                    continue;
+                }
+                // Text bigger than this isn't sent on its own.
+                if entry.size as usize > AUTO_SHARE_MAX_BYTES {
                     continue;
                 }
                 if is_sensitive_path(&path) || path_is_private(&path, &panel.private_paths) {
@@ -6309,7 +6393,7 @@ impl BlueprintPanel {
                 panel.set_file_sync(&path, FileSyncState::HeldBack, None, cx);
             }
             for path in whole {
-                panel.share_whole_file(path, true, cx);
+                panel.share_whole_file_once_settled(path, cx);
             }
             if added {
                 panel.save_share_task = Some(cx.spawn(async move |this, cx| {
@@ -7117,10 +7201,16 @@ impl BlueprintPanel {
                         return;
                     }
                     let this_panel = cx.entity_id();
+                    // A project closed with File > Close Project can leave
+                    // its panel behind, still connected. It's in no window,
+                    // so it holds the session for nobody.
                     let others: Vec<Entity<BlueprintPanel>> = cx
                         .try_global::<OpenPanels>()
-                        .map(|panels| panels.0.iter().filter_map(|panel| panel.upgrade()).collect())
-                        .unwrap_or_default();
+                        .map(|panels| panels.0.iter().filter_map(|panel| panel.upgrade()).collect::<Vec<_>>())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|other| other.entity_id() == this_panel || other.read(cx).still_in_a_window(window, cx))
+                        .collect();
                     let held_elsewhere = others
                         .iter()
                         .any(|other| other.entity_id() != this_panel && other.read(cx).connection != ConnectionState::Disconnected);
@@ -7178,6 +7268,12 @@ impl BlueprintPanel {
             self.gone_run_files = gone;
             cx.notify();
         }
+    }
+
+    /// A finished run whose every file is gone again (rejected, undone,
+    /// removed by the team): there is nothing left of it to show.
+    fn run_left_nothing(&self, run: &AgentRunRecord) -> bool {
+        run.is_finished() && !run.files.is_empty() && run.files.iter().all(|file| self.gone_run_files.contains(file))
     }
 
     /// The owner asks the server to end the session for everyone.
@@ -7262,6 +7358,10 @@ impl BlueprintPanel {
             self.remembered_versions = Some((session_id.to_string(), std::mem::take(&mut self.team_versions)));
         }
         self.outgoing = None;
+        self.incoming_file_parts.clear();
+        self.outgoing_file_parts.clear();
+        self.outgoing_file_parts_task = None;
+        self.whole_files_settling.clear();
         self.connection = ConnectionState::Disconnected;
         // No server to ask: agents go back to checking locally, and any
         // question still waiting is answered "unconfirmed".
@@ -8123,6 +8223,10 @@ impl BlueprintPanel {
         if self.last_broadcast_path.as_deref() == Some(path.as_str()) {
             return;
         }
+        // "On no file" is only news after a file.
+        if path.is_empty() && self.last_broadcast_path.is_none() {
+            return;
+        }
         self.last_broadcast_path = Some(path.clone());
         let sender = self.local_sender_id();
         self.send_wire_message(BlueprintMessage::FileOpen { sender, path }, cx);
@@ -8600,6 +8704,17 @@ impl BlueprintPanel {
         (!page_check::is_local(&url) && !self.allowed_sites.contains(&site)).then_some(site)
     }
 
+    /// Whether this person's AI searches the web with Claude's own search:
+    /// it does when the model it runs on comes with a Claude key.
+    fn searches_with_claude(&self, cx: &App) -> bool {
+        let registry = LanguageModelRegistry::read_global(cx);
+        let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
+            return false;
+        };
+        model.provider_id.0.as_ref() == "anthropic"
+            && registry.provider_for_model(&model).ok().is_some_and(|provider| provider.api_key(&model, cx).is_some())
+    }
+
     fn allow_site(&mut self, id: usize, site: &str, cx: &mut Context<Self>) {
         self.allowed_sites.insert(site.to_string());
         self.save_ai_permissions(cx);
@@ -8956,8 +9071,15 @@ impl BlueprintPanel {
             let detail: String = prompt.chars().take(120).collect();
             self.report_agent_activity(Some("working".to_string()), Some(detail), cx);
         }
-        // Every agent task is a run: planned here, finished when the loop ends.
-        let run_id = (mode == ChatMode::Agent).then(|| self.start_agent_run(I_MODE_AGENT, &prompt, cx));
+        // Every request to this AI is a run, planned here and finished when
+        // the loop ends: asks and plans too, so the team sees them in Team
+        // activity as well as the changes.
+        let run_goal = match mode {
+            ChatMode::Agent => prompt.clone(),
+            ChatMode::Ask => format!("Ask: {prompt}"),
+            ChatMode::Plan => format!("Plan: {prompt}"),
+        };
+        let run_id = Some(self.start_agent_run(I_MODE_AGENT, &run_goal, cx));
         let attachments: Vec<PendingAttachment> = std::mem::take(&mut self.pending_attachments);
         let agent_tools = if matches!(mode, ChatMode::Plan | ChatMode::Ask) {
             // Plan reads the code it plans for, Ask the code it's asked
@@ -9005,7 +9127,7 @@ impl BlueprintPanel {
         let kept_run_id = run_id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let this = RunPanel { panel: this, live_id, chat: run_chat };
-            let outcome: anyhow::Result<(String, TokenUsage, Vec<String>, String)> = async {
+            let outcome: anyhow::Result<(String, TokenUsage, Vec<String>, String, f64)> = async {
                 // Where this run's time goes: looking up team memory, asking
                 // the model, running tools, waiting for this person's OK.
                 let run_started = std::time::Instant::now();
@@ -9062,6 +9184,9 @@ impl BlueprintPanel {
                     },
                 ];
                 let mut total_usage = TokenUsage::default();
+                // Priced a request at a time: some models cost more per
+                // token once one request's prompt is long.
+                let mut total_cost = 0.0_f64;
                 let mut full_reply = String::new();
                 let mut written_this_run: Vec<String> = Vec::new();
                 // The last live update this run was given, without its "new"
@@ -9172,6 +9297,7 @@ impl BlueprintPanel {
                     );
                     model_ms += step_started.elapsed().as_millis();
                     steps += 1;
+                    total_cost += estimate_local_cost_usd(&model, &turn_usage).unwrap_or_default();
                     total_usage = total_usage + turn_usage;
 
                     if !turn_text.trim().is_empty() {
@@ -9397,7 +9523,21 @@ impl BlueprintPanel {
                         } else if let Some(result) = written_in_editor {
                             result
                         } else if approved && tool_use.name.as_ref() == "web_search" {
-                            web_search_results(cx, input["query"].as_str().unwrap_or_default().to_string()).await
+                            // With a Claude key the search is Claude's own;
+                            // the model that searches is a small, quick one.
+                            let claude_key = this
+                                .update(cx, |_, cx| {
+                                    (model.provider_id.0.as_ref() == "anthropic").then(|| provider.api_key(&model, cx)).flatten()
+                                })
+                                .ok()
+                                .flatten();
+                            let claude = claude_key.map(|key| (key, model.id.0.to_string()));
+                            let (result, cost) =
+                                web_search_results(cx, input["query"].as_str().unwrap_or_default().to_string(), claude).await;
+                            if cost > 0.0 {
+                                this.update(cx, |panel, _| panel.local_usage_cost_usd += cost).ok();
+                            }
+                            result
                         } else if approved {
                             // Reads and commands go to disk; edits made in open
                             // editors are unsaved until now.
@@ -9548,9 +9688,9 @@ impl BlueprintPanel {
                     total_usage.cache_read_input_tokens,
                     total_usage.cache_creation_input_tokens,
                     total_usage.output_tokens,
-                    estimate_local_cost_usd(&model, &total_usage).unwrap_or_default(),
+                    total_cost,
                 );
-                Ok((full_reply.trim().to_string(), total_usage, written_this_run, final_answer))
+                Ok((full_reply.trim().to_string(), total_usage, written_this_run, final_answer, total_cost))
             }
             .await;
 
@@ -9574,7 +9714,7 @@ impl BlueprintPanel {
                 }
                 if let Some(run_id) = run_id.as_deref() {
                     match &outcome {
-                        Ok((_, usage, written, answer)) => panel.finish_agent_run(
+                        Ok((_, usage, written, answer, _)) => panel.finish_agent_run(
                             run_id,
                             RUN_DONE,
                             written.clone(),
@@ -9588,12 +9728,10 @@ impl BlueprintPanel {
                     }
                 }
                 match outcome {
-                    Ok((reply, usage, written_this_run, final_answer)) => {
+                    Ok((reply, usage, written_this_run, final_answer, cost)) => {
                         panel.remind_to_sync(written_this_run, cx);
                         panel.local_usage_tokens += usage.total_tokens();
-                        if let Some(cost) = estimate_local_cost_usd(&model, &usage) {
-                            panel.local_usage_cost_usd += cost;
-                        }
+                        panel.local_usage_cost_usd += cost;
                         if reply.is_empty() {
                             cx.notify();
                             return;
@@ -9720,11 +9858,18 @@ impl BlueprintPanel {
         if is_sensitive_path(&path) {
             return;
         }
+        // One message carries 4 MB; a server that takes parts carries more.
+        let largest = if self.server_takes_file_parts { WHOLE_FILE_MAX_BYTES } else { WHOLE_FILE_ONE_MESSAGE_BYTES };
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
+                    // Its size first: a file far too big is never read in.
+                    let size = std::fs::metadata(&abs_path).ok()?.len();
+                    if size > largest as u64 {
+                        return Some(Err(too_big_note(largest)));
+                    }
                     let bytes = std::fs::read(&abs_path).ok()?;
-                    Some(whole_file_data(&bytes))
+                    Some(whole_file_data(&bytes, largest))
                 })
                 .await;
             this.update(cx, |panel, cx| {
@@ -9733,22 +9878,138 @@ impl BlueprintPanel {
                     // Gone since it was noticed: nothing to send.
                     None => {}
                     Some(Err(note)) => {
-                        if !automatic {
+                        // Sent on its own, it keeps quiet, but for one
+                        // thing: a file too big to go is said once, or the
+                        // team is left waiting for it.
+                        let too_big = note == too_big_note(largest);
+                        if !automatic || (too_big && panel.oversize_noted.insert(path.clone())) {
                             panel.push_notice(NoticeTone::Info, format!("{name} {note}").into(), cx);
                         }
                     }
                     Some(Ok((data, hash))) => {
+                        panel.oversize_noted.remove(&path);
                         if panel.team_blobs.get(&path) == Some(&hash) {
                             return;
                         }
-                        panel.team_blobs.insert(path.clone(), hash);
-                        panel.send_wire_message(BlueprintMessage::FileBlob { path, data }, cx);
+                        panel.team_blobs.insert(path.clone(), hash.clone());
+                        let parts: Option<Vec<String>> =
+                            whole_file_parts(&data).map(|parts| parts.into_iter().map(str::to_string).collect());
+                        match parts {
+                            None => panel.send_wire_message(BlueprintMessage::FileBlob { path, data }, cx),
+                            Some(parts) => {
+                                let total = parts.len();
+                                for (index, part) in parts.into_iter().enumerate() {
+                                    panel.outgoing_file_parts.push_back(BlueprintMessage::FileBlobPart {
+                                        path: path.clone(),
+                                        hash: hash.clone(),
+                                        index,
+                                        total,
+                                        data: part,
+                                    });
+                                }
+                                panel.send_file_parts(cx);
+                            }
+                        }
                         panel.push_conversation(ConversationEntry::Tool { summary: format!("Sent {name}").into(), is_error: false }, cx);
                     }
                 }
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Sends a document or picture that changed on disk once the writing
+    /// has stopped. Every change starts the wait again, so a big file being
+    /// saved or copied in goes once, whole.
+    fn share_whole_file_once_settled(&mut self, path: String, cx: &mut Context<Self>) {
+        let settled = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WHOLE_FILE_SETTLE).await;
+            this.update(cx, |panel, cx| {
+                panel.whole_files_settling.remove(&settled);
+                panel.share_whole_file(settled, true, cx);
+            })
+            .ok();
+        });
+        self.whole_files_settling.insert(path, task);
+    }
+
+    /// Sends the waiting parts of big documents one at a time with a short
+    /// pause between, so anything else this person sends meanwhile (chat,
+    /// their AI's steps) goes out between two parts rather than after the
+    /// whole file. One file's parts all go before the next file's.
+    fn send_file_parts(&mut self, cx: &mut Context<Self>) {
+        if self.outgoing_file_parts_task.is_some() {
+            return;
+        }
+        self.outgoing_file_parts_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let more = this.update(cx, |panel, cx| {
+                    if panel.connection != ConnectionState::Connected {
+                        panel.outgoing_file_parts.clear();
+                    }
+                    match panel.outgoing_file_parts.pop_front() {
+                        Some(part) => {
+                            panel.send_wire_message(part, cx);
+                            true
+                        }
+                        None => {
+                            panel.outgoing_file_parts_task = None;
+                            false
+                        }
+                    }
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(FILE_PART_PAUSE).await;
+            }
+        }));
+    }
+
+    /// One part of a teammate's document or picture that is too big for a
+    /// single message. Parts come in order; once the last is in and they
+    /// add up to the version named, the file is taken like any other.
+    fn take_whole_file_part(
+        &mut self,
+        path: String,
+        data: String,
+        hash: String,
+        index: usize,
+        total: usize,
+        by: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (path, hash);
+        if index == 0 {
+            self.incoming_file_parts.insert(key.clone(), Vec::new());
+        }
+        let Some(parts) = self.incoming_file_parts.get_mut(&key) else {
+            return;
+        };
+        match index.cmp(&parts.len()) {
+            // The same part again (asked for while it was also on its way).
+            std::cmp::Ordering::Less => return,
+            std::cmp::Ordering::Equal => parts.push(data),
+            // One went missing: what's here can't become the file.
+            std::cmp::Ordering::Greater => {
+                self.incoming_file_parts.remove(&key);
+                return;
+            }
+        }
+        if parts.len() < total {
+            return;
+        }
+        let Some(parts) = self.incoming_file_parts.remove(&key) else {
+            return;
+        };
+        let data = parts.concat();
+        let (path, hash) = key;
+        if file_patch::content_hash(&data) != hash {
+            log::warn!("{path} arrived in parts that don't add up to its version; left as it was");
+            return;
+        }
+        self.take_whole_file(path, data, hash, by, cx);
     }
 
     /// A teammate's document or picture arrived. It is written here unless
@@ -9842,6 +10103,7 @@ impl BlueprintPanel {
     /// unless it holds changes of their own.
     fn team_removed_file(&mut self, path: String, by: String, cx: &mut Context<Self>) {
         let team_version = self.team_versions.remove(&path);
+        self.removed_files.insert(path.clone());
         // It's no longer one of the team's files, for anyone's lists.
         // Nobody is "on" a file that is gone, either.
         self.presence.retain(|_, on| on != &path);
@@ -14671,6 +14933,12 @@ impl BlueprintPanel {
         {
             return;
         }
+        // A tab left open on a file that is gone (removed for the team, or
+        // deleted here) is not one of the project's files: joining it would
+        // put what the tab still shows back into the session.
+        if editor_file_is_gone(&editor, cx) {
+            return;
+        }
         self.pending_editor_for_join.insert(path.clone(), editor);
         collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Pending);
         self.send_wire_message(BlueprintMessage::BufferJoin { path }, cx);
@@ -15565,6 +15833,7 @@ impl BlueprintPanel {
                     self.server_has_safeguards = features.iter().any(|feature| feature == "context_safeguards");
                     self.server_confirms_claims = features.iter().any(|feature| feature == "claim_requests");
                     self.server_takes_whole_files = features.iter().any(|feature| feature == "file_blob");
+                    self.server_takes_file_parts = features.iter().any(|feature| feature == "file_blob_parts");
                     if self.server_confirms_claims {
                         self.start_confirming_claims(cx);
                     }
@@ -16001,6 +16270,9 @@ impl BlueprintPanel {
                 }
                 ServerNotice::SessionEnded { user_id } => self.session_was_ended(user_id, cx),
                 ServerNotice::FileBlob { path, data, hash, user_id } => self.take_whole_file(path, data, hash, user_id, cx),
+                ServerNotice::FileBlobPart { path, data, hash, index, total, user_id } => {
+                    self.take_whole_file_part(path, data, hash, index, total, user_id, cx)
+                }
                 ServerNotice::SessionBlobs { files } => self.fetch_missing_whole_files(files, cx),
                 ServerNotice::FileBlobAccepted { path, hash } => {
                     self.team_blobs.insert(path, hash);
@@ -16383,7 +16655,12 @@ impl BlueprintPanel {
                 // file tree; a chat line per open would bury the real messages.
                 // The line they were on belonged to the previous file.
                 self.presence_row.remove(&sender);
-                self.presence.insert(sender.clone(), path);
+                // An empty path: they closed it and are on no file now.
+                if path.is_empty() {
+                    self.presence.remove(&sender);
+                } else {
+                    self.presence.insert(sender.clone(), path);
+                }
                 self.presence_activity
                     .insert(sender, std::time::Instant::now());
                 self.refresh_file_editors(cx);
@@ -16516,6 +16793,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::FileDelete { .. })
             | Ok(BlueprintMessage::EndSession)
             | Ok(BlueprintMessage::FileBlob { .. })
+            | Ok(BlueprintMessage::FileBlobPart { .. })
             | Ok(BlueprintMessage::BlobsRequest)
             | Ok(BlueprintMessage::BlobGet { .. })
             | Ok(BlueprintMessage::ClaimRequest { .. }) => {}
@@ -16784,6 +17062,9 @@ impl BlueprintPanel {
                 // their additions shown as removals.
                 let review_kept = !*applied;
                 let differs = previous.as_deref() != Some(content.as_ref());
+                // Removed for the team since, and not sent again: there is
+                // nothing left to open from this card.
+                let file_removed = self.removed_files.contains(path.as_str()) && !self.team_versions.contains_key(path.as_str());
                 // A newer version of this file came in after this card: what
                 // it holds is no longer the team's, so it can't be taken or
                 // undone from here (the file's Versions list still can).
@@ -16823,18 +17104,21 @@ impl BlueprintPanel {
                         })
                         .child(Label::new(format!("+{added}")).size(LabelSize::XSmall).color(Color::Created))
                         .child(Label::new(format!("−{removed}")).size(LabelSize::XSmall).color(Color::Deleted))
-                        .child(
-                            Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View")
-                                .label_size(LabelSize::XSmall)
-                                .disabled(!differs)
-                                .on_click(cx.listener(move |panel, _, window, cx| {
-                                    if review_kept {
-                                        panel.open_their_version(review_path.clone(), review_base.clone(), format!("{review_label}'s version"), window, cx);
-                                    } else {
-                                        panel.open_change_review(review_path.clone(), review_base.clone(), review_label.clone(), review_color, window, cx);
-                                    }
-                                })),
-                        )
+                        .when(file_removed, |this| this.child(Label::new("removed").size(LabelSize::XSmall).color(Color::Muted)))
+                        .when(!file_removed, |this| {
+                            this.child(
+                                Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View")
+                                    .label_size(LabelSize::XSmall)
+                                    .disabled(!differs)
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        if review_kept {
+                                            panel.open_their_version(review_path.clone(), review_base.clone(), format!("{review_label}'s version"), window, cx);
+                                        } else {
+                                            panel.open_change_review(review_path.clone(), review_base.clone(), review_label.clone(), review_color, window, cx);
+                                        }
+                                    })),
+                            )
+                        })
                         .into_any_element();
                 }
                 let batch_size = 1 + (index + 1..self.conversation.len())
@@ -16918,18 +17202,21 @@ impl BlueprintPanel {
                     .child(
                         h_flex()
                             .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View")
-                                    .label_size(LabelSize::Small)
-                                    .disabled(!differs)
-                                    .on_click(cx.listener(move |panel, _, window, cx| {
-                                        if review_kept {
-                                            panel.open_their_version(review_path.clone(), review_base.clone(), format!("{review_label}'s version"), window, cx);
-                                        } else {
-                                            panel.open_change_review(review_path.clone(), review_base.clone(), review_label.clone(), review_color, window, cx);
-                                        }
-                                    })),
-                            )
+                            .when(file_removed, |this| this.child(Label::new("removed").size(LabelSize::Small).color(Color::Muted)))
+                            .when(!file_removed, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!("blueprint_sync_view_{index}")), "View")
+                                        .label_size(LabelSize::Small)
+                                        .disabled(!differs)
+                                        .on_click(cx.listener(move |panel, _, window, cx| {
+                                            if review_kept {
+                                                panel.open_their_version(review_path.clone(), review_base.clone(), format!("{review_label}'s version"), window, cx);
+                                            } else {
+                                                panel.open_change_review(review_path.clone(), review_base.clone(), review_label.clone(), review_color, window, cx);
+                                            }
+                                        })),
+                                )
+                            })
                             .when(!applied && !outdated, |this| {
                                 this.child(
                                     Button::new(SharedString::from(format!("blueprint_sync_merge_{index}")), "Merge")
@@ -17049,7 +17336,9 @@ impl BlueprintPanel {
                             ),
                     )
                     .child(
-                        Label::new(if searching {
+                        Label::new(if searching && self.searches_with_claude(cx) {
+                            "Claude does the search, with your Claude key: about 1 cent each. It reads the results.".to_string()
+                        } else if searching {
                             format!("Its search words go to {site}. It reads the results.")
                         } else {
                             "It's a website, not your app on this computer. It opens in a private browser with no saved logins, and the AI may click and type there.".to_string()
@@ -19463,6 +19752,7 @@ impl BlueprintPanel {
         let unread = self.unread_notifications;
         let connected = self.connection == ConnectionState::Connected;
         h_flex()
+            .flex_wrap()
             .gap_0p5()
             .when(connected, |this| {
                 this.child(
@@ -19760,9 +20050,14 @@ impl BlueprintPanel {
     /// Track's own column: its title, a close button, and the tree.
     fn render_track_column(&self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().colors().border;
+        // Its own width when there's room. In a side bar squeezed by a wide
+        // chat it narrows instead of running off the edge, so the close
+        // button stays in reach.
         v_flex()
-            .flex_none()
+            .flex_initial()
             .w(gpui::px(TRACK_COLUMN_WIDTH))
+            .min_w(gpui::px(TRACK_COLUMN_MIN_WIDTH))
+            .overflow_hidden()
             .h_full()
             .border_l_1()
             .border_color(border)
@@ -19775,8 +20070,7 @@ impl BlueprintPanel {
                     .border_b_1()
                     .border_color(border)
                     .child(Icon::new(IconName::Track).size(IconSize::Small).color(Color::Muted))
-                    .child(Label::new("Track").size(LabelSize::Small))
-                    .child(div().flex_1())
+                    .child(div().flex_1().min_w(gpui::px(0.)).overflow_hidden().child(Label::new("Track").size(LabelSize::Small).truncate()))
                     .child(
                         IconButton::new("blueprint_track_close", IconName::Close)
                             .icon_size(IconSize::Small)
@@ -20132,7 +20426,13 @@ impl BlueprintPanel {
             if !own && let Some(path) = self.presence.get(person.as_str()) {
                 rows.push(file_row(format!("blueprint_board_open_{person}"), IconName::File, Color::Muted, path, "open"));
             }
-            for run in self.agent_runs.iter().rev().filter(|run| self.same_person(&run.user_id, &person)).take(2) {
+            for run in self
+                .agent_runs
+                .iter()
+                .rev()
+                .filter(|run| self.same_person(&run.user_id, &person) && !self.run_left_nothing(run))
+                .take(2)
+            {
                 let (icon, icon_color, label) = run_status_look(&run.status);
                 let focus_id = person.clone();
                 rows.push(
@@ -20231,6 +20531,7 @@ impl BlueprintPanel {
             .iter()
             .rev()
             .filter(|run| self.in_focus(&run.user_id))
+            .filter(|run| !self.run_left_nothing(run))
             .filter(|run| match of {
                 Some(person) => self.same_person(&run.user_id, person),
                 None => !people.iter().any(|person| self.same_person(&run.user_id, person)),
@@ -23041,7 +23342,39 @@ const SENT_WHOLE: &[&str] = &[
 ];
 
 /// The largest document or picture that is sent.
-const WHOLE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const WHOLE_FILE_MAX_BYTES: usize = 25 * 1024 * 1024;
+
+/// The largest that travels as one message; a bigger one goes in parts.
+const WHOLE_FILE_ONE_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// How much of a document or picture one part carries, as base64 text.
+const WHOLE_FILE_PART_CHARS: usize = 2 * 1024 * 1024;
+
+/// How long a document or picture must stay unchanged on disk before it is
+/// sent on its own.
+const WHOLE_FILE_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Why a document or picture over `largest` bytes isn't sent.
+fn too_big_note(largest: usize) -> &'static str {
+    if largest >= WHOLE_FILE_MAX_BYTES {
+        "is larger than 25 MB, so it stays on your computer."
+    } else {
+        "is larger than 4 MB, so it stays on your computer."
+    }
+}
+
+/// The pause between two parts of a big document going out.
+const FILE_PART_PAUSE: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// A document or picture's base64 text cut into the parts it travels in,
+/// or none when it fits in one message.
+fn whole_file_parts(data: &str) -> Option<Vec<&str>> {
+    if data.len() <= WHOLE_FILE_ONE_MESSAGE_BYTES * 4 / 3 + 8 {
+        return None;
+    }
+    // Base64 is plain ASCII, so any cut is a whole character.
+    Some(data.as_bytes().chunks(WHOLE_FILE_PART_CHARS).map(|part| std::str::from_utf8(part).unwrap_or_default()).collect())
+}
 
 /// Whether `path` is a document or a picture that goes to the team whole
 /// (and isn't in a folder tools fill on their own).
@@ -23055,12 +23388,12 @@ fn sent_whole(path: &str) -> bool {
 
 /// A file's bytes as they travel (base64) and the version that names them,
 /// or why it can't go.
-fn whole_file_data(bytes: &[u8]) -> Result<(String, String), &'static str> {
+fn whole_file_data(bytes: &[u8], largest: usize) -> Result<(String, String), &'static str> {
     if bytes.is_empty() {
         return Err("is empty, so it isn't sent.");
     }
-    if bytes.len() > WHOLE_FILE_MAX_BYTES {
-        return Err("is larger than 4 MB, so it stays on your computer.");
+    if bytes.len() > largest {
+        return Err(too_big_note(largest));
     }
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -24570,6 +24903,13 @@ fn path_outside_project(path: &str, root: Option<&std::path::Path>) -> bool {
     !root.is_some_and(|root| tidy_path(&full).starts_with(root))
 }
 
+/// Whether this tab's file is gone from the disk while the tab stays open.
+fn editor_file_is_gone(editor: &Entity<Editor>, cx: &App) -> bool {
+    editor.read(cx).buffer().read(cx).as_singleton().is_some_and(|buffer| {
+        buffer.read(cx).file().is_some_and(|file| matches!(file.disk_state(), language::DiskState::Deleted))
+    })
+}
+
 /// The search engine the AI's web search goes through. Its public results
 /// page needs no account or key.
 const SEARCH_SITE: &str = "https://duckduckgo.com/";
@@ -24665,13 +25005,152 @@ fn parse_search_results(html: &str, limit: usize) -> Vec<SearchResult> {
     results
 }
 
-/// The AI's web search: asks the search engine and hands back the top
-/// results as text. The query never carries a secret.
-async fn web_search_results(cx: &gpui::AsyncApp, query: String) -> AgentToolResult {
+/// The model that does Claude's web search for the AI: the small, quick
+/// one, since its job is to read results and say what they hold.
+const CLAUDE_SEARCH_MODEL: &str = "claude-haiku-5-5";
+/// What one of Claude's web searches costs, on top of the tokens.
+const CLAUDE_SEARCH_PRICE_USD: f64 = 0.01;
+const CLAUDE_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+const CLAUDE_SEARCH_INSTRUCTIONS: &str = "You are the web search step of a coding assistant. Search the web for what is asked, then \
+     report what the results say: the facts that answer it, with names, version numbers, commands and dates kept exactly as written. \
+     Short plain lines, no preamble and no advice. If the results don't answer it, say so.";
+
+/// What Claude's web search found: its findings, the pages they came from,
+/// and what the search cost.
+struct ClaudeSearch {
+    text: String,
+    sources: Vec<(String, String)>,
+    cost_usd: f64,
+}
+
+/// Reads the answer to a web search request: the words Claude wrote and
+/// the pages its search returned. An answer with neither is a failure.
+fn parse_claude_search(body: &serde_json::Value, model: &str) -> anyhow::Result<ClaudeSearch> {
+    let mut text = String::new();
+    let mut sources: Vec<(String, String)> = Vec::new();
+    let mut refused = None;
+    for block in body["content"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        match block["type"].as_str() {
+            Some("text") => text.push_str(block["text"].as_str().unwrap_or_default()),
+            Some("web_search_tool_result") => match block["content"].as_array() {
+                Some(results) => {
+                    for result in results {
+                        let (Some(title), Some(url)) = (result["title"].as_str(), result["url"].as_str()) else {
+                            continue;
+                        };
+                        if !sources.iter().any(|(_, known)| known == url) {
+                            sources.push((title.split_whitespace().collect::<Vec<_>>().join(" "), url.to_string()));
+                        }
+                    }
+                }
+                // A search that couldn't run comes back as one error, not a list.
+                None => refused = block["content"]["error_code"].as_str().map(str::to_string),
+            },
+            _ => {}
+        }
+    }
+    let text = text.trim().to_string();
+    if text.is_empty() && sources.is_empty() {
+        anyhow::bail!("the search came back empty{}", refused.map(|code| format!(" ({code})")).unwrap_or_default());
+    }
+    sources.truncate(SEARCH_RESULTS);
+    let usage = &body["usage"];
+    let tokens = |name: &str| usage[name].as_u64().unwrap_or(0) as f64;
+    let searches = usage["server_tool_use"]["web_search_requests"].as_u64().unwrap_or(1) as f64;
+    let (input_per_1m, output_per_1m) = listed_token_prices(model).unwrap_or((0.0, 0.0));
+    let cost_usd = searches * CLAUDE_SEARCH_PRICE_USD
+        + (tokens("input_tokens") * input_per_1m + tokens("output_tokens") * output_per_1m) / 1_000_000.0;
+    Ok(ClaudeSearch { text, sources, cost_usd })
+}
+
+/// Claude's own web search, which runs at Anthropic: one request with the
+/// person's Claude key. Tried with the small model first, then with the
+/// model the person chose, for a key that hasn't the small one.
+async fn claude_web_search(cx: &gpui::AsyncApp, api_key: String, own_model: String, query: String) -> anyhow::Result<ClaudeSearch> {
+    Tokio::spawn_result(cx, async move {
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?;
+        let mut models = vec![CLAUDE_SEARCH_MODEL.to_string()];
+        if own_model != CLAUDE_SEARCH_MODEL {
+            models.push(own_model);
+        }
+        let mut last_error = anyhow::anyhow!("no model to search with");
+        for model in models {
+            let request = serde_json::json!({
+                "model": model,
+                "max_tokens": 2048,
+                "system": CLAUDE_SEARCH_INSTRUCTIONS,
+                "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}],
+                "messages": [{"role": "user", "content": query}],
+            });
+            let response = client
+                .post(CLAUDE_MESSAGES_URL)
+                .header("x-api-key", api_key.as_str())
+                .header("anthropic-version", "2023-06-01")
+                .json(&request)
+                .send()
+                .await?;
+            let status = response.status();
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            if !status.is_success() {
+                let why = body["error"]["message"].as_str().unwrap_or("no reason given");
+                last_error = anyhow::anyhow!("Claude answered {status}: {why}");
+                // Too many requests, or Anthropic is having trouble: another
+                // model won't fare better.
+                if status.as_u16() == 429 || status.is_server_error() {
+                    break;
+                }
+                continue;
+            }
+            match parse_claude_search(&body, &model) {
+                Ok(found) => return Ok(found),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    })
+    .await
+}
+
+/// The AI's web search: Claude's own when the person's AI runs on a Claude
+/// key, and otherwise (or when that fails) the search engine's public
+/// page. Hands back what was found as text, and what the search cost.
+/// The query never carries a secret.
+async fn web_search_results(cx: &gpui::AsyncApp, query: String, claude: Option<(String, String)>) -> (AgentToolResult, f64) {
     let query = redact_secrets(query.trim());
     if query.is_empty() {
-        return AgentToolResult::failure("Give a query to search for.".into(), "nothing to search for".into());
+        return (AgentToolResult::failure("Give a query to search for.".into(), "nothing to search for".into()), 0.0);
     }
+    if let Some((api_key, own_model)) = claude {
+        let started = std::time::Instant::now();
+        match claude_web_search(cx, api_key, own_model, query.clone()).await {
+            Ok(found) => {
+                log::info!(
+                    "I-mode web search: Claude's own, {} ms, {} sources, about ${:.4}",
+                    started.elapsed().as_millis(),
+                    found.sources.len(),
+                    found.cost_usd
+                );
+                let short: String = query.chars().take(60).collect();
+                let mut text = format!("Web search for \"{query}\":\n\n{}\n", found.text);
+                if !found.sources.is_empty() {
+                    text.push_str("\nSources:\n");
+                    for (number, (title, url)) in found.sources.iter().enumerate() {
+                        text.push_str(&format!("{}. {title}\n   {url}\n", number + 1));
+                    }
+                }
+                text.push_str("\nOpen a source with check_page before relying on a detail; the lines above are a summary of the search.");
+                return (AgentToolResult::success(text, format!("searched the web: {short}")), found.cost_usd);
+            }
+            // Not on for this key, or no answer: the public page still works.
+            Err(error) => log::warn!("I-mode web search: Claude's own failed ({error:#}); using the public results page"),
+        }
+    }
+    (public_page_search(cx, query).await, 0.0)
+}
+
+/// A web search through the search engine's public results page: no key
+/// and no cost.
+async fn public_page_search(cx: &gpui::AsyncApp, query: String) -> AgentToolResult {
     let asked = query.clone();
     let page = Tokio::spawn_result(cx, async move {
         let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?;
@@ -25142,9 +25621,21 @@ fn estimate_local_cost_usd(model: &LanguageModel, usage: &TokenUsage) -> Option<
         }) => (*input_token_cost_per_1m, *output_token_cost_per_1m),
         Some(LanguageModelCostInfo::RequestCost { cost_per_request }) => return Some(*cost_per_request),
         // The provider didn't say: Anthropic's own price list, for its models.
-        None => listed_token_prices(model_id)?,
+        None => listed_prices_for_request(model_id, usage)?,
     };
     Some(token_cost_usd(usage, model_id, input_per_1m, output_per_1m))
+}
+
+/// The listed prices for one request. Claude Haiku 5.5 costs more per token
+/// once a request's prompt passes 100,000 tokens.
+fn listed_prices_for_request(model_id: &str, usage: &TokenUsage) -> Option<(f64, f64)> {
+    let prices = listed_token_prices(model_id)?;
+    let prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
+    if model_id.to_ascii_lowercase().contains("haiku-5-5") && prompt > 100_000 {
+        Some((0.50, 2.50))
+    } else {
+        Some(prices)
+    }
 }
 
 /// What `usage` costs at these prices per million tokens. A cache write
@@ -26345,6 +26836,8 @@ const TEAM_ACTIVITY_WIDTH: f32 = 300.;
 const TEAM_ACTIVITY_MIN_WIDTH: f32 = 200.;
 /// The width of Track's column beside Team activity.
 const TRACK_COLUMN_WIDTH: f32 = 340.;
+/// The least Track narrows to when the side bar has no room for all of it.
+const TRACK_COLUMN_MIN_WIDTH: f32 = 150.;
 /// Where "Track is open" is remembered for a project, with the panel sizes.
 const TRACK_COLUMN_KEY: &str = "TrackColumn";
 
@@ -26391,20 +26884,29 @@ impl Render for TeamActivityPanel {
             (panel.render_activity(window, cx), panel.render_activity_toolbar(cx), track)
         });
         let border = cx.theme().colors().border;
+        // With Track open, the two columns start from their own widths and
+        // give way together when a wide chat squeezes the side bar, instead
+        // of one of them running off the edge.
+        let track_open = track.is_some();
         let activity = v_flex()
-            .flex_1()
-            .min_w(gpui::px(TEAM_ACTIVITY_MIN_WIDTH))
+            .flex_grow_1()
+            .flex_shrink(1.)
+            .flex_basis(gpui::px(if track_open { TEAM_ACTIVITY_WIDTH } else { 0. }))
+            .min_w(gpui::px(if track_open { TRACK_COLUMN_MIN_WIDTH } else { TEAM_ACTIVITY_MIN_WIDTH }))
+            .overflow_hidden()
             .h_full()
             .child(
                 h_flex()
-                    .h(gpui::px(32.))
+                    .min_h(gpui::px(32.))
                     .flex_shrink_0()
+                    .flex_wrap()
                     .px_2()
-                    .gap_1p5()
+                    .gap_x_1p5()
                     .border_b_1()
                     .border_color(border)
                     .child(Icon::new(IconName::ListTodo).size(IconSize::Small).color(Color::Muted))
-                    // In a narrow panel the title shortens; the icons stay.
+                    // In a narrow panel the title shortens first; then the
+                    // icons wrap onto a second row, so each stays in reach.
                     .child(
                         div()
                             .flex_1()
@@ -26412,7 +26914,7 @@ impl Render for TeamActivityPanel {
                             .overflow_hidden()
                             .child(Label::new("Team activity").size(LabelSize::Small).truncate()),
                     )
-                    .child(div().flex_none().child(toolbar)),
+                    .child(div().min_w(gpui::px(0.)).child(toolbar)),
             )
             .child(div().flex_1().min_h(gpui::px(0.)).child(content));
         // Track, when open, is a second column of this side bar: beside
@@ -27485,6 +27987,12 @@ mod tests {
         assert_eq!(listed_token_prices("claude-fable-5-2"), Some((8.0, 40.0)));
         assert_eq!(listed_token_prices("claude-sonnet-4-6"), Some((3.0, 15.0)));
         assert_eq!(listed_token_prices("some-other-model"), None);
+        // Claude Haiku 5.5 steps up once one request's prompt passes 100,000 tokens.
+        let short = TokenUsage { input_tokens: 40_000, cache_read_input_tokens: 60_000, ..Default::default() };
+        let long = TokenUsage { input_tokens: 40_000, cache_read_input_tokens: 60_001, ..Default::default() };
+        assert_eq!(listed_prices_for_request("claude-haiku-5-5", &short), Some((0.10, 0.50)));
+        assert_eq!(listed_prices_for_request("claude-haiku-5-5", &long), Some((0.50, 2.50)));
+        assert_eq!(listed_prices_for_request("claude-sonnet-5-5", &long), Some((2.0, 10.0)));
         // The measured gift-wrap run: 16 new, 18,619 read from cache, 8,319 written to it, 1,471 out.
         let usage = TokenUsage {
             input_tokens: 16,
@@ -27557,12 +28065,23 @@ mod tests {
             assert!(!sent_whole(path), "{path}");
         }
         // The version is the one the server computes: over the base64 text.
-        let (data, hash) = whole_file_data(b"hello").unwrap();
+        let (data, hash) = whole_file_data(b"hello", WHOLE_FILE_MAX_BYTES).unwrap();
         assert_eq!(data, "aGVsbG8=");
         assert_eq!(hash, file_patch::content_hash("aGVsbG8="));
         assert_eq!(whole_file_hash(b"hello"), hash);
-        assert!(whole_file_data(b"").is_err());
-        assert!(whole_file_data(&vec![0u8; WHOLE_FILE_MAX_BYTES + 1]).unwrap_err().contains("4 MB"));
+        assert!(whole_file_data(b"", WHOLE_FILE_MAX_BYTES).is_err());
+        assert!(whole_file_data(&vec![0u8; WHOLE_FILE_MAX_BYTES + 1], WHOLE_FILE_MAX_BYTES).unwrap_err().contains("25 MB"));
+        // A server that takes no parts still gets nothing over one message.
+        assert!(whole_file_data(&vec![0u8; WHOLE_FILE_ONE_MESSAGE_BYTES + 1], WHOLE_FILE_ONE_MESSAGE_BYTES).unwrap_err().contains("4 MB"));
+
+        // Up to 4 MB is one message; anything bigger goes in parts that put
+        // back together are the same text.
+        assert!(whole_file_parts(&whole_file_data(&vec![7u8; WHOLE_FILE_ONE_MESSAGE_BYTES], WHOLE_FILE_MAX_BYTES).unwrap().0).is_none());
+        let (big, _) = whole_file_data(&vec![7u8; 5 * 1024 * 1024], WHOLE_FILE_MAX_BYTES).unwrap();
+        let parts = whole_file_parts(&big).unwrap();
+        assert_eq!(parts.len(), 4);
+        assert!(parts.iter().all(|part| part.len() <= WHOLE_FILE_PART_CHARS));
+        assert_eq!(parts.concat(), big);
 
         // Not here: take it. The same: nothing. Unchanged since the team's last: take the newer.
         assert_eq!(whole_file_step(None, None, "v2"), WholeFileStep::Write);
@@ -28495,6 +29014,43 @@ mod tests {
         assert_eq!(results[1].snippet, "Second summary");
         assert_eq!(parse_search_results(page, 1).len(), 1);
         assert!(parse_search_results("<html>nothing here</html>", 8).is_empty());
+    }
+
+    #[test]
+    fn claudes_web_search_answer_becomes_findings_sources_and_a_cost() {
+        let answer = serde_json::json!({
+            "content": [
+                {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "tokio latest"}},
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+                    {"type": "web_search_result", "title": "tokio  on crates.io", "url": "https://crates.io/crates/tokio", "encrypted_content": "x"},
+                    {"type": "web_search_result", "title": "Tokio releases", "url": "https://github.com/tokio-rs/tokio/releases", "encrypted_content": "y"},
+                    {"type": "web_search_result", "title": "Again", "url": "https://crates.io/crates/tokio", "encrypted_content": "z"},
+                ]},
+                {"type": "text", "text": "The newest tokio is "},
+                {"type": "text", "text": "1.99.", "citations": [{"type": "web_search_result_location", "url": "https://crates.io/crates/tokio"}]},
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10_000, "output_tokens": 1_000, "server_tool_use": {"web_search_requests": 1}},
+        });
+        let found = parse_claude_search(&answer, "claude-haiku-5-5").unwrap();
+        assert_eq!(found.text, "The newest tokio is 1.99.");
+        assert_eq!(
+            found.sources,
+            vec![
+                ("tokio on crates.io".to_string(), "https://crates.io/crates/tokio".to_string()),
+                ("Tokio releases".to_string(), "https://github.com/tokio-rs/tokio/releases".to_string()),
+            ],
+            "each page once"
+        );
+        // One search, plus 10,000 tokens in and 1,000 out at the small model's price.
+        assert!((found.cost_usd - (0.01 + 0.001 + 0.0005)).abs() < 1e-9, "{}", found.cost_usd);
+
+        // A search that couldn't run is one error, not a list: nothing found.
+        let refused = serde_json::json!({
+            "content": [{"type": "web_search_tool_result", "tool_use_id": "t", "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}}],
+            "usage": {},
+        });
+        assert!(format!("{:#}", parse_claude_search(&refused, "claude-haiku-5-5").err().unwrap()).contains("max_uses_exceeded"));
     }
 
     #[test]

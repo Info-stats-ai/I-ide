@@ -16,10 +16,38 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 Copy-Item $exe (Join-Path $stage "I.exe")
-# The build fetches Windows' newer terminal host; I falls back to the system's without it.
-foreach ($extra in @("conpty.dll", "OpenConsole.exe")) {
+# Windows' newer terminal host goes next to I.exe; without it I falls back to
+# the system's older one. The build fetches it, but its unpacking step has
+# come up empty on the build machines without saying so, so fetch it here
+# when it is missing, and say so plainly if it still isn't there.
+$terminalHost = @("conpty.dll", "OpenConsole.exe")
+if ($terminalHost | Where-Object { -not (Test-Path (Join-Path $release $_)) }) {
+    try {
+        $url = "https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
+        # Outside the package folder, so nothing of it is ever uploaded.
+        $scratch = Join-Path ([System.IO.Path]::GetTempPath()) "i-terminal-host"
+        if (Test-Path $scratch) { Remove-Item $scratch -Recurse -Force }
+        New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+        $package = Join-Path $scratch "conpty.zip"
+        $unpacked = Join-Path $scratch "conpty"
+        $ProgressPreference = "SilentlyContinue"
+        Invoke-WebRequest -Uri $url -OutFile $package
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($package, $unpacked)
+        Copy-Item (Join-Path $unpacked "runtimes\win-x64\native\conpty.dll") $release -Force
+        Copy-Item (Join-Path $unpacked "build\native\runtimes\x64\OpenConsole.exe") $release -Force
+        Remove-Item $scratch -Recurse -Force
+    } catch {
+        Write-Host "::warning::Couldn't fetch Windows' terminal host: $($_.Exception.Message)"
+    }
+}
+foreach ($extra in $terminalHost) {
     $path = Join-Path $release $extra
-    if (Test-Path $path) { Copy-Item $path $stage }
+    if (Test-Path $path) {
+        Copy-Item $path $stage
+    } else {
+        Write-Host "::warning::$extra is not in this package: the terminal will use the system's older host"
+    }
 }
 Copy-Item "crates\zed\resources\windows\app-icon.ico" $stage
 @"
