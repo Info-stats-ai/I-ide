@@ -38,7 +38,7 @@ const HAND_BACK_ALLOWANCE_CENTS: u32 = 40;
 const LONGEST_RUN: Duration = Duration::from_secs(4 * 60 * 60);
 /// Bumped whenever the agent's instructions or tools change, so a saved
 /// agent made with older ones is replaced.
-const AGENT_VERSION: u32 = 7;
+const AGENT_VERSION: u32 = 10;
 
 /// The helper the machine runs to unpack the project and to pack what
 /// changed. Plain `sh`, so it runs anywhere.
@@ -126,9 +126,10 @@ esac
 /// video and screenshots for the person. The machine comes with the browser
 /// and the library this uses.
 const SHOW_HELPER: &str = r#"#!/usr/bin/env python3
-"""I cloud run: show a page working.
+"""I cloud run: show a page, or a desktop app, working.
 
     python3 i-show.py URL [steps.json]
+    python3 i-show.py --app 'COMMAND' [steps.json | --look]
 
 Opens URL in this machine's browser, does the steps, and saves a video
 (demo.webm) and screenshots (shot-1.png, ...) for the person. It prints the
@@ -142,16 +143,211 @@ steps.json is a list, done in order:
     {"shot": true}                 a screenshot at this point
 Each may carry "wait": milliseconds to wait afterwards (default 500).
 A screenshot is always taken at the end.
+
+With --app, COMMAND is started from the project folder on a screen of its
+own (1280x720) and that screen is what is recorded. Its steps are:
+    {"click": [x, y]}              a point on the screen, in pixels
+    {"type": "what to type"}
+    {"press": "Return"}            a key by its X name (Tab, Escape, ctrl+s)
+    {"shot": true}
+With --look in place of the steps file nothing is saved for the person: the
+screen is written to /tmp/i-look.png for you to read, to find where to click.
 """
 import json, os, shutil, sys
 
 OUT = "/mnt/session/outputs"
+PROJECT = "/workspace/project"
 MOST_SHOTS = 6
+SCREEN = ":99"
 
+
+def show_app(command, steps, look):
+    import glob, io, signal, subprocess, threading, time
+
+    notes = []
+    if not (shutil.which("Xvfb") and shutil.which("xdotool")):
+        subprocess.run("apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq xvfb xdotool >/dev/null 2>&1", shell=True)
+    try:
+        from PIL import ImageGrab
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pillow"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        from PIL import ImageGrab
+    if not shutil.which("Xvfb"):
+        sys.exit("No screen could be set up on this machine (Xvfb didn't install), so the app can't be shown.")
+
+    env = dict(os.environ, DISPLAY=SCREEN)
+    screen = subprocess.Popen(
+        ["Xvfb", SCREEN, "-screen", "0", "1280x720x24", "-nolisten", "tcp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    time.sleep(1.2)
+    log = open("/tmp/i-app.log", "w")
+    app = subprocess.Popen(
+        command,
+        shell=True,
+        cwd=PROJECT if os.path.isdir(PROJECT) else None,
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    time.sleep(3.0)
+
+    def grab():
+        return ImageGrab.grab(xdisplay=SCREEN)
+
+    def tool(*args):
+        done = subprocess.run(["xdotool", *args], env=env, capture_output=True, text=True)
+        if done.returncode and args[0] != "search":
+            notes.append(f"xdotool {args[0]}: {(done.stderr or done.stdout).strip()[-200:] or 'failed'}")
+        return done.stdout
+
+    def windows():
+        found = []
+        for window in tool("search", "--onlyvisible", "--name", "").split():
+            name = tool("getwindowname", window).strip()
+            place = dict(line.split("=", 1) for line in tool("getwindowgeometry", "--shell", window).splitlines() if "=" in line)
+            try:
+                x, y, w, h = int(place["X"]), int(place["Y"]), int(place["WIDTH"]), int(place["HEIGHT"])
+            except (KeyError, ValueError):
+                continue
+            if w > 8 and h > 8:
+                found.append((name, x, y, w, h))
+        return found
+
+    # What is saved for the person is cut down to where something was
+    # drawn, not the whole empty (black) screen.
+    boxes = []
+
+    def look_at():
+        image = grab()
+        drawn = image.getbbox()
+        if drawn:
+            boxes.append(drawn)
+        return image
+
+    frames, shots, stop = [], [], threading.Event()
+
+    def record():
+        while not stop.is_set() and len(frames) < 600:
+            began = time.time()
+            try:
+                frame = io.BytesIO()
+                look_at().save(frame, "JPEG", quality=80)
+                frames.append(frame.getvalue())
+            except Exception as error:
+                notes.append(f"the video stopped early: {error}")
+                return
+            stop.wait(max(0.0, 0.2 - (time.time() - began)))
+
+    recording = None
+    if not look:
+        recording = threading.Thread(target=record, daemon=True)
+        recording.start()
+        time.sleep(1.0)
+
+    os.makedirs(OUT, exist_ok=True)
+    taken = len([name for name in os.listdir(OUT) if name.startswith("shot-")])
+    seen = []
+    try:
+        for step in [] if look else steps:
+            try:
+                if "click" in step:
+                    x, y = step["click"]
+                    tool("mousemove", str(int(x)), str(int(y)), "click", "1")
+                elif "type" in step:
+                    tool("type", "--delay", "40", str(step["type"]))
+                elif "press" in step:
+                    tool("key", str(step["press"]))
+                elif "shot" in step:
+                    if taken + len(shots) < MOST_SHOTS:
+                        shots.append(look_at())
+                    continue
+                else:
+                    notes.append(f"not a step: {step}")
+            except Exception as error:  # say which step, and go on
+                notes.append(f"{step}: {str(error).splitlines()[0]}")
+            time.sleep(int(step.get("wait", 500)) / 1000)
+        if look:
+            grab().save("/tmp/i-look.png")
+        else:
+            time.sleep(0.6)
+            if taken + len(shots) < MOST_SHOTS:
+                shots.append(look_at())
+        seen = windows()
+    finally:
+        stop.set()
+        if recording:
+            recording.join(timeout=3)
+        stopped = app.poll()
+        try:
+            os.killpg(app.pid, signal.SIGTERM)
+        except Exception:
+            pass
+        screen.terminate()
+
+    video = False
+    if not look:
+        left = max(0, min([box[0] for box in boxes] or [0]))
+        top = max(0, min([box[1] for box in boxes] or [0]))
+        right = min(1280, max([box[2] for box in boxes] or [1280]))
+        bottom = min(720, max([box[3] for box in boxes] or [720]))
+        width, height = max(16, (right - left) // 2 * 2), max(16, (bottom - top) // 2 * 2)
+        left, top = min(left, 1280 - width), min(top, 720 - height)
+        for image in shots:
+            taken += 1
+            image.crop((left, top, left + width, top + height)).save(f"{OUT}/shot-{taken}.png")
+        # The video: the frames through the encoder the browser's own
+        # recordings use, each one five times over to play at its real speed.
+        encoder = next(iter(sorted(glob.glob("/opt/pw-browsers/ffmpeg-*/ffmpeg-linux*"))), None) or shutil.which("ffmpeg")
+        if encoder and frames:
+            encode = subprocess.Popen(
+                [encoder, "-loglevel", "error", "-f", "image2pipe", "-avioflags", "direct", "-fpsprobesize", "0",
+                 "-probesize", "32", "-analyzeduration", "0", "-c:v", "mjpeg", "-i", "pipe:0", "-y", "-an", "-r", "25",
+                 "-c:v", "vp8", "-qmin", "0", "-qmax", "50", "-crf", "8", "-deadline", "realtime", "-speed", "8",
+                 "-b:v", "1M", "-threads", "1", "-vf", f"crop={width}:{height}:{left}:{top}", f"{OUT}/demo.webm"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+            try:
+                for frame in frames:
+                    for _ in range(5):
+                        encode.stdin.write(frame)
+                encode.stdin.close()
+            except Exception:
+                pass
+            said = encode.stderr.read().decode(errors="replace").strip()
+            encode.wait(timeout=60)
+            video = encode.returncode == 0 and os.path.exists(f"{OUT}/demo.webm") and os.path.getsize(f"{OUT}/demo.webm") > 0
+            if not video:
+                notes.append("no video, only the screenshots: " + (said.splitlines()[-1] if said else "the encoder stopped"))
+        else:
+            notes.append("no video, only the screenshots: this machine has no encoder")
+
+    if look:
+        print("The screen is in /tmp/i-look.png: read it to see the app. Clicks are in its pixels.")
+    else:
+        print(f"Saved {'a video and ' if video else ''}{len(shots)} screenshot(s) for the person.")
+    if stopped is not None:
+        print(f"The app had stopped by the end (exit code {stopped}).")
+    for note in notes:
+        print(note)
+    print("Windows on the screen:")
+    for name, x, y, w, h in seen:
+        print(f"  {name!r} at {x},{y}, {w}x{h}")
+    if not seen:
+        print("  none")
+    said = open("/tmp/i-app.log").read().strip().splitlines()[-15:]
+    if said:
+        print("The app printed:\n" + "\n".join(said))
 
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    if sys.argv[1] == "--app":
+        if len(sys.argv) < 3:
+            sys.exit(__doc__)
+        look = len(sys.argv) > 3 and sys.argv[3] == "--look"
+        steps = json.load(open(sys.argv[3])) if len(sys.argv) > 3 and not look else []
+        return show_app(sys.argv[2], steps, look)
     from playwright.sync_api import sync_playwright
 
     url = sys.argv[1]
@@ -234,6 +430,11 @@ and screenshots that the person gets with your changes, and prints what the page
 The steps file is a JSON list done in order: {\"click\": css}, {\"fill\": css, \"text\": ...}, \
 {\"press\": \"Enter\"}, {\"goto\": url}, {\"shot\": true}; each may carry \"wait\" in milliseconds. Keep it \
 under twenty seconds, and say in the summary what the video shows. Skip this for changes nobody can see.\n\n\
+When it is a desktop app's window instead (tkinter, Qt, Electron and the like), show that the same way: \
+`python3 /mnt/session/uploads/i-show.py --app '<the command that starts it>' steps.json` starts it on a \
+screen of its own and records that screen. Its steps are {\"click\": [x, y]}, {\"type\": text}, \
+{\"press\": \"Return\"} and {\"shot\": true}. To find where to click, first run it with `--look` in \
+place of the steps file and read /tmp/i-look.png.\n\n\
 Last, always, even when you could not finish:\n\
 1. Write /mnt/session/outputs/summary.md for the person, short and in plain words, with no title line: what \
 you changed and why; what you ran and whether it passed (name the commands); anything they should look at \
