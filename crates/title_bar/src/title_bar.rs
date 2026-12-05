@@ -1214,7 +1214,8 @@ impl TitleBar {
         // I-mode auth, not Zed's own account — see `BlueprintAuthGlobal`'s
         // doc comment. No avatar/organization concept in that system, so
         // the trigger stays a plain chevron regardless of sign-in state;
-        // the signed-in user id shows inside the opened menu instead.
+        // who is signed in shows inside the opened menu instead, by name
+        // (never the account's long id, which means nothing to a person).
         let blueprint_user_id = cx
             .try_global::<blueprint_panel::BlueprintAuthGlobal>()
             .and_then(|auth| auth.user_id.clone());
@@ -1228,7 +1229,11 @@ impl TitleBar {
         PopoverMenu::new("user-menu")
             .trigger(trigger)
             .menu(move |window, cx| {
-                let blueprint_user_id = blueprint_user_id.clone();
+                let account_name = cx
+                    .try_global::<workspace::welcome::IAccount>()
+                    .and_then(|account| account.0.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "Signed in".into());
 
                 let ai_enabled = !project::DisableAiSettings::get_global(cx).disable_ai;
                 let current_layout = AgentSettings::get_layout(cx);
@@ -1238,16 +1243,13 @@ impl TitleBar {
 
                 ContextMenu::build(window, cx, |menu, _, _cx| {
                     menu.when(is_signed_in, |this| {
-                        let blueprint_user_id = blueprint_user_id.clone();
+                        let account_name = account_name.clone();
                         this.custom_entry(
                             move |_window, _cx| {
-                                let blueprint_user_id =
-                                    blueprint_user_id.clone().unwrap_or_default();
-
                                 h_flex()
                                     .w_full()
                                     .justify_between()
-                                    .child(Label::new(blueprint_user_id))
+                                    .child(Label::new(account_name.clone()))
                                     .into_any_element()
                             },
                             move |window, cx| {
