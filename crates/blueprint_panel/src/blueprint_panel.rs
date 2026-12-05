@@ -1664,13 +1664,18 @@ pub fn init(cx: &mut App) {
             });
             panel.update(cx, |panel, cx| panel.sync_file_to_team(active, window, cx));
         });
-        workspace.register_action(|workspace, _: &LogOut, _window, cx| {
-            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
-                panel.update(cx, |panel, cx| panel.log_out(cx));
-            }
-        });
+        workspace.register_action(|workspace, _: &LogOut, window, cx| log_out_from_window(workspace, window, cx));
     })
     .detach();
+}
+
+/// "Sign Out" as the window carries it out. Signing out looks at the
+/// window's project, which can't be read while the window is busy with this
+/// very action, so it happens right after it.
+fn log_out_from_window(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+        window.defer(cx, move |_, cx| panel.update(cx, |panel, cx| panel.log_out(cx)));
+    }
 }
 
 /// A teammate changed or removed a function this person's code calls.
@@ -29867,6 +29872,23 @@ mod tests {
             .await
             .expect("the folder opens");
         cx.run_until_parked();
+    }
+
+    /// "Sign Out" in the title bar is an action the window carries out, and
+    /// signing out looks at the window's project: it has to do that after
+    /// the action, not in the middle of it, or the app goes down.
+    #[gpui::test]
+    async fn signing_out_from_the_title_bar_leaves_the_app_running(cx: &mut gpui::TestAppContext) {
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.set_auth(AuthState::LoggedIn { token: "test-only".into(), user_id: "u1".into() }, cx);
+        });
+        // What the window does with the action: the workspace is in use
+        // while its own action runs.
+        workspace.update_in(cx, |workspace, window, cx| log_out_from_window(workspace, window, cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| assert!(matches!(panel.auth, AuthState::LoggedOut), "signed out"));
     }
 
     #[gpui::test]
