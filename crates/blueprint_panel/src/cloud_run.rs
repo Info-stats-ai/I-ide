@@ -38,7 +38,7 @@ const HAND_BACK_ALLOWANCE_CENTS: u32 = 40;
 const LONGEST_RUN: Duration = Duration::from_secs(4 * 60 * 60);
 /// Bumped whenever the agent's instructions or tools change, so a saved
 /// agent made with older ones is replaced.
-const AGENT_VERSION: u32 = 5;
+const AGENT_VERSION: u32 = 7;
 
 /// The helper the machine runs to unpack the project and to pack what
 /// changed. Plain `sh`, so it runs anywhere.
@@ -59,6 +59,29 @@ start)
   git add -A
   git -c user.name=I -c user.email=i@i.invalid commit -q --allow-empty -m start
   echo "Project ready in $P: $(git ls-files | wc -l | tr -d ' ') files"
+  # Continuing from a step of an earlier run: its changes up to that step
+  # are put back, after the starting point is recorded, so they are handed
+  # back with this run's own.
+  if [ -f /mnt/session/uploads/replay.json ]; then
+    python3 - <<'PY'
+import json, os
+done = 0
+for step in json.load(open("/mnt/session/uploads/replay.json")):
+    path = step["path"]
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    if "content" in step:
+        open(path, "w").write(step["content"])
+        done += 1
+    else:
+        text = open(path).read() if os.path.exists(path) else ""
+        if step["old"] in text:
+            open(path, "w").write(text.replace(step["old"], step["new"], 1))
+            done += 1
+print(f"Put back {done} change(s) from the earlier run: the work continues from there.")
+PY
+  fi
   ;;
 finish)
   cd "$P"
@@ -196,6 +219,9 @@ First, always: run `sh /mnt/session/uploads/i-cloud.sh start`. The project is th
 Then do the task there. Install what the project needs. When it has tests, run them before your change and \
 after it; if something you did breaks, fix it. Keep to what was asked: no rewrites nobody asked for. This \
 machine reaches package sites (pip, npm, cargo and the like) and nothing else on the internet.\n\n\
+Change the project's files with your write and edit tools only, one change at a time: never with shell \
+commands (cat, sed, tee, a script that writes files). The person watches each change as you make it, and can \
+take the work up again from any one of them; a change made through the shell shows them nothing.\n\n\
 Run every build, test or other check through the helper, like \
 `sh /mnt/session/uploads/i-cloud.sh check 'python3 -m unittest'`: it runs the command in the project folder \
 and writes down how it ended, and that record is what the person is shown as checked. A check you run any \
@@ -459,6 +485,9 @@ pub struct RunRequest {
     /// one worked), as (session, the project's copy): ended first, so
     /// nothing keeps running or stays stored.
     pub left_behind: Vec<(String, String)>,
+    /// Continuing from a step of an earlier run: what that run had written
+    /// up to the step, in order, put back on the machine before it starts.
+    pub replay: Vec<(String, Wrote)>,
 }
 
 /// What the run tells the panel while it goes.
@@ -654,20 +683,37 @@ fn agent_request(model: &str) -> Value {
     })
 }
 
-fn session_request(ids: &SavedIds, model: &str, project_file: &str, task: &str, cap_cents: u32) -> Value {
+fn session_request(ids: &SavedIds, model: &str, project_file: &str, replay_file: Option<&str>, task: &str, cap_cents: u32) -> Value {
     let title: String = task.lines().next().unwrap_or_default().chars().take(60).collect();
+    let mut resources = vec![
+        json!({"type": "file", "file_id": project_file, "mount_path": "/project.tgz"}),
+        json!({"type": "file", "file_id": ids.helper_file, "mount_path": "/i-cloud.sh"}),
+        json!({"type": "file", "file_id": ids.show_file, "mount_path": "/i-show.py"}),
+    ];
+    if let Some(replay_file) = replay_file {
+        resources.push(json!({"type": "file", "file_id": replay_file, "mount_path": "/replay.json"}));
+    }
     json!({
         "agent": {"type": "agent_with_overrides", "id": ids.agent, "model": model},
         "environment_id": ids.environment,
         "title": format!("I: {title}"),
-        "resources": [
-            {"type": "file", "file_id": project_file, "mount_path": "/project.tgz"},
-            {"type": "file", "file_id": ids.helper_file, "mount_path": "/i-cloud.sh"},
-            {"type": "file", "file_id": ids.show_file, "mount_path": "/i-show.py"}
-        ],
+        "resources": resources,
         "budget": {"type": "limit", "max_list_cost": {"amount": cap_cents.to_string(), "currency": "USD"}},
         "initial_events": [{"type": "user.message", "content": [{"type": "text", "text": task}]}]
     })
+}
+
+/// The changes to put back on the machine, as its helper reads them.
+fn replay_file(replay: &[(String, Wrote)]) -> Value {
+    Value::Array(
+        replay
+            .iter()
+            .map(|(path, wrote)| match wrote {
+                Wrote::Edit { old, new } => json!({"path": path, "old": old, "new": new}),
+                Wrote::Whole(content) => json!({"path": path, "content": content}),
+            })
+            .collect(),
+    )
 }
 
 /// The first whole event in what has arrived from the stream, if there is
@@ -817,6 +863,7 @@ struct Tidy {
     api: Api,
     session: Option<String>,
     project_file: Option<String>,
+    replay_file: Option<String>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -825,7 +872,7 @@ impl Tidy {
         if let Some(session) = self.session.take() {
             self.api.delete(&format!("/sessions/{session}")).await;
         }
-        if let Some(file) = self.project_file.take() {
+        for file in [self.project_file.take(), self.replay_file.take()].into_iter().flatten() {
             self.api.delete(&format!("/files/{file}")).await;
         }
     }
@@ -833,8 +880,9 @@ impl Tidy {
 
 impl Drop for Tidy {
     fn drop(&mut self) {
-        let (api, session, file) = (self.api.clone(), self.session.take(), self.project_file.take());
-        if session.is_none() && file.is_none() {
+        let (api, session) = (self.api.clone(), self.session.take());
+        let files: Vec<String> = [self.project_file.take(), self.replay_file.take()].into_iter().flatten().collect();
+        if session.is_none() && files.is_empty() {
             return;
         }
         self.runtime.spawn(async move {
@@ -842,7 +890,7 @@ impl Drop for Tidy {
                 api.send_events(&session, json!([{"type": "user.interrupt"}])).await.ok();
                 api.delete(&format!("/sessions/{session}")).await;
             }
-            if let Some(file) = file {
+            for file in files {
                 api.delete(&format!("/files/{file}")).await;
             }
         });
@@ -958,7 +1006,8 @@ pub async fn run(
     };
     ids.version = AGENT_VERSION;
     say("Getting a cloud machine ready…");
-    let mut tidy = Tidy { api: api.clone(), session: None, project_file: None, runtime: tokio::runtime::Handle::current() };
+    let mut tidy =
+        Tidy { api: api.clone(), session: None, project_file: None, replay_file: None, runtime: tokio::runtime::Handle::current() };
     for (session, file) in &request.left_behind {
         log::info!("I cloud run: ending a machine an earlier run left behind ({session})");
         api.send_events(session, json!([{"type": "user.interrupt"}])).await.ok();
@@ -967,6 +1016,11 @@ pub async fn run(
     }
     let project_file = api.upload("project.tgz", request.archive).await?;
     tidy.project_file = Some(project_file.clone());
+    if !request.replay.is_empty() {
+        let replay = serde_json::to_vec(&replay_file(&request.replay))?;
+        tidy.replay_file = Some(api.upload("replay.json", replay).await?);
+    }
+    let replay_id = tidy.replay_file.clone();
     let mut session = None;
     for attempt in 0..2 {
         if ids.environment.is_none() {
@@ -981,7 +1035,10 @@ pub async fn run(
         if ids.show_file.is_none() {
             ids.show_file = Some(api.upload("i-show.py", SHOW_HELPER.as_bytes().to_vec()).await?);
         }
-        match api.post("/sessions", session_request(&ids, &request.model, &project_file, &request.task, request.cap_cents)).await {
+        match api
+            .post("/sessions", session_request(&ids, &request.model, &project_file, replay_id.as_deref(), &request.task, request.cap_cents))
+            .await
+        {
             Ok(made) => {
                 session = made["id"].as_str().map(str::to_string);
                 break;
@@ -1158,7 +1215,7 @@ pub async fn run(
     // (The listing names what went up as well: the helper is kept for the
     // next run, and the project's copy goes with the session below.)
     for (name, id) in &outputs {
-        if !matches!(name.as_str(), "i-cloud.sh" | "i-show.py" | "project.tgz") {
+        if !matches!(name.as_str(), "i-cloud.sh" | "i-show.py" | "project.tgz" | "replay.json") {
             api.delete(&format!("/files/{id}")).await;
         }
     }
@@ -1286,13 +1343,25 @@ mod tests {
             helper_file: Some("file_h".into()),
             show_file: Some("file_s".into()),
         };
-        let session = session_request(&ids, "claude-sonnet-5-5", "file_p", "Add a due date\nto tasks", 150);
+        let session = session_request(&ids, "claude-sonnet-5-5", "file_p", None, "Add a due date\nto tasks", 150);
+        assert_eq!(session["resources"].as_array().map(Vec::len), Some(3));
+        let continued = session_request(&ids, "claude-sonnet-5-5", "file_p", Some("file_r"), "Go on", 150);
+        assert_eq!(continued["resources"][3], json!({"type": "file", "file_id": "file_r", "mount_path": "/replay.json"}));
+        assert_eq!(
+            replay_file(&[
+                ("shop/cart.py".to_string(), Wrote::Edit { old: "a".into(), new: "b".into() }),
+                ("shop/wish.py".to_string(), Wrote::Whole("x = 1\n".into())),
+            ]),
+            json!([{"path": "shop/cart.py", "old": "a", "new": "b"}, {"path": "shop/wish.py", "content": "x = 1\n"}])
+        );
+        assert!(HELPER.contains("replay.json"));
         assert_eq!(session["agent"], json!({"type": "agent_with_overrides", "id": "agent_1", "model": "claude-sonnet-5-5"}));
         assert_eq!(session["budget"]["max_list_cost"], json!({"amount": "150", "currency": "USD"}));
         assert_eq!(session["title"], "I: Add a due date");
         assert_eq!(session["resources"][0]["mount_path"], "/project.tgz");
         assert_eq!(session["resources"][2], json!({"type": "file", "file_id": "file_s", "mount_path": "/i-show.py"}));
         assert!(SHOW_HELPER.contains("demo.webm") && agent_request("m")["system"].as_str().unwrap().contains("i-show.py"));
+        assert!(agent_request("m")["system"].as_str().unwrap().contains("write and edit tools only"));
         assert_eq!(session["initial_events"][0]["content"][0]["text"], "Add a due date\nto tasks");
         let environment = environment_request();
         assert_eq!(environment["config"]["networking"], json!({"type": "limited", "allow_package_managers": true}));

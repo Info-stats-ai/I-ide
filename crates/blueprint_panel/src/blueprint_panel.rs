@@ -2034,6 +2034,17 @@ enum BlueprintMessage {
         remember: bool,
         tokens: Option<u64>,
     },
+    // How a task that came from outside (this person's phone, Slack or
+    // Jira) is going: "started", "refused", "done" or "failed". It goes back
+    // to where they asked and is never shown to the team.
+    RemoteAskUpdate {
+        ask_id: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+    },
     PinDecision {
         text: String,
         // The decision this one takes the place of.
@@ -2571,10 +2582,16 @@ enum ServerNotice {
     SessionEnded {
         user_id: String,
     },
-    // A task this person sent from their phone, for their AI here.
+    // A task this person sent from their phone, Slack or Jira, for their
+    // AI here.
     RemoteAsk {
         text: String,
         mode: String,
+        #[serde(default)]
+        from: Option<String>,
+        // The task's name, for telling where it came from how it went.
+        #[serde(default)]
+        ask_id: Option<String>,
     },
     // A teammate's document or picture, whole.
     FileBlob {
@@ -3203,6 +3220,13 @@ pub struct BlueprintPanel {
     /// Files a cloud run changed here that wait for the session's lead to
     /// accept the run before they go to the team by themselves: path to run.
     waiting_for_lead: HashMap<String, String>,
+    /// What recent cloud runs wrote, step by step, so a run can be continued
+    /// from any of its steps: by the run's live reply.
+    cloud_trails: HashMap<u64, CloudTrail>,
+    /// Which step of which cloud run a change card in the chat shows.
+    cloud_cards: HashMap<gpui::EntityId, (u64, usize)>,
+    /// The step the next cloud task continues from, when one is chosen.
+    cloud_rewind: Option<(u64, usize)>,
     // Files removed for the team while this window was in the session: a
     // card about one has nothing left to open.
     removed_files: HashSet<String>,
@@ -3231,6 +3255,8 @@ pub struct BlueprintPanel {
     /// Until when tasks from this person's phone are taken: set when they
     /// make a phone link from this window, for as long as the link works.
     phone_tasks_until: Option<std::time::Instant>,
+    /// The name of a task from outside whose run is about to start.
+    outside_ask: Option<String>,
     /// The chat lines only this machine has (this person's AI's answers),
     /// kept across a switch to Solo: back in the same session, they go back
     /// among the team's messages.
@@ -3975,6 +4001,9 @@ impl BlueprintPanel {
                 emptied_runs: HashSet::default(),
                 cloud_machines_followed: HashSet::default(),
                 waiting_for_lead: HashMap::default(),
+                cloud_trails: HashMap::default(),
+                cloud_cards: HashMap::default(),
+                cloud_rewind: None,
                 removed_files: HashSet::default(),
                 ended_sessions: HashSet::default(),
                 run_changes: Vec::new(),
@@ -3992,6 +4021,7 @@ impl BlueprintPanel {
                 current_session_id: None,
                 session_left_for_solo: None,
                 phone_tasks_until: None,
+                outside_ask: None,
                 lines_kept_for_solo: None,
                 activity_opened_for: None,
                 held_back: HashSet::new(),
@@ -8308,10 +8338,23 @@ impl BlueprintPanel {
         task.detach();
     }
 
-    /// A task this person sent from their phone, for their AI here. Taken
-    /// only while a phone link made from this window still works, and only
-    /// in a mode that runs no commands on this computer.
-    fn take_phone_task(&mut self, text: String, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// A task this person sent from their phone, Slack or Jira, for their
+    /// AI here. Taken only while a phone link made from this window still
+    /// works, and only in a mode that runs no commands on this computer.
+    fn take_phone_task(
+        &mut self,
+        text: String,
+        mode: &str,
+        from: Option<&str>,
+        ask_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from = match from {
+            Some("slack") => "Slack",
+            Some("jira") => "Jira",
+            _ => "your phone",
+        };
         let mode = match mode {
             "ask" => ChatMode::Ask,
             "plan" => ChatMode::Plan,
@@ -8325,16 +8368,53 @@ impl BlueprintPanel {
         if !self.phone_tasks_until.is_some_and(|until| std::time::Instant::now() < until) {
             self.push_notice(
                 NoticeTone::Info,
-                "A task came from your phone and wasn't started. Choose Open on phone in the session menu here to allow it.".into(),
+                format!("A task came from {from} and wasn't started. Choose Open on phone in the session menu here to allow it.").into(),
                 cx,
             );
+            if let Some(ask_id) = ask_id.as_deref() {
+                self.send_outside_update(ask_id, "refused", None, Vec::new(), None, cx);
+            }
             return;
         }
         self.set_compose_mode(Some(mode), window, cx);
-        self.push_notice(NoticeTone::Info, format!("From your phone ({}):", mode.label()).into(), cx);
+        self.push_notice(NoticeTone::Info, format!("From {from} ({}):", mode.label()).into(), cx);
         let sender = self.local_sender_id();
         self.push_local_only(LocalOnlyEntry::Chat { sender, text: text.clone().into() }, cx);
+        // The run this starts picks the task's name up, to say how it went.
+        self.outside_ask = ask_id;
         self.ask_ai(text, window, cx);
+        // Still here: no run began (no model to ask, say).
+        if let Some(ask_id) = self.outside_ask.take() {
+            self.send_outside_update(&ask_id, "refused", None, Vec::new(), None, cx);
+        }
+    }
+
+    /// Tells the place a task came from (this person's phone, Slack or
+    /// Jira) how it is going. It is their own ask, so the answer goes back
+    /// whatever they share with the team; what involves private files still
+    /// stays here.
+    fn send_outside_update(
+        &mut self,
+        ask_id: &str,
+        state: &str,
+        text: Option<&str>,
+        files: Vec<String>,
+        run_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text
+            .map(|text| redact_secrets(&truncate_for_prompt(text.trim(), 3_500)))
+            .filter(|text| !text.is_empty())
+            .map(|text| self.team_safe(&text, run_id));
+        let files = files
+            .into_iter()
+            .filter(|path| !is_sensitive_path(path) && !path_is_private(path, &self.private_paths))
+            .take(20)
+            .collect();
+        self.send_wire_message(
+            BlueprintMessage::RemoteAskUpdate { ask_id: ask_id.to_string(), state: state.to_string(), text, files },
+            cx,
+        );
     }
 
     fn send_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9408,6 +9488,12 @@ impl BlueprintPanel {
             ChatMode::Cloud => format!("Cloud: {prompt}"),
         };
         let run_id = Some(self.start_agent_run(I_MODE_AGENT, &run_goal, cx));
+        // A task from this person's phone, Slack or Jira: where it came
+        // from hears that it began, and later how it ended.
+        let outside_ask = self.outside_ask.take();
+        if let Some(ask_id) = outside_ask.as_deref() {
+            self.send_outside_update(ask_id, "started", None, Vec::new(), None, cx);
+        }
         let attachments: Vec<PendingAttachment> = std::mem::take(&mut self.pending_attachments);
         let agent_tools = if matches!(mode, ChatMode::Plan | ChatMode::Ask) {
             // Plan reads the code it plans for, Ask the code it's asked
@@ -9554,7 +9640,43 @@ impl BlueprintPanel {
                     let Some(root) = root else {
                         anyhow::bail!("Open a project folder first: a cloud run works on a copy of it.");
                     };
+                    // Continuing from a step of an earlier cloud run: that
+                    // run's changes come off this computer first, and what
+                    // it had written up to the step is put back on the
+                    // machine before it starts.
+                    let rewind = this.update(cx, |panel, _| {
+                        panel.cloud_rewind.take().and_then(|(from, step)| {
+                            let trail = panel.cloud_trails.get(&from)?;
+                            Some((from, trail.task.clone(), trail.steps.iter().take(step + 1).cloned().collect::<Vec<_>>()))
+                        })
+                    })?;
+                    let (replay, cloud_task) = match rewind {
+                        Some((from, earlier_task, replay)) => {
+                            let undo = this.update(cx, |panel, cx| {
+                                panel.run_changes.iter().any(|changes| changes.id == from && !changes.undone).then(|| panel.toggle_run_changes(from, cx))
+                            })?;
+                            if let Some(undo) = undo {
+                                undo.await.log_err();
+                            }
+                            let task = format!(
+                                "An earlier run on a machine like this one was asked:\n{earlier_task}\n\nIts first {} change(s) to the \
+                                 project's files have been put back for you (the helper says so when it starts); what it did after \
+                                 them has not. Continue from there, and do this instead of what was left:\n{prompt}",
+                                replay.len()
+                            );
+                            (replay, task)
+                        }
+                        None => (Vec::new(), prompt.clone()),
+                    };
                     this.update(cx, |panel, cx| {
+                        // This run can be continued from one of its steps later.
+                        if panel.cloud_trails.len() >= CLOUD_TRAILS_KEPT
+                            && let Some(oldest) = panel.cloud_trails.keys().min().copied()
+                        {
+                            panel.cloud_trails.remove(&oldest);
+                            panel.cloud_cards.retain(|_, (run, _)| *run != oldest);
+                        }
+                        panel.cloud_trails.insert(live_id, CloudTrail { task: cloud_task.clone(), steps: replay.clone() });
                         // What is open and unsaved goes up too.
                         panel.save_pending_agent_edits(cx);
                         panel.set_live_status(live_id, "Packing the project…", cx)
@@ -9582,7 +9704,8 @@ impl BlueprintPanel {
                     let request = cloud_run::RunRequest {
                         api_key: api_key.clone(),
                         model: model.id.0.to_string(),
-                        task: prompt.clone(),
+                        task: cloud_task,
+                        replay,
                         archive,
                         cap_cents: CLOUD_RUN_CAP_CENTS,
                         saved,
@@ -9608,6 +9731,7 @@ impl BlueprintPanel {
                                     // What the machine writes shows as it writes it,
                                     // before any of it reaches this computer.
                                     if let (Some(path), Some(wrote)) = (path.as_deref(), wrote) {
+                                        let step_wrote = wrote.clone();
                                         let (tool, input) = match wrote {
                                             cloud_run::Wrote::Edit { old, new } => {
                                                 ("edit_file", serde_json::json!({"old_str": old, "new_str": new}))
@@ -9622,6 +9746,24 @@ impl BlueprintPanel {
                                         };
                                         panel.show_code_change(tool, &input, path, cx);
                                         cloud_shown.insert(path.to_string());
+                                        // The card remembers which step it shows, so
+                                        // the run can be continued from it.
+                                        if let Some(trail) = panel.cloud_trails.get_mut(&live_id) {
+                                            trail.steps.push((path.to_string(), step_wrote));
+                                            let step = trail.steps.len() - 1;
+                                            // (The card sits above the reply that is
+                                            // still being written, so it isn't the last
+                                            // entry: it is the newest card for this file.)
+                                            let card = panel.conversation.iter().rev().find_map(|entry| match entry {
+                                                ConversationEntry::CodeChange { markdown, path: shown, .. } if shown.as_ref() == path => {
+                                                    Some(markdown.entity_id())
+                                                }
+                                                _ => None,
+                                            });
+                                            if let Some(card) = card {
+                                                panel.cloud_cards.insert(card, (live_id, step));
+                                            }
+                                        }
                                         // The team's AIs stay off a file the machine
                                         // is changing, as they do off this AI's own.
                                         file_claims::claim_locally_in(cx, path.to_string(), Vec::new(), file_claims::LocalAgent::TeamAgent);
@@ -10208,8 +10350,11 @@ impl BlueprintPanel {
                                 );
                                 panel.share_agent_step(I_MODE_AGENT, Some(run_id), StepKind::Result, &result.output, path, cx);
                             }
-                            // A command that ran gets its terminal card below instead.
-                            if !(tool_use.name.as_ref() == "run_command" && approved) {
+                            // A command that ran gets its terminal card below instead,
+                            // and a file the cloud machine was seen writing already
+                            // has its card.
+                            let shown_live = result.written_file.as_ref().is_some_and(|(path, _)| cloud_shown.contains(path));
+                            if !(tool_use.name.as_ref() == "run_command" && approved) && !shown_live {
                                 panel.push_local_only(
                                     LocalOnlyEntry::Tool {
                                         summary: result.summary.clone().into(),
@@ -10325,6 +10470,16 @@ impl BlueprintPanel {
                 panel.release_agent_held_paths(cx);
                 if reports_activity && panel.ai_replies_pending == 0 {
                     panel.report_agent_activity(None, None, cx);
+                }
+                if let Some(ask_id) = outside_ask.as_deref() {
+                    match &outcome {
+                        Ok((_, _, written, answer, _)) => {
+                            panel.send_outside_update(ask_id, "done", Some(answer.as_str()), written.clone(), run_id.as_deref(), cx)
+                        }
+                        Err(error) => {
+                            panel.send_outside_update(ask_id, "failed", Some(format!("{error:#}").as_str()), Vec::new(), run_id.as_deref(), cx)
+                        }
+                    }
                 }
                 if let Some(run_id) = run_id.as_deref() {
                     match &outcome {
@@ -10765,11 +10920,32 @@ impl BlueprintPanel {
     /// Puts back what run `run` changed, or applies it again after an undo.
     /// A file that isn't as the run left it is somebody's newer work: it stays.
     fn undo_run_changes(&mut self, run: u64, cx: &mut Context<Self>) {
+        self.toggle_run_changes(run, cx).detach_and_log_err(cx);
+    }
+
+    /// Chooses the step the next cloud task continues from (or lets go of
+    /// it when it is chosen again).
+    fn choose_cloud_rewind(&mut self, run: u64, step: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cloud_rewind == Some((run, step)) {
+            self.cloud_rewind = None;
+            self.show_toast(NoticeTone::Info, "Your next cloud task starts fresh.".into(), cx);
+        } else {
+            self.cloud_rewind = Some((run, step));
+            if CollabModeSetting::is_multi_user(cx) {
+                self.set_compose_mode(Some(ChatMode::Cloud), window, cx);
+            }
+            self.show_toast(NoticeTone::Info, "Say what to do instead from this step.".into(), cx);
+        }
+        cx.notify();
+    }
+
+    /// As `undo_run_changes`, handing back the work so it can be waited for.
+    fn toggle_run_changes(&mut self, run: u64, cx: &mut Context<Self>) -> Task<anyhow::Result<()>> {
         let Some((fs, root)) = self.project_root(cx) else {
-            return;
+            return Task::ready(Ok(()));
         };
         let Some(index) = self.run_changes.iter().position(|changes| changes.id == run) else {
-            return;
+            return Task::ready(Ok(()));
         };
         let redo = self.run_changes[index].undone;
         let files = self.run_changes[index].files.clone();
@@ -10784,7 +10960,7 @@ impl BlueprintPanel {
         }
         if writes.is_empty() {
             self.push_notice(NoticeTone::Info, put_back_note(&[], &left, redo).into(), cx);
-            return;
+            return Task::ready(Ok(()));
         }
         self.run_changes[index].undone = !redo;
         cx.notify();
@@ -10835,7 +11011,6 @@ impl BlueprintPanel {
                 panel.auto_sync_run_files(done, cx);
             })
         })
-        .detach_and_log_err(cx);
     }
 
     /// The agent wrote `path`: the team doesn't have it until it's synced,
@@ -16915,13 +17090,13 @@ impl BlueprintPanel {
                     }
                 }
                 ServerNotice::SessionEnded { user_id } => self.session_was_ended(user_id, cx),
-                ServerNotice::RemoteAsk { text, mode } => {
+                ServerNotice::RemoteAsk { text, mode, from, ask_id } => {
                     // Starting the AI needs this panel's window.
                     let window = self.window_handle;
                     cx.spawn(async move |this, cx| {
                         window
                             .update(cx, |_, window, cx| {
-                                this.update(cx, |panel, cx| panel.take_phone_task(text, &mode, window, cx)).ok();
+                                this.update(cx, |panel, cx| panel.take_phone_task(text, &mode, from.as_deref(), ask_id, window, cx)).ok();
                             })
                             .ok();
                     })
@@ -17448,6 +17623,7 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::AgentActivity { .. })
             | Ok(BlueprintMessage::AgentStep { .. })
             | Ok(BlueprintMessage::AgentRun { .. })
+            | Ok(BlueprintMessage::RemoteAskUpdate { .. })
             | Ok(BlueprintMessage::PinDecision { .. })
             | Ok(BlueprintMessage::UnpinDecision { .. })
             | Ok(BlueprintMessage::FlagContext { .. })
@@ -17567,11 +17743,28 @@ impl BlueprintPanel {
                             .into_any_element()
                     }),
                     Some(
-                        IconButton::new(SharedString::from(format!("blueprint_code_change_open_{index}")), IconName::ArrowUpRight)
-                            .icon_size(IconSize::XSmall)
-                            .icon_color(Color::Muted)
-                            .tooltip(Tooltip::text("Open this file"))
-                            .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx)))
+                        h_flex()
+                            .gap_0p5()
+                            // A step of a cloud run: the run can be taken up
+                            // again from here with a new instruction.
+                            .when_some(self.cloud_cards.get(&key).copied(), |this, (run, step)| {
+                                let chosen = self.cloud_rewind == Some((run, step));
+                                this.child(
+                                    IconButton::new(SharedString::from(format!("blueprint_code_change_rewind_{index}")), IconName::HistoryRerun)
+                                        .icon_size(IconSize::XSmall)
+                                        .icon_color(if chosen { Color::Accent } else { Color::Muted })
+                                        .toggle_state(chosen)
+                                        .tooltip(Tooltip::text(if chosen { "Your next cloud task continues from here" } else { "Continue from here" }))
+                                        .on_click(cx.listener(move |panel, _, window, cx| panel.choose_cloud_rewind(run, step, window, cx))),
+                                )
+                            })
+                            .child(
+                                IconButton::new(SharedString::from(format!("blueprint_code_change_open_{index}")), IconName::ArrowUpRight)
+                                    .icon_size(IconSize::XSmall)
+                                    .icon_color(Color::Muted)
+                                    .tooltip(Tooltip::text("Open this file"))
+                                    .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx))),
+                            )
                             .into_any_element(),
                     ),
                     cx,
@@ -25705,6 +25898,17 @@ fn editor_file_is_gone(editor: &Entity<Editor>, cx: &App) -> bool {
 const SEARCH_SITE: &str = "https://duckduckgo.com/";
 /// The search site as the ask-first card names it.
 const SEARCH_HOST: &str = "duckduckgo.com";
+/// What one cloud run was asked and what it wrote, in order (after whatever
+/// was put back from an earlier run it continued).
+#[derive(Clone)]
+struct CloudTrail {
+    task: String,
+    steps: Vec<(String, cloud_run::Wrote)>,
+}
+
+/// How many cloud runs can still be continued from one of their steps.
+const CLOUD_TRAILS_KEPT: usize = 6;
+
 /// How long a phone link works; the server gives its pass the same life.
 const PHONE_LINK_LASTS: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
 
