@@ -3197,6 +3197,9 @@ pub struct BlueprintPanel {
     emptied_runs: HashSet<(String, String)>,
     /// The cloud machines this window's own runs are following right now.
     cloud_machines_followed: HashSet<String>,
+    /// Files a cloud run changed here that wait for the session's lead to
+    /// accept the run before they go to the team by themselves: path to run.
+    waiting_for_lead: HashMap<String, String>,
     // Files removed for the team while this window was in the session: a
     // card about one has nothing left to open.
     removed_files: HashSet<String>,
@@ -3968,6 +3971,7 @@ impl BlueprintPanel {
                 put_back_run_files: HashSet::default(),
                 emptied_runs: HashSet::default(),
                 cloud_machines_followed: HashSet::default(),
+                waiting_for_lead: HashMap::default(),
                 removed_files: HashSet::default(),
                 ended_sessions: HashSet::default(),
                 run_changes: Vec::new(),
@@ -6773,6 +6777,42 @@ impl BlueprintPanel {
         cx.notify();
     }
 
+    /// In a session with a lead, what someone else's cloud run changed stays
+    /// on their computer until the lead accepts the run: the lead confirms
+    /// before a machine's work reaches everyone. With no lead, or for the
+    /// lead's own runs, nothing waits.
+    fn hold_for_lead(&mut self, run_id: Option<&str>, paths: Vec<String>, cx: &mut Context<Self>) {
+        let Some(run_id) = run_id else {
+            return;
+        };
+        if paths.is_empty() || self.connection != ConnectionState::Connected || !self.has_leader || self.may_lead() {
+            return;
+        }
+        for path in paths {
+            self.waiting_for_lead.insert(path, run_id.to_string());
+        }
+        let lead = self.leader_id.clone().map(|id| self.display_name(&id)).unwrap_or_else(|| "the lead".to_string());
+        self.push_notice(
+            NoticeTone::Info,
+            format!("These changes stay on your computer until {lead} accepts this run in Team activity. Sync sends a file yourself.").into(),
+            cx,
+        );
+    }
+
+    /// The lead accepted run `run_id`: what it changed goes to the team.
+    fn release_for_lead(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let mut paths: Vec<String> =
+            self.waiting_for_lead.iter().filter(|(_, run)| run.as_str() == run_id).map(|(path, _)| path.clone()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        paths.sort();
+        for path in &paths {
+            self.waiting_for_lead.remove(path);
+        }
+        self.share_files_from_disk(paths, true, cx);
+    }
+
     /// Remembers, for an Agent panel run that is ending, what each of its
     /// files held before the Agent panel's edits and what it holds now.
     fn note_partner_run_files(&mut self, run_id: &str, files: &[String], cx: &mut Context<Self>) {
@@ -7560,6 +7600,7 @@ impl BlueprintPanel {
     /// Drops everything scoped to the session that just ended, so nothing
     /// stale (sync dots, cursors, review diffs, tasks) outlives it.
     fn reset_session_state(&mut self, cx: &mut Context<Self>) {
+        self.waiting_for_lead.clear();
         // What this person already had of the session's files is kept for a
         // rejoin of the same session (a dropped connection, or Solo and
         // back): a copy that's only behind then updates, rather than being
@@ -9525,7 +9566,8 @@ impl BlueprintPanel {
                             }
                         })
                         .await?;
-                    let cloud_run::Packed { archive, hashes: sent, left_out } = packed;
+                    let cloud_run::Packed { archive, hashes: sent, left_out, kept: archive_kept } = packed;
+                    let archive_file = archive_kept.path().join("project.tgz");
                     log::info!(
                         "I cloud run: packed {} files into {} KB in {} ms",
                         sent.len(),
@@ -9577,6 +9619,10 @@ impl BlueprintPanel {
                                         };
                                         panel.show_code_change(tool, &input, path, cx);
                                         cloud_shown.insert(path.to_string());
+                                        // The team's AIs stay off a file the machine
+                                        // is changing, as they do off this AI's own.
+                                        file_claims::claim_locally_in(cx, path.to_string(), Vec::new(), file_claims::LocalAgent::TeamAgent);
+                                        panel.sync_claims(cx);
                                     }
                                     panel.set_live_status(live_id, cloud_step_status(tool, &detail), cx);
                                     if let Some(run_id) = run_id.as_deref() {
@@ -9638,7 +9684,24 @@ impl BlueprintPanel {
                     );
                     total_cost += outcome.cost_usd.unwrap_or_default();
                     this.update(cx, |panel, cx| panel.set_live_status(live_id, "Bringing the changes in…", cx))?;
-                    let (steps, answer) = cloud_hand_back(outcome, &root, &sent, &left_out, live_id);
+                    // Off the main thread: it reads files and may merge them.
+                    let (steps, answer) = cx
+                        .background_executor()
+                        .spawn({
+                            let root = root.clone();
+                            async move { cloud_hand_back(outcome, &root, &sent, &archive_file, &left_out, live_id) }
+                        })
+                        .await;
+                    drop(archive_kept);
+                    let brought_in: Vec<String> = steps
+                        .iter()
+                        .filter(|step| step.name.as_ref() == "create_file")
+                        .filter_map(|step| match &step.input {
+                            LanguageModelToolUseInput::Json(input) => input["path"].as_str().map(str::to_string),
+                            LanguageModelToolUseInput::Text(_) => None,
+                        })
+                        .collect();
+                    this.update(cx, |panel, cx| panel.hold_for_lead(run_id.as_deref(), brought_in, cx))?;
                     if !steps.is_empty() {
                         cloud_steps.push_back((String::new(), steps));
                     }
@@ -10248,6 +10311,14 @@ impl BlueprintPanel {
                 }
                 match outcome {
                     Ok((reply, usage, written_this_run, final_answer, cost)) => {
+                        // What waits for the lead shows the team that it is
+                        // waiting, and what it would change for them.
+                        let waiting: Vec<String> =
+                            written_this_run.iter().filter(|path| panel.waiting_for_lead.contains_key(*path)).cloned().collect();
+                        if !waiting.is_empty() {
+                            panel.preview_saved_files(waiting.clone(), cx);
+                            panel.mark_saved_files(waiting, cx);
+                        }
                         panel.remind_to_sync(written_this_run, cx);
                         panel.local_usage_tokens += usage.total_tokens();
                         panel.local_usage_cost_usd += cost;
@@ -10938,6 +11009,20 @@ impl BlueprintPanel {
     /// `automatic`: a finished run is sharing them, so an unchanged file is
     /// skipped quietly instead of being reported.
     fn share_files_from_disk(&mut self, paths: Vec<String>, automatic: bool, cx: &mut Context<Self>) {
+        // What a cloud run changed waits for the lead's accept before it
+        // goes out by itself. A file this person sends themselves is theirs
+        // to send.
+        let paths: Vec<String> = if automatic {
+            paths.into_iter().filter(|path| !self.waiting_for_lead.contains_key(path)).collect()
+        } else {
+            for path in &paths {
+                self.waiting_for_lead.remove(path);
+            }
+            paths
+        };
+        if paths.is_empty() {
+            return;
+        }
         let Some((fs, root)) = self.project_root(cx) else {
             return;
         };
@@ -16950,7 +17035,13 @@ impl BlueprintPanel {
                     self.apply_team_claims(claims, cx);
                 }
                 ServerNotice::AgentRun { run } => {
+                    let run_id = run.run_id.clone();
                     for (reviewer, verdict, note) in self.apply_agent_run(run) {
+                        // The lead's accept is what lets a cloud run's
+                        // changes go to the team.
+                        if verdict == VERDICT_ACCEPTED && self.leader_id.as_deref() == Some(reviewer.as_str()) {
+                            self.release_for_lead(&run_id, cx);
+                        }
                         let who = self.display_name(&reviewer);
                         let (icon, color, text) = if verdict == "accepted" {
                             (IconName::Check, Color::Success, format!("{who} accepted your AI's work"))
@@ -25612,11 +25703,15 @@ fn remove_file_command(path: &str) -> String {
 
 /// What a cloud run hands back, as steps for this AI to carry out here
 /// (so each change is claimed, shown, shared and undoable like its own),
-/// and what to tell the person afterwards.
+/// and what to tell the person afterwards. A file that changed here while
+/// the machine worked is merged with the machine's change; where both
+/// changed the same lines it is left as it is here. Blocking (it reads
+/// files and may run git): call it off the main thread.
 fn cloud_hand_back(
     outcome: cloud_run::Outcome,
     root: &std::path::Path,
     sent: &HashMap<String, String>,
+    archive_file: &std::path::Path,
     left_out: &[String],
     live_id: u64,
 ) -> (Vec<LanguageModelToolUse>, String) {
@@ -25633,27 +25728,50 @@ fn cloud_hand_back(
         thought_signature: None,
     };
     let mut steps = Vec::new();
+    let mut merged = Vec::new();
     let mut changed_here = Vec::new();
     let mut not_text = Vec::new();
     for (path, bytes) in outcome.changed {
-        // A file that changed here while the machine worked is never
-        // overwritten: this person's newer work wins.
-        if !as_sent(&path) {
-            changed_here.push(path);
+        let Ok(theirs) = String::from_utf8(bytes) else {
+            not_text.push(path);
             continue;
-        }
-        match String::from_utf8(bytes) {
-            Ok(content) => {
-                // What the file holds here goes along, so the chat shows
-                // what changed in it and not the whole file as new.
-                let mut input = serde_json::json!({"path": path, "content": content});
-                if let Ok(before) = std::fs::read_to_string(root.join(&path)) {
-                    input["before"] = serde_json::Value::String(before);
+        };
+        let here = std::fs::read_to_string(root.join(&path)).ok();
+        let content = if as_sent(&path) {
+            theirs
+        } else {
+            // It changed here while the machine worked: this person's newer
+            // work is never overwritten. Both changes go together when they
+            // touch different lines.
+            let together = match (&here, sent.contains_key(&path)) {
+                (Some(ours), true) => cloud_run::text_when_packed(archive_file, &path)
+                    .and_then(|base| cloud_run::merge_texts(&base, ours, &theirs)),
+                // New on both sides: fine only if it's the same file.
+                (Some(ours), false) => (ours == &theirs).then(|| theirs.clone()),
+                (None, _) => None,
+            };
+            match together {
+                Some(together) => {
+                    if here.as_deref() == Some(together.as_str()) {
+                        // Already as it should be: nothing to bring in.
+                        continue;
+                    }
+                    merged.push(path.clone());
+                    together
                 }
-                steps.push(step(steps.len(), "create_file", input));
+                None => {
+                    changed_here.push(path);
+                    continue;
+                }
             }
-            Err(_) => not_text.push(path),
+        };
+        // What the file holds here goes along, so the chat shows what
+        // changed in it and not the whole file as new.
+        let mut input = serde_json::json!({"path": path, "content": content});
+        if let Some(before) = here {
+            input["before"] = serde_json::Value::String(before);
         }
+        steps.push(step(steps.len(), "create_file", input));
     }
     for path in outcome.deleted {
         if !sent.contains_key(&path) || !root.join(&path).exists() {
@@ -25696,9 +25814,15 @@ fn cloud_hand_back(
             }
         }
     }
+    if !merged.is_empty() {
+        answer.push_str(&format!(
+            "\n\nMerged with what changed on this computer while the cloud machine worked: {}.",
+            list(&merged)
+        ));
+    }
     if !changed_here.is_empty() {
         answer.push_str(&format!(
-            "\n\nLeft as they are here, because they changed on this computer while the cloud machine worked: {}.",
+            "\n\nLeft as they are here, because the same lines changed on this computer while the cloud machine worked: {}.",
             list(&changed_here)
         ));
     }

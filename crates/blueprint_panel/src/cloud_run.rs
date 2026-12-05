@@ -126,6 +126,53 @@ pub struct Packed {
     pub hashes: HashMap<String, String>,
     /// Files that stayed behind: secrets, private ones, very large ones.
     pub left_out: Vec<String>,
+    /// The archive as it went up, kept for as long as this is: what a file
+    /// held then is read from it when the machine's change has to be merged
+    /// with one made here meanwhile.
+    pub kept: tempfile::TempDir,
+}
+
+impl Packed {
+    /// Where the archive that went up is kept.
+    pub fn archive_file(&self) -> PathBuf {
+        self.kept.path().join("project.tgz")
+    }
+}
+
+/// What `path` held when the project was packed into `archive_file`.
+/// Blocking.
+pub fn text_when_packed(archive_file: &Path, path: &str) -> Option<String> {
+    let read = util::command::new_std_command("tar").arg("-xzOf").arg(archive_file).arg("--").arg(path).output().ok()?;
+    if !read.status.success() {
+        return None;
+    }
+    String::from_utf8(read.stdout).ok()
+}
+
+/// Puts two sets of changes to one file together: `ours` and `theirs` both
+/// started from `base`. `None` when both changed the same lines (or there is
+/// no git on this computer to do the merging). Blocking.
+pub fn merge_texts(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    if ours == theirs || theirs == base {
+        return Some(ours.to_string());
+    }
+    if ours == base {
+        return Some(theirs.to_string());
+    }
+    let scratch = tempfile::tempdir().ok()?;
+    let file = |name: &str, text: &str| {
+        let path = scratch.path().join(name);
+        std::fs::write(&path, text).ok()?;
+        Some(path)
+    };
+    let (ours, base, theirs) = (file("ours", ours)?, file("base", base)?, file("theirs", theirs)?);
+    let merged = util::command::new_std_command("git").args(["merge-file", "-p"]).arg(&ours).arg(&base).arg(&theirs).output().ok()?;
+    // 0 is a clean merge; anything else counts the places that clash, or
+    // says it couldn't be done.
+    if merged.status.code() != Some(0) {
+        return None;
+    }
+    String::from_utf8(merged.stdout).ok()
 }
 
 pub fn content_hash(bytes: &[u8]) -> String {
@@ -235,7 +282,8 @@ pub fn pack_project(root: &Path, keep_here: &dyn Fn(&str) -> bool) -> Result<Pac
         bail!("packing the project failed: {}", String::from_utf8_lossy(&packed.stderr).trim());
     }
     left_out.sort();
-    Ok(Packed { archive: std::fs::read(&archive_file)?, hashes, left_out })
+    std::fs::remove_file(&list_file).ok();
+    Ok(Packed { archive: std::fs::read(&archive_file)?, hashes, left_out, kept: scratch })
 }
 
 /// The files in what the machine handed back, as (path, contents). Blocking.
@@ -1013,9 +1061,30 @@ mod tests {
         let names: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(names, ["README.md", "shop/cart.py"]);
         assert_eq!(files[1].1, b"total = 0\n");
+        // What a file held when it went up can be read back later.
+        assert_eq!(text_when_packed(&packed.archive_file(), "shop/cart.py").as_deref(), Some("total = 0\n"));
+        assert_eq!(text_when_packed(&packed.archive_file(), "shop/missing.py"), None);
         // Nothing to work on is said plainly.
         let empty = tempfile::tempdir().unwrap();
         assert!(pack_project(empty.path(), &|_| false).is_err());
+    }
+
+    #[test]
+    fn changes_here_and_on_the_machine_go_together_unless_they_clash() {
+        let base = "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n";
+        let ours = "a = 10\nb = 2\nc = 3\nd = 4\ne = 5\n";
+        let theirs = "a = 1\nb = 2\nc = 3\nd = 4\ne = 50\n";
+        // One side unchanged: the other's version, with nothing to merge.
+        assert_eq!(merge_texts(base, base, theirs).as_deref(), Some(theirs));
+        assert_eq!(merge_texts(base, ours, base).as_deref(), Some(ours));
+        assert_eq!(merge_texts(base, ours, ours).as_deref(), Some(ours));
+        if util::command::new_std_command("git").arg("--version").output().is_err() {
+            return;
+        }
+        // Different lines: both changes are kept.
+        assert_eq!(merge_texts(base, ours, theirs).as_deref(), Some("a = 10\nb = 2\nc = 3\nd = 4\ne = 50\n"));
+        // The same line changed two ways: nobody's work is overwritten.
+        assert_eq!(merge_texts(base, ours, "a = 99\nb = 2\nc = 3\nd = 4\ne = 5\n"), None);
     }
 
     #[test]
