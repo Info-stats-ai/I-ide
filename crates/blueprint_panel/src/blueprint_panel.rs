@@ -2788,6 +2788,9 @@ enum ConversationEntry {
     Terminal { command: SharedString, failed: bool, markdown: Entity<Markdown> },
     // What one AI run changed, with the way to put it back (see `run_changes`).
     RunChanges { run: u64 },
+    // What a cloud machine recorded of a changed page working: a short
+    // video and screenshots, kept on this computer.
+    CloudDemo { video: Option<std::path::PathBuf>, shots: Vec<std::path::PathBuf> },
     // A line from I-IDE with a tone of its own (see `NoticeTone`).
     Notice { tone: NoticeTone, text: SharedString },
     Incoming(SharedString),
@@ -9684,6 +9687,35 @@ impl BlueprintPanel {
                     );
                     total_cost += outcome.cost_usd.unwrap_or_default();
                     this.update(cx, |panel, cx| panel.set_live_status(live_id, "Bringing the changes in…", cx))?;
+                    // What the machine recorded of the page working is kept
+                    // on this computer and shown above its changes.
+                    let mut outcome = outcome;
+                    let (video, shots) = (outcome.video.take(), std::mem::take(&mut outcome.shots));
+                    if video.is_some() || !shots.is_empty() {
+                        let saved = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let folder = std::env::temp_dir().join("i-cloud-demos").join(format!("{}-{live_id}", epoch_ms()));
+                                std::fs::create_dir_all(&folder).ok()?;
+                                let video = video.and_then(|bytes| {
+                                    let path = folder.join("demo.webm");
+                                    std::fs::write(&path, bytes).ok().map(|()| path)
+                                });
+                                let shots: Vec<std::path::PathBuf> = shots
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter_map(|(number, bytes)| {
+                                        let path = folder.join(format!("shot-{}.png", number + 1));
+                                        std::fs::write(&path, bytes).ok().map(|()| path)
+                                    })
+                                    .collect();
+                                Some((video, shots))
+                            })
+                            .await;
+                        if let Some((video, shots)) = saved {
+                            this.update(cx, |panel, cx| panel.push_conversation(ConversationEntry::CloudDemo { video, shots }, cx))?;
+                        }
+                    }
                     // Off the main thread: it reads files and may merge them.
                     let (steps, answer) = cx
                         .background_executor()
@@ -17544,6 +17576,51 @@ impl BlueprintPanel {
                     ),
                     cx,
                 )
+            }
+            ConversationEntry::CloudDemo { video, shots } => {
+                let colors = cx.theme().colors();
+                v_flex()
+                    .id(id.clone())
+                    .w_full()
+                    .px_2()
+                    .gap_1()
+                    .when_some(video.clone(), |this, video| {
+                        this.child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(Icon::new(IconName::Screen).size(IconSize::XSmall).color(Color::Accent))
+                                .child(Label::new("Recorded on the machine").size(LabelSize::Small).color(Color::Muted))
+                                .child(
+                                    IconButton::new(SharedString::from(format!("blueprint_demo_play_{index}")), IconName::PlayOutlined)
+                                        .icon_size(IconSize::Small)
+                                        .icon_color(Color::Accent)
+                                        .tooltip(Tooltip::text("Play the video"))
+                                        // In the browser: every browser plays this kind
+                                        // of video, which not every video player does.
+                                        .on_click(move |_, _, cx| match url::Url::from_file_path(&video) {
+                                            Ok(address) => cx.open_url(address.as_str()),
+                                            Err(()) => cx.open_with_system(&video),
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(!shots.is_empty(), |this| {
+                        this.child(h_flex().gap_1().flex_wrap().children(shots.iter().enumerate().map(|(number, shot)| {
+                            let open = shot.clone();
+                            div()
+                                .id(SharedString::from(format!("blueprint_demo_shot_{index}_{number}")))
+                                .w(gpui::px(132.))
+                                .h(gpui::px(74.))
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(colors.border)
+                                .cursor_pointer()
+                                .child(gpui::img(shot.clone()).size_full().object_fit(gpui::ObjectFit::Cover))
+                                .on_click(move |_, _, cx| cx.open_with_system(&open))
+                        })))
+                    })
+                    .into_any_element()
             }
             ConversationEntry::RunChanges { run } => {
                 let run = *run;

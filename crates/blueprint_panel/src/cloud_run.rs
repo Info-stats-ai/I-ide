@@ -27,6 +27,10 @@ const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// A project bigger than this (before packing) isn't sent this way.
 const MAX_PROJECT_BYTES: u64 = 300 * 1024 * 1024;
 const MAX_PROJECT_FILES: usize = 30_000;
+/// The most that is brought back of what the machine recorded.
+const MAX_VIDEO_BYTES: usize = 25 * 1024 * 1024;
+const MAX_SHOT_BYTES: usize = 3 * 1024 * 1024;
+const MOST_SHOTS: usize = 6;
 /// What a run may still spend after reaching its cap, only to hand back
 /// the work it has done.
 const HAND_BACK_ALLOWANCE_CENTS: u32 = 40;
@@ -34,7 +38,7 @@ const HAND_BACK_ALLOWANCE_CENTS: u32 = 40;
 const LONGEST_RUN: Duration = Duration::from_secs(4 * 60 * 60);
 /// Bumped whenever the agent's instructions or tools change, so a saved
 /// agent made with older ones is replaced.
-const AGENT_VERSION: u32 = 4;
+const AGENT_VERSION: u32 = 5;
 
 /// The helper the machine runs to unpack the project and to pack what
 /// changed. Plain `sh`, so it runs anywhere.
@@ -94,6 +98,97 @@ check)
 esac
 "#;
 
+/// What the machine runs to show a page of the project working: it opens
+/// the page in the machine's own browser, does the steps, and saves a short
+/// video and screenshots for the person. The machine comes with the browser
+/// and the library this uses.
+const SHOW_HELPER: &str = r#"#!/usr/bin/env python3
+"""I cloud run: show a page working.
+
+    python3 i-show.py URL [steps.json]
+
+Opens URL in this machine's browser, does the steps, and saves a video
+(demo.webm) and screenshots (shot-1.png, ...) for the person. It prints the
+text the page ends up showing, so you can check the result yourself.
+
+steps.json is a list, done in order:
+    {"click": "css selector"}
+    {"fill": "css selector", "text": "what to type"}
+    {"press": "Enter"}
+    {"goto": "http://localhost:8000/other.html"}
+    {"shot": true}                 a screenshot at this point
+Each may carry "wait": milliseconds to wait afterwards (default 500).
+A screenshot is always taken at the end.
+"""
+import json, os, shutil, sys
+
+OUT = "/mnt/session/outputs"
+MOST_SHOTS = 6
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    from playwright.sync_api import sync_playwright
+
+    url = sys.argv[1]
+    steps = json.load(open(sys.argv[2])) if len(sys.argv) > 2 else []
+    os.makedirs(OUT, exist_ok=True)
+    taken = len([name for name in os.listdir(OUT) if name.startswith("shot-")])
+    notes = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        context = browser.new_context(
+            viewport={"width": 1280, "height": 720},
+            record_video_dir="/tmp/i-video",
+            record_video_size={"width": 1280, "height": 720},
+        )
+        page = context.new_page()
+        page.on("pageerror", lambda error: notes.append(f"page error: {error}"))
+        page.goto(url, wait_until="load")
+        page.wait_for_timeout(700)
+
+        def shot():
+            nonlocal taken
+            if taken < MOST_SHOTS:
+                taken += 1
+                page.screenshot(path=f"{OUT}/shot-{taken}.png")
+
+        for step in steps:
+            try:
+                if "click" in step:
+                    page.click(step["click"], timeout=5000)
+                elif "fill" in step:
+                    page.fill(step["fill"], step.get("text", ""), timeout=5000)
+                elif "press" in step:
+                    page.keyboard.press(step["press"])
+                elif "goto" in step:
+                    page.goto(step["goto"], wait_until="load")
+                elif "shot" in step:
+                    shot()
+                    continue
+                else:
+                    notes.append(f"not a step: {step}")
+            except Exception as error:  # say which step, and go on
+                notes.append(f"{step}: {str(error).splitlines()[0]}")
+            page.wait_for_timeout(int(step.get("wait", 500)))
+        shot()
+        text = page.inner_text("body")[:2000]
+        video = page.video
+        context.close()  # the video is written when its page's context closes
+        path = video.path() if video else None
+        browser.close()
+    if path and os.path.exists(path):
+        shutil.move(path, f"{OUT}/demo.webm")
+    print(f"Saved a video and {taken} screenshot(s) for the person.")
+    for note in notes:
+        print(note)
+    print("The page shows:\n" + text)
+
+
+main()
+"#;
+
 const INSTRUCTIONS: &str = "You are working for a person through I, their code editor. A copy of their project \
 was put on this machine so that you can install, build, run and test freely: nothing you do here touches their \
 computer until they look at your changes and keep them.\n\n\
@@ -105,6 +200,14 @@ Run every build, test or other check through the helper, like \
 `sh /mnt/session/uploads/i-cloud.sh check 'python3 -m unittest'`: it runs the command in the project folder \
 and writes down how it ended, and that record is what the person is shown as checked. A check you run any \
 other way does not count.\n\n\
+When your change is something a person would see in a browser (a page of the project), show it working \
+before you finish: serve the page on this machine (for plain files, \
+`python3 -m http.server 8000 -d <folder> >/dev/null 2>&1 &`), then run \
+`python3 /mnt/session/uploads/i-show.py http://localhost:8000/<page> steps.json`. It records a short video \
+and screenshots that the person gets with your changes, and prints what the page shows so you can check it. \
+The steps file is a JSON list done in order: {\"click\": css}, {\"fill\": css, \"text\": ...}, \
+{\"press\": \"Enter\"}, {\"goto\": url}, {\"shot\": true}; each may carry \"wait\" in milliseconds. Keep it \
+under twenty seconds, and say in the summary what the video shows. Skip this for changes nobody can see.\n\n\
 Last, always, even when you could not finish:\n\
 1. Write /mnt/session/outputs/summary.md for the person, short and in plain words, with no title line: what \
 you changed and why; what you ran and whether it passed (name the commands); anything they should look at \
@@ -339,6 +442,8 @@ pub struct SavedIds {
     pub agent: Option<String>,
     #[serde(default)]
     pub helper_file: Option<String>,
+    #[serde(default)]
+    pub show_file: Option<String>,
 }
 
 pub struct RunRequest {
@@ -395,6 +500,10 @@ pub struct Outcome {
     /// The checks the machine's helper recorded: the command, how it ended
     /// (0 is a pass) and how many seconds it took.
     pub checks: Vec<(String, i32, u64)>,
+    /// A short video of the changed page working, recorded on the machine
+    /// (WebM), and screenshots from it (PNG), in order.
+    pub video: Option<Vec<u8>>,
+    pub shots: Vec<Vec<u8>>,
     /// What the run cost at listed prices, when the service said.
     pub cost_usd: Option<f64>,
     /// How long the machine worked.
@@ -553,7 +662,8 @@ fn session_request(ids: &SavedIds, model: &str, project_file: &str, task: &str, 
         "title": format!("I: {title}"),
         "resources": [
             {"type": "file", "file_id": project_file, "mount_path": "/project.tgz"},
-            {"type": "file", "file_id": ids.helper_file, "mount_path": "/i-cloud.sh"}
+            {"type": "file", "file_id": ids.helper_file, "mount_path": "/i-cloud.sh"},
+            {"type": "file", "file_id": ids.show_file, "mount_path": "/i-show.py"}
         ],
         "budget": {"type": "limit", "max_list_cost": {"amount": cap_cents.to_string(), "currency": "USD"}},
         "initial_events": [{"type": "user.message", "content": [{"type": "text", "text": task}]}]
@@ -868,6 +978,9 @@ pub async fn run(
         if ids.helper_file.is_none() {
             ids.helper_file = Some(api.upload("i-cloud.sh", HELPER.as_bytes().to_vec()).await?);
         }
+        if ids.show_file.is_none() {
+            ids.show_file = Some(api.upload("i-show.py", SHOW_HELPER.as_bytes().to_vec()).await?);
+        }
         match api.post("/sessions", session_request(&ids, &request.model, &project_file, &request.task, request.cap_cents)).await {
             Ok(made) => {
                 session = made["id"].as_str().map(str::to_string);
@@ -1017,6 +1130,21 @@ pub async fn run(
     {
         outcome.checks = read_checks(&String::from_utf8_lossy(&bytes));
     }
+    // What the machine recorded of the page working. Big ones stay behind.
+    if let Some(id) = outputs.get("demo.webm")
+        && let Ok(bytes) = api.download(id).await
+        && bytes.len() <= MAX_VIDEO_BYTES
+    {
+        outcome.video = Some(bytes);
+    }
+    for number in 1..=MOST_SHOTS {
+        if let Some(id) = outputs.get(&format!("shot-{number}.png"))
+            && let Ok(bytes) = api.download(id).await
+            && bytes.len() <= MAX_SHOT_BYTES
+        {
+            outcome.shots.push(bytes);
+        }
+    }
     if let Some(id) = outputs.get("changes.tgz") {
         let archive = api.download(id).await.context("couldn't fetch the changes from the cloud machine")?;
         outcome.changed = tokio::task::spawn_blocking(move || unpack_changes(&archive)).await??;
@@ -1030,7 +1158,7 @@ pub async fn run(
     // (The listing names what went up as well: the helper is kept for the
     // next run, and the project's copy goes with the session below.)
     for (name, id) in &outputs {
-        if !matches!(name.as_str(), "i-cloud.sh" | "project.tgz") {
+        if !matches!(name.as_str(), "i-cloud.sh" | "i-show.py" | "project.tgz") {
             api.delete(&format!("/files/{id}")).await;
         }
     }
@@ -1151,12 +1279,20 @@ mod tests {
 
     #[test]
     fn requests_and_money_are_shaped_as_the_service_wants() {
-        let ids = SavedIds { version: AGENT_VERSION, environment: Some("env_1".into()), agent: Some("agent_1".into()), helper_file: Some("file_h".into()) };
+        let ids = SavedIds {
+            version: AGENT_VERSION,
+            environment: Some("env_1".into()),
+            agent: Some("agent_1".into()),
+            helper_file: Some("file_h".into()),
+            show_file: Some("file_s".into()),
+        };
         let session = session_request(&ids, "claude-sonnet-5-5", "file_p", "Add a due date\nto tasks", 150);
         assert_eq!(session["agent"], json!({"type": "agent_with_overrides", "id": "agent_1", "model": "claude-sonnet-5-5"}));
         assert_eq!(session["budget"]["max_list_cost"], json!({"amount": "150", "currency": "USD"}));
         assert_eq!(session["title"], "I: Add a due date");
         assert_eq!(session["resources"][0]["mount_path"], "/project.tgz");
+        assert_eq!(session["resources"][2], json!({"type": "file", "file_id": "file_s", "mount_path": "/i-show.py"}));
+        assert!(SHOW_HELPER.contains("demo.webm") && agent_request("m")["system"].as_str().unwrap().contains("i-show.py"));
         assert_eq!(session["initial_events"][0]["content"][0]["text"], "Add a due date\nto tasks");
         let environment = environment_request();
         assert_eq!(environment["config"]["networking"], json!({"type": "limited", "allow_package_managers": true}));
