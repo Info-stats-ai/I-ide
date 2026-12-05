@@ -1,6 +1,7 @@
 mod breaking_changes;
 mod chunks;
 mod cloud_run;
+mod own_run;
 mod crdt_wire;
 mod file_patch;
 mod mcp_server;
@@ -3222,6 +3223,9 @@ pub struct BlueprintPanel {
     emptied_runs: HashSet<(String, String)>,
     /// The cloud machines this window's own runs are following right now.
     cloud_machines_followed: HashSet<String>,
+    /// A machine of the person's own that cloud tasks run on, as they wrote
+    /// it ("user@host"). `None`: Claude's cloud machine.
+    cloud_machine: Option<String>,
     /// Files a cloud run changed here that wait for the session's lead to
     /// accept the run before they go to the team by themselves: path to run.
     waiting_for_lead: HashMap<String, String>,
@@ -4005,6 +4009,11 @@ impl BlueprintPanel {
                 put_back_run_files: HashSet::default(),
                 emptied_runs: HashSet::default(),
                 cloud_machines_followed: HashSet::default(),
+                cloud_machine: db::kvp::KeyValueStore::global(cx)
+                    .read_kvp(CLOUD_MACHINE_KEY)
+                    .log_err()
+                    .flatten()
+                    .filter(|saved| own_run::Machine::parse(saved).is_some()),
                 waiting_for_lead: HashMap::default(),
                 cloud_trails: HashMap::default(),
                 cloud_cards: HashMap::default(),
@@ -8702,9 +8711,50 @@ impl BlueprintPanel {
     }
 
     fn set_solo_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chat_input_editor.update(cx, |editor, cx| {
-            editor.set_placeholder_text("Give your AI a task for its own machine in the cloud…", window, cx)
-        });
+        let placeholder = self.cloud_placeholder();
+        self.chat_input_editor.update(cx, |editor, cx| editor.set_placeholder_text(&placeholder, window, cx));
+    }
+
+    /// What the empty message box says in Cloud: where the task will run.
+    fn cloud_placeholder(&self) -> String {
+        match &self.cloud_machine {
+            Some(machine) => format!("Give your AI a task for your machine, {machine}…"),
+            None => "Give your AI a task for its own machine in the cloud…".to_string(),
+        }
+    }
+
+    /// "/machine user@host" in the Cloud box: cloud tasks run on that
+    /// machine of the person's own from now on. "/machine" alone: on
+    /// Claude's again.
+    fn set_cloud_machine(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let address = address.trim();
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        if address.is_empty() || address.eq_ignore_ascii_case("cloud") {
+            self.cloud_machine = None;
+            db::write_and_log(cx, move || async move { kvp.delete_kvp(CLOUD_MACHINE_KEY.to_string()).await });
+            self.push_notice(NoticeTone::Setting, "Cloud tasks run on Claude's cloud machine.".into(), cx);
+        } else if let Some(machine) = own_run::Machine::parse(address) {
+            let name = machine.name();
+            self.cloud_machine = Some(name.clone());
+            let saved = name.clone();
+            db::write_and_log(cx, move || async move { kvp.write_kvp(CLOUD_MACHINE_KEY.to_string(), saved).await });
+            self.push_notice(
+                NoticeTone::Info,
+                format!(
+                    "Cloud tasks now run on {name}. This computer has to get in without a password: try \"ssh {name}\" in a terminal once. \
+                     Send /machine to go back to Claude's cloud."
+                )
+                .into(),
+                cx,
+            );
+        } else {
+            self.push_notice(NoticeTone::Problem, "That isn't a machine's address. Write it like /machine user@host".into(), cx);
+        }
+        let cloud_is_showing = !CollabModeSetting::is_multi_user(cx) || (self.send_to_ai && self.chat_mode == ChatMode::Cloud);
+        if cloud_is_showing {
+            self.set_solo_placeholder(window, cx);
+        }
+        cx.notify();
     }
 
     fn set_send_to_ai(&mut self, send_to_ai: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -8723,14 +8773,14 @@ impl BlueprintPanel {
             self.chat_mode = mode;
         }
         let placeholder = match mode {
-            None => "Message the team…",
-            Some(ChatMode::Ask) => "Ask your AI about the code…",
-            Some(ChatMode::Plan) => "What should we plan? Your AI reads the code and asks first…",
-            Some(ChatMode::Agent) => "Tell your AI what to build or change…",
-            Some(ChatMode::Cloud) => "Give your AI a task for its own machine in the cloud…",
+            None => "Message the team…".to_string(),
+            Some(ChatMode::Ask) => "Ask your AI about the code…".to_string(),
+            Some(ChatMode::Plan) => "What should we plan? Your AI reads the code and asks first…".to_string(),
+            Some(ChatMode::Agent) => "Tell your AI what to build or change…".to_string(),
+            Some(ChatMode::Cloud) => self.cloud_placeholder(),
         };
         self.chat_input_editor
-            .update(cx, |editor, cx| editor.set_placeholder_text(placeholder, window, cx));
+            .update(cx, |editor, cx| editor.set_placeholder_text(&placeholder, window, cx));
         cx.notify();
     }
 
@@ -9329,6 +9379,13 @@ impl BlueprintPanel {
     /// Agent mode gets file and shell tools and loops until the model stops
     /// calling them.
     fn ask_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Not a task: where cloud tasks run.
+        if let Some(address) = prompt.trim().strip_prefix("/machine")
+            && (address.is_empty() || address.starts_with(char::is_whitespace))
+        {
+            self.set_cloud_machine(address, window, cx);
+            return;
+        }
         let registry = LanguageModelRegistry::read_global(cx);
         let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
             let message = if copilot_offered() {
@@ -9706,6 +9763,16 @@ impl BlueprintPanel {
                     );
                     let (progress, mut shown) = futures::channel::mpsc::unbounded();
                     let (answer, answers) = futures::channel::mpsc::unbounded();
+                    // On a machine of the person's own when they named one.
+                    let own_machine = this.update(cx, |panel, _| {
+                        panel.cloud_machine.as_deref().and_then(own_run::Machine::parse).map(|machine| machine.for_project(&root))
+                    })?;
+                    let prices = match model.cost_info.as_ref() {
+                        Some(LanguageModelCostInfo::TokenCost { input_token_cost_per_1m, output_token_cost_per_1m }) => {
+                            Some((*input_token_cost_per_1m, *output_token_cost_per_1m))
+                        }
+                        _ => listed_token_prices(model.id.0.as_ref()),
+                    };
                     let request = cloud_run::RunRequest {
                         api_key: api_key.clone(),
                         model: model.id.0.to_string(),
@@ -9715,6 +9782,8 @@ impl BlueprintPanel {
                         cap_cents: CLOUD_RUN_CAP_CENTS,
                         saved,
                         left_behind,
+                        machine: own_machine,
+                        prices,
                     };
                     let mut machine: Option<String> = None;
                     let running = Tokio::spawn_result(cx, cloud_run::run(request, progress, answers));
@@ -25917,6 +25986,9 @@ const CLOUD_TRAILS_KEPT: usize = 6;
 /// How long a phone link works; the server gives its pass the same life.
 const PHONE_LINK_LASTS: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
 
+/// Where the person's own machine for cloud tasks is remembered.
+const CLOUD_MACHINE_KEY: &str = "blueprint_cloud_machine";
+
 /// The most one cloud run may spend, in cents, at Claude's listed prices.
 const CLOUD_RUN_CAP_CENTS: u32 = 100;
 
@@ -26132,9 +26204,13 @@ fn cloud_hand_back(
     } else {
         format!("{} s", outcome.seconds)
     };
+    let machine = match &outcome.on {
+        Some(name) => format!("Your machine ({name})"),
+        None => "Cloud machine".to_string(),
+    };
     answer.push_str(&match outcome.cost_usd {
-        Some(cost) => format!("\n\nCloud machine: {time}, about ${cost:.2}."),
-        None => format!("\n\nCloud machine: {time}."),
+        Some(cost) => format!("\n\n{machine}: {time}, about ${cost:.2}."),
+        None => format!("\n\n{machine}: {time}."),
     });
     (steps, answer)
 }
