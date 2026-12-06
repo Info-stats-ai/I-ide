@@ -3585,6 +3585,10 @@ pub struct BlueprintPanel {
     agent_runs: VecDeque<AgentRunRecord>,
     // Runs whose steps are shown in full in the Team tab.
     expanded_runs: HashSet<String>,
+    // Track's tree: the nodes this person folded or unfolded themselves
+    // (a git branch is "b:<name>", a person "p:<id>"). The rest keep their
+    // usual state: branches open, and people open only in a small team.
+    track_open: HashMap<String, bool>,
     /// Files in Team activity whose list of actions is open (a click on the
     /// arrow at the end of the file's line).
     expanded_files: HashSet<String>,
@@ -4210,6 +4214,7 @@ impl BlueprintPanel {
                 own_agent_steps: VecDeque::new(),
                 agent_runs: VecDeque::new(),
                 expanded_runs: HashSet::new(),
+                track_open: HashMap::default(),
                 expanded_files: HashSet::new(),
                 focused_person: None,
                 ais_together: db::kvp::KeyValueStore::global(cx)
@@ -20899,6 +20904,12 @@ impl BlueprintPanel {
         self.focused_person.as_deref().map_or(true, |person| self.same_person(person, user_id))
     }
 
+    /// Folds or unfolds one node of Track's tree.
+    fn toggle_track_node(&mut self, key: String, open_now: bool, cx: &mut Context<Self>) {
+        self.track_open.insert(key, !open_now);
+        cx.notify();
+    }
+
     /// A click on a person shows only their branch; a second click, or a
     /// click on the main line, shows everyone again.
     fn toggle_person_focus(&mut self, user_id: &str, cx: &mut Context<Self>) {
@@ -21256,8 +21267,6 @@ impl BlueprintPanel {
             .relative()
             .h(gpui::px(24.))
             .gap_2()
-            // Main's line sets off from its dot.
-            .child(div().absolute().left(gpui::px(5.)).top(gpui::px(18.)).bottom_0().w(gpui::px(2.)).bg(main_color))
             .child(head_dot(main_color, true))
             .child(Label::new("Main"))
             .when(!main_branch.is_empty() && !main_branch.eq_ignore_ascii_case("main"), |this| {
@@ -21368,42 +21377,6 @@ impl BlueprintPanel {
                 .into_any_element()
         };
 
-        // One stop on a branch's line.
-        let stop = |row: AnyElement, dot: gpui::Hsla| {
-            div()
-                .relative()
-                .child(div().absolute().left(gpui::px(-20.5)).top(gpui::px(8.)).size(gpui::px(7.)).rounded_full().bg(dot))
-                .child(row)
-                .into_any_element()
-        };
-        // A branch off main: a straight line of its own, joined to main's.
-        let branch = |color: gpui::Hsla, last: bool, head: AnyElement, rows: Vec<AnyElement>| {
-            v_flex()
-                .relative()
-                .pt_3()
-                // Main's line runs on past this branch, and ends at the last.
-                .child(
-                    div()
-                        .absolute()
-                        .left(gpui::px(-26.))
-                        .top_0()
-                        .w(gpui::px(2.))
-                        .map(|this| if last { this.h(gpui::px(25.)) } else { this.bottom_0() })
-                        .bg(main_color),
-                )
-                .child(div().absolute().left(gpui::px(-24.)).top(gpui::px(23.)).w(gpui::px(24.)).h(gpui::px(2.)).bg(color))
-                .child(head)
-                .child(
-                    v_flex()
-                        .ml(gpui::px(5.))
-                        .pl_4()
-                        .pt_1()
-                        .border_l_2()
-                        .border_color(color)
-                        .children(rows.into_iter().map(|row| stop(row, color))),
-                )
-                .into_any_element()
-        };
         // A branch against main: what it has that main doesn't, and what
         // main has that it doesn't.
         let compare = |key: String, ahead: u32, behind: u32, commits: Option<(u32, u32)>| {
@@ -21462,8 +21435,37 @@ impl BlueprintPanel {
                 away.push(assignee.clone());
             }
         }
-        let branch_count = people.len() + away.len() + usize::from(!unassigned.is_empty());
-        let mut branches: Vec<AnyElement> = Vec::new();
+        // The tree: Main at the root; under it the people on main and each
+        // git branch that has left it; under a branch, the people on it.
+        // Every node folds, and a folded one says in a line what it holds,
+        // so ten people read as a short list rather than one long line.
+        let guide = colors.border_variant;
+        let hover = colors.ghost_element_hover;
+        let small_team = people.len() + away.len() <= 4;
+        let is_open = |key: &str, usual: bool| self.track_open.get(key).copied().unwrap_or(usual);
+        let chevron = |open: bool| {
+            Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(IconSize::XSmall).color(Color::Muted)
+        };
+        let node = |key: String, open: bool, head: Div, rows: Vec<AnyElement>| {
+            let toggle_key = key.clone();
+            v_flex()
+                .child(
+                    head.id(SharedString::from(format!("blueprint_track_node_{key}")))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .tooltip(Tooltip::text(if open { "Fold" } else { "Unfold" }))
+                        .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_track_node(toggle_key.clone(), open, cx))),
+                )
+                .when(open && !rows.is_empty(), |this| {
+                    this.child(v_flex().ml(gpui::px(5.)).pl(gpui::px(14.)).border_l_1().border_color(guide).children(rows))
+                })
+                .into_any_element()
+        };
+        let counted = |count: usize, one: &str, many: &str| if count == 1 { format!("1 {one}") } else { format!("{count} {many}") };
+        let mut on_main: Vec<AnyElement> = Vec::new();
+        // Each branch off main, in the order met: its people, and how much
+        // they changed between them.
+        let mut off_main: Vec<(String, Vec<AnyElement>, usize, usize)> = Vec::new();
         for (index, person) in people.iter().cloned().chain(away.iter().cloned()).enumerate() {
             let here = index < people.len();
             let own = self.is_own_sender(&person);
@@ -21483,6 +21485,7 @@ impl BlueprintPanel {
                 .iter()
                 .filter(|task| task.assignee.as_deref().is_some_and(|assignee| self.same_person(assignee, &person)))
                 .collect();
+            let task_count = tasks.len();
             if tasks.is_empty() {
                 rows.push(Self::board_row(IconName::Circle, Color::Muted, "No task", true).into_any_element());
             }
@@ -21512,6 +21515,7 @@ impl BlueprintPanel {
                         .into_any_element(),
                 );
             }
+            let before_changes = rows.len();
             // Their files: what they put into main, and whether it's in
             // this person's copy yet. For this person: what isn't sent.
             let mut paths: Vec<&String> = Vec::new();
@@ -21580,36 +21584,76 @@ impl BlueprintPanel {
             let compared = if own { Some(self.own_track()) } else { self.peer_track.get(&person).copied() };
             let commits = if own { self.my_commits } else { self.peer_commits.get(&person).copied() };
             let compare_key = format!("blueprint_track_compare_{person}");
-            let focus_id = person.clone();
+            let change_count = rows.len() - before_changes;
+            let key = format!("p:{person}");
+            let open = is_open(&key, own || small_team);
+            let mut summary: Vec<String> = Vec::new();
+            if task_count > 0 {
+                summary.push(counted(task_count, "task", "tasks"));
+            }
+            if change_count > 0 {
+                summary.push(counted(change_count, "change", "changes"));
+            }
             let head = h_flex()
-                .id(SharedString::from(format!("blueprint_board_person_{person}")))
                 .h(gpui::px(24.))
-                .gap_2()
-                .cursor_pointer()
-                .tooltip(Tooltip::text("Show only this person"))
-                .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_person_focus(&focus_id, cx)))
+                .gap_1p5()
+                .rounded_sm()
+                .child(chevron(open))
                 .child(head_dot(color, here))
                 .child(Label::new(name).color(if here { Color::Default } else { Color::Muted }))
                 .when(!here, |this| this.child(Label::new("away").size(LabelSize::Small).color(Color::Muted)))
-                // Their own git branch, when it isn't main's.
-                .when(here && !git_branch.is_empty() && git_branch != main_branch, |this| {
-                    this.child(Label::new(git_branch.clone()).size(LabelSize::Small).color(Color::Muted))
-                })
                 .when_some(compared.filter(|_| here), |this, (ahead, behind)| this.child(compare(compare_key.clone(), ahead, behind, commits)))
                 .when(self.ai_is_working(&person), |this| this.child(Icon::new(IconName::Sparkle).size(IconSize::XSmall).color(Color::Accent)))
                 .when(self.leads(&person), |this| this.child(Icon::new(IconName::Star).size(IconSize::XSmall).color(Color::Warning)))
-                .into_any_element();
-            branches.push(branch(color, index + 1 == branch_count, head, rows));
+                // Folded, it says what is inside.
+                .when(!open && !summary.is_empty(), |this| {
+                    this.child(Label::new(summary.join(" · ")).size(LabelSize::Small).color(Color::Muted).truncate())
+                });
+            let person_node = node(key, open, head, rows);
+            if here && on_own_branch {
+                match off_main.iter_mut().find(|(branch, ..)| *branch == git_branch) {
+                    Some((_, nodes, people, changes)) => {
+                        nodes.push(person_node);
+                        *people += 1;
+                        *changes += change_count;
+                    }
+                    None => off_main.push((git_branch.clone(), vec![person_node], 1, change_count)),
+                }
+            } else {
+                on_main.push(person_node);
+            }
         }
-        if !unassigned.is_empty() {
+        let mut tree = on_main;
+        for (branch, nodes, people, changes) in off_main {
+            let key = format!("b:{branch}");
+            let open = is_open(&key, true);
             let head = h_flex()
                 .h(gpui::px(24.))
-                .gap_2()
+                .gap_1p5()
+                .rounded_sm()
+                .child(chevron(open))
+                .child(Icon::new(IconName::GitBranch).size(IconSize::Small).color(Color::Accent))
+                .child(Label::new(branch))
+                .child(Label::new(counted(people, "person", "people")).size(LabelSize::Small).color(Color::Muted))
+                .when(!open && changes > 0, |this| {
+                    this.child(Label::new(counted(changes, "change", "changes")).size(LabelSize::Small).color(Color::Muted))
+                });
+            tree.push(node(key, open, head, nodes));
+        }
+        if !unassigned.is_empty() {
+            let key = "unassigned".to_string();
+            let open = is_open(&key, true);
+            let count = unassigned.len();
+            let head = h_flex()
+                .h(gpui::px(24.))
+                .gap_1p5()
+                .rounded_sm()
+                .child(chevron(open))
                 .child(head_dot(colors.border, false))
                 .child(Label::new("Unassigned").color(Color::Muted))
-                .into_any_element();
+                .when(!open, |this| this.child(Label::new(counted(count, "task", "tasks")).size(LabelSize::Small).color(Color::Muted)));
             let rows = unassigned.into_iter().map(|task| task_row(task, may_lead)).collect();
-            branches.push(branch(colors.border, true, head, rows));
+            tree.push(node(key, open, head, rows));
         }
         v_flex()
             .id("blueprint_track")
@@ -21617,7 +21661,8 @@ impl BlueprintPanel {
             .overflow_y_scroll()
             .p_4()
             .child(main)
-            .child(v_flex().ml(gpui::px(5.)).pl(gpui::px(26.)).max_w(gpui::px(760.)).children(branches))
+            // Main's line runs down beside everything that hangs off it.
+            .child(v_flex().ml(gpui::px(5.)).pl(gpui::px(14.)).border_l_2().border_color(main_color).max_w(gpui::px(760.)).children(tree))
             .into_any_element()
     }
 
