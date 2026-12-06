@@ -56,7 +56,22 @@ pub fn title_and_body(said: &str, files: &[String]) -> (String, String) {
     let plain = |line: &str| line.trim().trim_start_matches(['#', '*', '-', '>', ' ']).replace(['`', '*'], "").trim().to_string();
     let first = said.lines().map(plain).find(|line| !line.is_empty());
     let title = match first {
-        Some(line) => line.chars().take(72).collect::<String>().trim_end_matches(['.', ':']).to_string(),
+        // Its first sentence, and no more than a title's length of it,
+        // ending on a whole word.
+        Some(line) => {
+            let sentence = line.split_inclusive(". ").next().unwrap_or(&line).trim();
+            let mut title = String::new();
+            for word in sentence.split_whitespace() {
+                if !title.is_empty() && title.chars().count() + 1 + word.chars().count() > 72 {
+                    break;
+                }
+                if !title.is_empty() {
+                    title.push(' ');
+                }
+                title.push_str(word);
+            }
+            title.chars().take(72).collect::<String>().trim_end_matches(['.', ':', ',']).to_string()
+        }
         None => match files {
             [] => "Changes from I".to_string(),
             [only] => format!("Change {}", only.rsplit('/').next().unwrap_or(only)),
@@ -182,6 +197,11 @@ mod tests {
         assert_eq!(title, "Fixed the cart total");
         assert!(body.starts_with("## Fixed the cart total.") && body.ends_with("Files:\n- shop/cart.py\n- tests/test_cart.py\n"));
         assert_eq!(title_and_body("", &files).0, "Change cart.py and 1 more");
+        // One sentence, cut on a whole word when it runs long.
+        let long = "`express_fee` is now at the end of `shop/shipping.py`. It returns 9 when `weight_kg` is 5 or less.";
+        assert_eq!(title_and_body(long, &files).0, "express_fee is now at the end of shop/shipping.py");
+        let longer = "Added a function that works out the express delivery fee from the weight of the order in kilograms and nothing else";
+        assert_eq!(title_and_body(longer, &files).0, "Added a function that works out the express delivery fee from the weight");
     }
 
     #[test]

@@ -1011,6 +1011,9 @@ struct RunChanges {
     undone: bool,
     /// Its line is in the chat: offered once, when the run ends or is stopped.
     offered: bool,
+    /// What the AI said when it finished: a pull request for these files
+    /// takes its title and description from it.
+    said: String,
 }
 
 /// How many runs' changes are kept for undoing.
@@ -10575,6 +10578,11 @@ impl BlueprintPanel {
                 if reports_activity && panel.ai_replies_pending == 0 {
                     panel.report_agent_activity(None, None, cx);
                 }
+                if let Ok((_, _, _, answer, _)) = &outcome
+                    && let Some(changes) = panel.run_changes.iter_mut().find(|changes| changes.id == live_id)
+                {
+                    changes.said = answer.to_string();
+                }
                 if let Some(ask_id) = outside_ask.as_deref() {
                     if panel.outside_run_ask.as_deref() == Some(ask_id) {
                         panel.outside_run_ask = None;
@@ -10728,8 +10736,7 @@ impl BlueprintPanel {
             .map(|file| file.path.clone())
             .filter(|path| !is_sensitive_path(path) && !path_is_private(path, &self.private_paths))
             .collect();
-        let said = self.live_replies.get(&run).map(|reply| reply.text.to_string()).unwrap_or_default();
-        let (title, body) = pull_request::title_and_body(&redact_secrets(&said), &files);
+        let (title, body) = pull_request::title_and_body(&redact_secrets(&changes.said), &files);
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| format!("{:04x}", since.as_secs() & 0xffff))
@@ -10783,7 +10790,7 @@ impl BlueprintPanel {
                 if self.run_changes.len() >= RUN_CHANGES_KEPT {
                     self.run_changes.remove(0);
                 }
-                self.run_changes.push(RunChanges { id: run, files: Vec::new(), undone: false, offered: false });
+                self.run_changes.push(RunChanges { id: run, files: Vec::new(), undone: false, offered: false, said: String::new() });
                 self.run_changes.len() - 1
             }
         };
@@ -18085,7 +18092,7 @@ impl BlueprintPanel {
                         Label::new(if undone {
                             format!("{files} put back")
                         } else if asking {
-                            format!("Send {files} to origin as a new branch and open a pull request?")
+                            format!("Pull request with {files}?")
                         } else {
                             format!("Your AI changed {files}")
                         })
