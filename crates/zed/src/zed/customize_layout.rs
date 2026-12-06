@@ -1,11 +1,13 @@
 //! A small menu that gathers the layout controls in one place: which areas
-//! show, where the bottom panel sits, and the full screen and focus modes.
+//! show, where the bottom panel and the terminal sit, and the full screen
+//! and focus modes.
 
 use gpui::{
     Action, App, DismissEvent, EventEmitter, FocusHandle, Focusable, WeakEntity, Window,
     prelude::*,
 };
-use settings::{BottomDockLayout, Settings as _, update_settings_file};
+use settings::{BottomDockLayout, Settings as _, TerminalDockPosition, update_settings_file};
+use terminal::terminal_settings::TerminalSettings;
 use ui::{
     Color, Context, Icon, IconName, IconSize, KeyBinding, Label, LabelSize, ListItem,
     ListItemSpacing, ListSubHeader, prelude::*, v_flex,
@@ -24,6 +26,7 @@ enum Choice {
     BottomDock,
     StatusBar,
     Align(BottomDockLayout),
+    Terminal(TerminalDockPosition),
     FullScreen,
     ZoomPane,
     Centered,
@@ -49,6 +52,13 @@ const GROUPS: &[(&str, &[Choice])] = &[
         ],
     ),
     (
+        "Terminal",
+        &[
+            Choice::Terminal(TerminalDockPosition::Bottom),
+            Choice::Terminal(TerminalDockPosition::Right),
+        ],
+    ),
+    (
         "Modes",
         &[Choice::FullScreen, Choice::ZoomPane, Choice::Centered],
     ),
@@ -69,6 +79,10 @@ impl Choice {
             Choice::Align(BottomDockLayout::RightAligned) => "Right",
             Choice::Align(BottomDockLayout::Contained) => "Center",
             Choice::Align(BottomDockLayout::Full) => "Full width",
+            Choice::Terminal(TerminalDockPosition::Bottom) => "Under the code",
+            Choice::Terminal(TerminalDockPosition::Right) => "Right of the code",
+            // Not offered: the left side is the files and the team's activity.
+            Choice::Terminal(TerminalDockPosition::Left) => "Left of the code",
             Choice::FullScreen => "Full screen",
             Choice::ZoomPane => "Zoom the current pane",
             Choice::Centered => "Centered layout",
@@ -84,7 +98,7 @@ impl Choice {
             // Shown for its shortcut; the pane itself does the zooming.
             Choice::ZoomPane => Box::new(ToggleZoom),
             Choice::Centered => Box::new(ToggleCenteredLayout),
-            Choice::StatusBar | Choice::Align(_) => {
+            Choice::StatusBar | Choice::Align(_) | Choice::Terminal(_) => {
                 return None;
             }
         })
@@ -137,6 +151,8 @@ impl CustomizeLayout {
             Choice::BottomDock => workspace.bottom_dock().read(cx).is_open(),
             Choice::StatusBar => StatusBarSettings::get_global(cx).show,
             Choice::Align(layout) => WorkspaceSettings::get_global(cx).bottom_dock_layout == layout,
+            Choice::Terminal(TerminalDockPosition::Right) => TerminalSettings::get_global(cx).dock == TerminalDockPosition::Right,
+            Choice::Terminal(_) => TerminalSettings::get_global(cx).dock != TerminalDockPosition::Right,
             Choice::FullScreen => window.is_fullscreen() || window.is_simple_fullscreen(),
             Choice::ZoomPane => workspace.active_pane().read(cx).is_zoomed(),
             Choice::Centered => workspace.centered_layout,
@@ -158,6 +174,13 @@ impl CustomizeLayout {
             Choice::Align(layout) => {
                 workspace.update(cx, |workspace, cx| {
                     workspace.set_bottom_dock_layout(layout, window, cx)
+                });
+            }
+            Choice::Terminal(side) => {
+                // The terminal moves there with what is running in it.
+                let fs = workspace.read(cx).project().read(cx).fs().clone();
+                update_settings_file(fs, cx, move |content, _| {
+                    content.terminal.get_or_insert_default().dock = Some(side);
                 });
             }
             Choice::ZoomPane => {

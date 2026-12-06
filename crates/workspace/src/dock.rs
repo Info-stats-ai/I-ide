@@ -969,10 +969,12 @@ impl Dock {
                     }
                     std::cmp::Ordering::Equal => {
                         // The stacked panel, if any, takes over the dock.
+                        // Its index was already moved up above when it sat
+                        // after the one leaving; moving it again here showed
+                        // a third panel in its place.
                         match self.stacked_panel_index.take() {
                             Some(stacked) => {
-                                self.active_panel_index =
-                                    Some(if stacked > panel_ix { stacked - 1 } else { stacked });
+                                self.active_panel_index = Some(stacked);
                             }
                             None => {
                                 self.active_panel_index = None;

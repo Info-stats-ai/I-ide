@@ -1741,15 +1741,24 @@ impl Panel for TerminalPanel {
         self.active_pane.focus_handle(cx)
     }
 
-    fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
-        // The side bars hold the file tree, your agent and I-mode, and a side
-        // bar shows one panel at a time, so a terminal there would hide one of
-        // them. Older "left"/"right" settings fall back to the bottom.
-        DockPosition::Bottom
+    fn position(&self, _window: &Window, cx: &App) -> DockPosition {
+        // Under the code, or on its right as a column of its own between
+        // the code and the chat (`wants_own_column`); never a tab among the
+        // code. The left side already shows two panels, the files and the
+        // team's activity, and a third would push one out of view, so an
+        // older "left" setting falls back to under the code.
+        match TerminalSettings::get_global(cx).dock {
+            TerminalDockPosition::Right => DockPosition::Right,
+            TerminalDockPosition::Bottom | TerminalDockPosition::Left => DockPosition::Bottom,
+        }
     }
 
     fn position_is_valid(&self, position: DockPosition) -> bool {
-        position == DockPosition::Bottom
+        position != DockPosition::Left
+    }
+
+    fn wants_own_column(&self) -> bool {
+        true
     }
 
     fn starts_open(&self, _: &Window, cx: &App) -> bool {
@@ -1762,11 +1771,13 @@ impl Panel for TerminalPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if position != DockPosition::Bottom {
-            return;
-        }
+        let dock = match position {
+            DockPosition::Left => return,
+            DockPosition::Bottom => TerminalDockPosition::Bottom,
+            DockPosition::Right => TerminalDockPosition::Right,
+        };
         settings::update_settings_file(self.fs.clone(), cx, move |settings, _| {
-            settings.terminal.get_or_insert_default().dock = Some(TerminalDockPosition::Bottom);
+            settings.terminal.get_or_insert_default().dock = Some(dock);
         });
     }
 

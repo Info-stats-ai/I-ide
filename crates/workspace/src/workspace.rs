@@ -16919,6 +16919,42 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_a_panel_leaving_the_dock_leaves_the_other_one_showing(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            // The terminal moved to the right of the code sits next to the
+            // chat there; a third panel of that side isn't showing.
+            let terminal = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            let outline = cx.new(|cx| TestPanel::new(DockPosition::Right, 101, cx));
+            let chat = cx.new(|cx| TestPanel::new(DockPosition::Right, 102, cx));
+            workspace.add_panel(terminal.clone(), window, cx);
+            workspace.add_panel(outline.clone(), window, cx);
+            workspace.add_panel(chat.clone(), window, cx);
+            let dock = workspace.right_dock().clone();
+            dock.update(cx, |dock, cx| {
+                dock.activate_panel(2, window, cx);
+                dock.set_open(true, window, cx);
+                dock.activate_panel(0, window, cx);
+            });
+            assert!(dock.read(cx).is_panel_visible(terminal.panel_id()));
+            assert!(dock.read(cx).is_panel_visible(chat.panel_id()));
+
+            // The terminal goes back under the code: the chat stays. The
+            // panel between the two used to show in its place.
+            dock.update(cx, |dock, cx| assert!(dock.remove_panel(&terminal, window, cx)));
+            assert!(dock.read(cx).is_open());
+            assert!(dock.read(cx).is_panel_visible(chat.panel_id()));
+            assert!(!dock.read(cx).is_panel_visible(outline.panel_id()));
+        });
+    }
+
+    #[gpui::test]
     async fn test_agent_panel_sits_beside_another_panel(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());

@@ -2049,6 +2049,10 @@ enum BlueprintMessage {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
+        // For "needs_ok": the step that waits for a yes, answered from the
+        // phone with `remote_ok`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     PinDecision {
         text: String,
@@ -2410,6 +2414,9 @@ enum ServerNotice {
     },
     CatchUpFiles {
         files: Vec<CatchUpFile>,
+        // Asked for, and not among the team's files.
+        #[serde(default)]
+        missing: Vec<String>,
     },
     TaskPlanning {
         active: bool,
@@ -2586,6 +2593,12 @@ enum ServerNotice {
     // The owner ended the session for everyone.
     SessionEnded {
         user_id: String,
+    },
+    // This person's yes or no, from their phone, to a step their AI here
+    // is waiting on.
+    RemoteOk {
+        id: String,
+        allow: bool,
     },
     // A task this person sent from their phone, Slack or Jira, for their
     // AI here.
@@ -3262,6 +3275,9 @@ pub struct BlueprintPanel {
     phone_tasks_until: Option<std::time::Instant>,
     /// The name of a task from outside whose run is about to start.
     outside_ask: Option<String>,
+    /// The name of the task from outside that is running now: what its AI
+    /// needs a yes for is asked where the task came from, too.
+    outside_run_ask: Option<String>,
     /// The chat lines only this machine has (this person's AI's answers),
     /// kept across a switch to Solo: back in the same session, they go back
     /// among the team's messages.
@@ -3429,6 +3445,9 @@ pub struct BlueprintPanel {
     // didn't check out is asked for once more, whole.
     catch_up_asked: HashMap<String, Option<String>>,
     catch_up_retried: HashSet<String>,
+    // Files this person clicked that aren't in their copy: asked for from
+    // the team, each opens when it lands.
+    open_on_arrival: HashSet<String>,
     // Why each file was last sent, for sending it again if the server asks.
     patch_origins: HashMap<String, Option<String>>,
     // Saves the server hasn't confirmed yet: what each started from (the
@@ -3622,6 +3641,9 @@ pub struct BlueprintPanel {
     sandbox_default_told: bool,
     /// The server passes documents and pictures on whole.
     server_takes_whole_files: bool,
+    /// Whether the server can comment on pull requests (its GitHub App is
+    /// set up): the session menu offers GitHub only then.
+    server_has_github: bool,
     // Whether it also takes ones too big for one message, in parts.
     server_takes_file_parts: bool,
     // A teammate's document or picture arriving in parts, by path and version.
@@ -4027,6 +4049,7 @@ impl BlueprintPanel {
                 session_left_for_solo: None,
                 phone_tasks_until: None,
                 outside_ask: None,
+                outside_run_ask: None,
                 lines_kept_for_solo: None,
                 activity_opened_for: None,
                 held_back: HashSet::new(),
@@ -4082,6 +4105,7 @@ impl BlueprintPanel {
                 server_catches_up: false,
                 server_compresses: false,
                 catch_up_asked: HashMap::default(),
+                open_on_arrival: HashSet::default(),
                 remembered_versions: None,
                 saved_while_offline: HashSet::default(),
                 catch_up_skip: HashSet::default(),
@@ -4148,6 +4172,7 @@ impl BlueprintPanel {
                 server_has_safeguards: false,
                 server_confirms_claims: false,
                 server_takes_whole_files: false,
+                server_has_github: false,
                 server_takes_file_parts: false,
                 incoming_file_parts: HashMap::default(),
                 outgoing_file_parts: VecDeque::new(),
@@ -7649,6 +7674,7 @@ impl BlueprintPanel {
             self.remembered_versions = Some((session_id.to_string(), std::mem::take(&mut self.team_versions)));
         }
         self.outgoing = None;
+        self.open_on_arrival.clear();
         self.incoming_file_parts.clear();
         self.outgoing_file_parts.clear();
         self.outgoing_file_parts_task = None;
@@ -8194,8 +8220,9 @@ impl BlueprintPanel {
     /// client-side before now. In a leader-led session (`has_leader`), only
     /// the leader can do this — everyone else gets turned away before
     /// touching disk. In a flat session, any connected member can.
-    /// `files(false, _)` already skips `.gitignore`d entries, so a
-    /// `target/` or `node_modules/` directory can't flood the session.
+    /// `files(false, _)` skips `.gitignore`d entries, and what installs and
+    /// builds leave behind is left out whether it is ignored or not, so a
+    /// `node_modules/` directory can't flood the session.
     /// Files already in `tracked_files` are skipped: they're kept current by
     /// normal auto-sync already, and re-sending their disk copy here would
     /// race the live CRDT buffer.
@@ -8232,6 +8259,9 @@ impl BlueprintPanel {
                 .files(false, 0)
                 .map(|entry| entry.path.as_unix_str().to_string())
                 .filter(|path| scope.is_empty() || path.starts_with(&scope))
+                // A project with no ignore list still doesn't send what its
+                // installs and builds left behind.
+                .filter(|path| !build_leftover(path))
                 .collect();
             let fs = workspace.app_state().fs.clone();
             Some((fs, root, paths))
@@ -8312,7 +8342,7 @@ impl BlueprintPanel {
     /// the session id to someone directly.
     /// Makes a link that opens this session on the person's phone: there
     /// they follow the team's work, talk to the team, and can hand their AI
-    /// here a task (Ask, Plan or Cloud). The link goes to the clipboard.
+    /// here a task (Ask, Plan, Agent or Cloud). The link goes to the clipboard.
     fn open_on_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (AuthState::LoggedIn { token, .. }, Some(session_id)) =
             (self.auth.clone(), self.current_session_id.clone().map(|id| id.to_string()))
@@ -8329,12 +8359,18 @@ impl BlueprintPanel {
             this.update(cx, |panel, cx| match result {
                 Ok(link) => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("{}{}", blueprint_http_base_url(), link.path)));
+                    let already = panel.phone_tasks_until.is_some_and(|until| std::time::Instant::now() < until);
                     panel.phone_tasks_until = Some(std::time::Instant::now() + PHONE_LINK_LASTS);
-                    panel.push_notice(
-                        NoticeTone::Info,
-                        "Link copied. Open it on your phone: for 12 hours it follows this session and can give your AI here a task (Ask, Plan or Cloud). Keep it to yourself.".into(),
-                        cx,
-                    );
+                    if already {
+                        // Said once: the chat doesn't fill with the same line.
+                        panel.show_toast(NoticeTone::Info, "Link copied again. It works for 12 hours from now.".into(), cx);
+                    } else {
+                        panel.push_notice(
+                            NoticeTone::Info,
+                            "Link copied. Open it on your phone: for 12 hours it follows this session and can give your AI here a task (Ask, Plan, Agent or Cloud). Keep it to yourself.".into(),
+                            cx,
+                        );
+                    }
                 }
                 Err(error) => panel.push_system_message(format!("Couldn't make a phone link: {error}").into(), cx),
             })
@@ -8363,6 +8399,9 @@ impl BlueprintPanel {
         let mode = match mode {
             "ask" => ChatMode::Ask,
             "plan" => ChatMode::Plan,
+            // Agent works on this computer: each command that needs a yes
+            // is asked here and where the task came from.
+            "agent" => ChatMode::Agent,
             "cloud" => ChatMode::Cloud,
             _ => return,
         };
@@ -8417,7 +8456,7 @@ impl BlueprintPanel {
             .take(20)
             .collect();
         self.send_wire_message(
-            BlueprintMessage::RemoteAskUpdate { ask_id: ask_id.to_string(), state: state.to_string(), text, files },
+            BlueprintMessage::RemoteAskUpdate { ask_id: ask_id.to_string(), state: state.to_string(), text, files, id: None },
             cx,
         );
     }
@@ -9095,6 +9134,27 @@ impl BlueprintPanel {
         let id = self.next_command_approval_id;
         self.next_command_approval_id += 1;
         self.pending_command_approvals.insert(id, sender);
+        // A task from this person's phone: the question goes there as well,
+        // and a yes from either place carries it out.
+        if let Some(ask_id) = self.outside_run_ask.clone() {
+            let what = match &ask {
+                ApprovalAsk::Command(command) => format!("Run: {command}"),
+                ApprovalAsk::Site(site) if site.as_ref() == BROWSE_SITE => "Browse the web".to_string(),
+                ApprovalAsk::Site(site) => format!("Open {site}"),
+                ApprovalAsk::TeammateFile(path, owner) => format!("Change {path}, which {owner} is working on"),
+            };
+            let what = redact_secrets(&truncate_for_prompt(&what, 600));
+            self.send_wire_message(
+                BlueprintMessage::RemoteAskUpdate {
+                    ask_id,
+                    state: "needs_ok".to_string(),
+                    text: Some(what),
+                    files: Vec::new(),
+                    id: Some(id.to_string()),
+                },
+                cx,
+            );
+        }
         self.push_conversation(ConversationEntry::CommandApproval { id, ask, decision: None }, cx);
         if self.away_from.is_some() {
             let chat = self.chat_title(&self.active_chat);
@@ -9498,6 +9558,7 @@ impl BlueprintPanel {
         let outside_ask = self.outside_ask.take();
         if let Some(ask_id) = outside_ask.as_deref() {
             self.send_outside_update(ask_id, "started", None, Vec::new(), None, cx);
+            self.outside_run_ask = Some(ask_id.to_string());
         }
         let attachments: Vec<PendingAttachment> = std::mem::take(&mut self.pending_attachments);
         let agent_tools = if matches!(mode, ChatMode::Plan | ChatMode::Ask) {
@@ -10477,6 +10538,9 @@ impl BlueprintPanel {
                     panel.report_agent_activity(None, None, cx);
                 }
                 if let Some(ask_id) = outside_ask.as_deref() {
+                    if panel.outside_run_ask.as_deref() == Some(ask_id) {
+                        panel.outside_run_ask = None;
+                    }
                     match &outcome {
                         Ok((_, _, written, answer, _)) => {
                             panel.send_outside_update(ask_id, "done", Some(answer.as_str()), written.clone(), run_id.as_deref(), cx)
@@ -11690,7 +11754,7 @@ impl BlueprintPanel {
         let mut candidates = Vec::new();
         let skip = std::mem::take(&mut self.catch_up_skip);
         for entry in entries {
-            if is_sensitive_path(&entry.path) || skip.contains(&entry.path) {
+            if is_sensitive_path(&entry.path) || build_leftover(&entry.path) || skip.contains(&entry.path) {
                 continue;
             }
             let Ok((abs_path, _)) = resolve_project_path(&root, &entry.path) else {
@@ -11776,7 +11840,7 @@ impl BlueprintPanel {
         };
         let mut targets = Vec::new();
         for file in files {
-            if is_sensitive_path(&file.path) {
+            if is_sensitive_path(&file.path) || build_leftover(&file.path) {
                 continue;
             }
             let Ok((abs_path, _)) = resolve_project_path(&root, &file.path) else {
@@ -11820,6 +11884,13 @@ impl BlueprintPanel {
                 }
             }
             this.update(cx, |panel, cx| {
+                // A file this person clicked while it wasn't in their copy:
+                // it's here now, so it opens, and needs no line saying so.
+                let clicked: Vec<String> = received.iter().filter(|path| panel.open_on_arrival.remove(*path)).cloned().collect();
+                received.retain(|path| !clicked.contains(path));
+                for path in clicked {
+                    panel.open_arrived_file(&path, cx);
+                }
                 let mut lines = Vec::new();
                 if !received.is_empty() {
                     lines.push(format!(
@@ -16650,6 +16721,7 @@ impl BlueprintPanel {
                     self.server_has_safeguards = features.iter().any(|feature| feature == "context_safeguards");
                     self.server_confirms_claims = features.iter().any(|feature| feature == "claim_requests");
                     self.server_takes_whole_files = features.iter().any(|feature| feature == "file_blob");
+                    self.server_has_github = features.iter().any(|feature| feature == "github_app");
                     self.server_takes_file_parts = features.iter().any(|feature| feature == "file_blob_parts");
                     if self.server_confirms_claims {
                         self.start_confirming_claims(cx);
@@ -16869,7 +16941,10 @@ impl BlueprintPanel {
                         self.ask_for_differing_files(files, cx);
                     }
                 }
-                ServerNotice::CatchUpFiles { files } => {
+                ServerNotice::CatchUpFiles { files, missing } => {
+                    for path in missing {
+                        self.say_file_was_removed(&path, cx);
+                    }
                     self.take_caught_up_files(files, cx);
                 }
                 ServerNotice::PeerJoined { user_id, name } => {
@@ -17095,6 +17170,16 @@ impl BlueprintPanel {
                     }
                 }
                 ServerNotice::SessionEnded { user_id } => self.session_was_ended(user_id, cx),
+                ServerNotice::RemoteOk { id, allow } => {
+                    // Only while a task from outside is running, and only
+                    // for a step that is really waiting.
+                    if self.outside_run_ask.is_some()
+                        && let Ok(id) = id.parse::<usize>()
+                        && self.pending_command_approvals.contains_key(&id)
+                    {
+                        self.resolve_command_approval(id, allow, cx);
+                    }
+                }
                 ServerNotice::RemoteAsk { text, mode, from, ask_id } => {
                     // Starting the AI needs this panel's window.
                     let window = self.window_handle;
@@ -18726,6 +18811,7 @@ impl BlueprintPanel {
         let sharing_preview = self.sharing_preview;
         let is_owner = self.is_owner;
         let github_repo = self.github_repo.clone();
+        let server_has_github = self.server_has_github;
         let agent_listens = self.agent_listens;
         let invite_token = self.invite_token.clone();
         let join_code = self.join_code.clone();
@@ -18810,9 +18896,14 @@ impl BlueprintPanel {
                                                 .ok();
                                         }),
                                 );
-                                menu = menu.item(
-                                    line(IconName::Github, github_repo.as_deref().unwrap_or("GitHub")).handler(action(SessionForm::GithubRepo)),
-                                );
+                                // Only where the server is set up for it: an
+                                // entry that can't do anything isn't shown.
+                                if server_has_github {
+                                    menu = menu.item(
+                                        line(IconName::Github, github_repo.as_deref().unwrap_or("GitHub"))
+                                            .handler(action(SessionForm::GithubRepo)),
+                                    );
+                                }
                             }
                             menu = menu.separator();
                             if let Some(code) = join_code.clone() {
@@ -22901,22 +22992,105 @@ impl BlueprintPanel {
         if abs_path.exists() || self.team_versions.contains_key(path) {
             return false;
         }
+        if self.ask_team_for_file(path, cx) {
+            return true;
+        }
         let file = path.rsplit('/').next().unwrap_or(path);
         self.show_toast(NoticeTone::Info, format!("“{file}” was removed.").into(), cx);
         true
+    }
+
+    /// How long a file asked for from the team may take to land before this
+    /// person is told it isn't coming.
+    const FILE_ARRIVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+    /// A file named in a row that isn't in this copy may be a teammate's
+    /// that never reached it. Asks the team for that one file; it opens
+    /// when it lands. False when there is nobody to ask.
+    fn ask_team_for_file(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        if self.connection != ConnectionState::Connected || is_sensitive_path(path) || build_leftover(path) {
+            return false;
+        }
+        if !self.open_on_arrival.insert(path.to_string()) {
+            return true;
+        }
+        let file = path.rsplit('/').next().unwrap_or(path);
+        self.show_toast(NoticeTone::Info, format!("Getting “{file}” from the team…").into(), cx);
+        if self.server_catches_up {
+            self.catch_up_asked.insert(path.to_string(), None);
+            self.send_wire_message(
+                BlueprintMessage::CatchUpFetch { files: vec![CatchUpWant { path: path.to_string(), have: Vec::new() }] },
+                cx,
+            );
+            // One file missing is rarely the only one: the rest follow.
+            self.start_catch_up(cx);
+        } else {
+            self.send_wire_message(BlueprintMessage::FilesRequest, cx);
+        }
+        let path = path.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Self::FILE_ARRIVAL_WAIT).await;
+            this.update(cx, |panel, cx| panel.say_file_was_removed(&path, cx)).ok();
+        })
+        .detach();
+        true
+    }
+
+    /// The team doesn't have a file this person asked for: it was removed.
+    fn say_file_was_removed(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.open_on_arrival.remove(path) {
+            return;
+        }
+        let file = path.rsplit('/').next().unwrap_or(path);
+        self.show_toast(NoticeTone::Info, format!("“{file}” was removed.").into(), cx);
+    }
+
+    /// Opens a file that just landed in this copy because this person
+    /// clicked it.
+    fn open_arrived_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Ok((abs_path, _)) = resolve_project_path(&root, path) else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        self.window_handle
+            .update(cx, |_, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.open_abs_path(abs_path, workspace::OpenOptions::default(), window, cx).detach_and_log_err(cx);
+                    })
+                    .ok();
+            })
+            .ok();
     }
 
     fn open_project_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, root)) = self.project_root(cx) else {
             return;
         };
-        if self.says_file_is_gone(path, &root.join(path), cx) {
-            return;
+        let abs_path = root.join(path);
+        if !abs_path.exists() {
+            // A teammate's version this person hasn't taken yet: shown as
+            // theirs. Opening the path would start an empty file of that
+            // name instead.
+            if let Some(theirs) = self.team_versions.get(path).cloned() {
+                let label = match self.team_changes.iter().rev().find(|change| change.path == path) {
+                    Some(change) => format!("{}'s version", self.display_name(&change.sender)),
+                    None => "the team's version".to_string(),
+                };
+                self.open_their_version(path.to_string(), theirs, label, window, cx);
+                return;
+            }
+            if self.says_file_is_gone(path, &abs_path, cx) {
+                return;
+            }
         }
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace
-                    .open_abs_path(root.join(path), workspace::OpenOptions::default(), window, cx)
+                    .open_abs_path(abs_path, workspace::OpenOptions::default(), window, cx)
                     .detach_and_log_err(cx);
             })
             .ok();
@@ -24300,8 +24474,37 @@ const NOT_TEXT_ENDINGS: &[&str] = &[
 ];
 
 /// Folders tools fill on their own; nobody writes them, nobody needs them sent.
-const LEFTOVER_FOLDERS: &[&str] =
-    &["__pycache__", "node_modules", ".venv", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle", ".idea"];
+const LEFTOVER_FOLDERS: &[&str] = &[
+    "node_modules",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".cache",
+    ".angular",
+    ".dart_tool",
+    "bower_components",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".gradle",
+    ".idea",
+];
+
+/// A file an install or a build left behind. These never go to the team
+/// and are never taken from it, whether or not the project lists them as
+/// ignored: one such folder is thousands of files, enough to crowd the real
+/// ones out of a session.
+fn build_leftover(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.split('/').rev();
+    let name = parts.next().unwrap_or_default();
+    name == ".ds_store" || name.ends_with(".tsbuildinfo") || parts.any(|folder| LEFTOVER_FOLDERS.contains(&folder))
+}
 
 /// A file that never goes to the team as text: a build leftover, or a file
 /// that isn't text at all. The AI still reads documents with `read_document`.
@@ -24310,7 +24513,10 @@ fn not_synced_as_text(path: &str) -> bool {
     let mut parts = lower.split('/').rev();
     let name = parts.next().unwrap_or_default();
     let ending = name.rsplit_once('.').map(|(_, ending)| ending).unwrap_or_default();
-    name == ".ds_store" || NOT_TEXT_ENDINGS.contains(&ending) || parts.any(|folder| LEFTOVER_FOLDERS.contains(&folder))
+    name == ".ds_store"
+        || name.ends_with(".tsbuildinfo")
+        || NOT_TEXT_ENDINGS.contains(&ending)
+        || parts.any(|folder| LEFTOVER_FOLDERS.contains(&folder))
 }
 
 /// One of the team's documents or pictures, as the server lists them.
@@ -29981,6 +30187,127 @@ mod tests {
             asked |= message.contains("\"catch_up_request\"");
         }
         assert!(asked, "the switch is followed by a catch-up on the new branch");
+    }
+
+    #[gpui::test]
+    async fn a_step_that_needs_a_yes_is_asked_on_the_phone_too(cx: &mut gpui::TestAppContext) {
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        let (sender, mut sent) = mpsc::unbounded();
+        // A task started at the computer: the question stays there.
+        let _at_the_computer = panel.update(cx, |panel, cx| {
+            panel.connection = ConnectionState::Connected;
+            panel.outgoing = Some(sender);
+            panel.request_command_approval(ApprovalAsk::Command("npm test".into()), cx)
+        });
+        let mut went_out = false;
+        while let Ok(message) = sent.try_recv() {
+            went_out |= message.contains("needs_ok");
+        }
+        assert!(!went_out, "nothing is asked anywhere else");
+
+        // A task from the phone: the same question goes there, by its number.
+        let mut asked = panel.update(cx, |panel, cx| {
+            panel.outside_run_ask = Some("ask-1".into());
+            panel.request_command_approval(ApprovalAsk::Command("npm test".into()), cx)
+        });
+        let mut step = None;
+        while let Ok(message) = sent.try_recv() {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&message) else {
+                continue;
+            };
+            if message["state"] == "needs_ok" {
+                assert_eq!(message["ask_id"], "ask-1");
+                assert_eq!(message["text"], "Run: npm test");
+                step = message["id"].as_str().map(str::to_string);
+            }
+        }
+        let step = step.expect("the phone is asked");
+
+        // A yes for a step that isn't waiting changes nothing.
+        panel.update(cx, |panel, cx| panel.handle_incoming_text(r#"{"type":"remote_ok","id":"999","allow":true}"#.to_string(), cx));
+        assert_eq!(asked.try_recv(), Ok(None), "still waiting");
+        // The phone's yes carries the step out.
+        panel.update(cx, |panel, cx| {
+            panel.handle_incoming_text(format!(r#"{{"type":"remote_ok","id":"{step}","allow":true}}"#), cx);
+        });
+        assert_eq!(asked.try_recv(), Ok(Some(true)));
+
+        // With no task from outside running, a yes from outside is ignored.
+        let mut later = panel.update(cx, |panel, cx| {
+            panel.outside_run_ask = None;
+            panel.request_command_approval(ApprovalAsk::Command("rm -rf build".into()), cx)
+        });
+        let waiting = panel.read_with(cx, |panel, _| *panel.pending_command_approvals.keys().max().unwrap());
+        panel.update(cx, |panel, cx| {
+            panel.handle_incoming_text(format!(r#"{{"type":"remote_ok","id":"{waiting}","allow":true}}"#), cx);
+        });
+        assert_eq!(later.try_recv(), Ok(None), "only this person, at the computer, can allow it");
+    }
+
+    #[gpui::test]
+    async fn a_clicked_file_that_isnt_in_this_copy_is_fetched_and_opened(cx: &mut gpui::TestAppContext) {
+        // Bob clicks Alice's file in Track. It never reached his copy, so
+        // the click did nothing he could see.
+        let (workspace, _project, fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        let (sender, mut sent) = mpsc::unbounded();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.connection = ConnectionState::Connected;
+            panel.outgoing = Some(sender);
+            panel.server_catches_up = true;
+            panel.open_project_file("shop/coupons.py", window, cx);
+        });
+        let mut asked = false;
+        while let Ok(message) = sent.try_recv() {
+            asked |= message.contains("\"catch_up_fetch\"") && message.contains("shop/coupons.py");
+        }
+        assert!(asked, "the team is asked for that one file");
+
+        let content = "def coupon():\n    return 5\n";
+        let reply = serde_json::json!({
+            "type": "catch_up_files",
+            "files": [{ "path": "shop/coupons.py", "hash": file_patch::content_hash(content), "parts": [{ "t": content }] }],
+        })
+        .to_string();
+        panel.update(cx, |panel, cx| panel.handle_incoming_text(reply, cx));
+        cx.run_until_parked();
+        {
+            use fs::Fs as _;
+            assert_eq!(fs.load(std::path::Path::new("/shopfront/shop/coupons.py")).await.unwrap(), content, "it lands in his copy");
+        }
+        let open = panel.read_with(cx, |panel, cx| panel.open_editor_for("shop/coupons.py", cx).map(|editor| editor.read(cx).text(cx)));
+        assert_eq!(open.as_deref(), Some(content), "and opens, as the click asked");
+        assert!(panel.read_with(cx, |panel, _| panel.open_on_arrival.is_empty()));
+
+        // One the team no longer has: he's told, and nothing empty opens.
+        panel.update_in(cx, |panel, window, cx| panel.open_project_file("shop/old.py", window, cx));
+        panel.update(cx, |panel, cx| {
+            panel.handle_incoming_text(r#"{"type":"catch_up_files","files":[],"missing":["shop/old.py"]}"#.to_string(), cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert!(panel.open_on_arrival.is_empty());
+            assert_eq!(panel.toast.as_ref().map(|(_, text)| text.to_string()).as_deref(), Some("“old.py” was removed."));
+            assert!(panel.open_editor_for("shop/old.py", cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn a_teammates_file_waiting_for_review_opens_as_their_version(cx: &mut gpui::TestAppContext) {
+        // With "review first" on, Alice's new file isn't in Bob's copy until
+        // he takes it. Clicking it opened an empty file of that name.
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.team_versions.insert("shop/coupons.py".into(), "def coupon():\n    return 5\n".into());
+            panel.open_project_file("shop/coupons.py", window, cx);
+        });
+        cx.run_until_parked();
+        let shown = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item(cx).and_then(|item| item.act_as::<Editor>(cx)).map(|editor| (editor.read(cx).text(cx), editor.read(cx).read_only(cx)))
+        });
+        assert_eq!(shown, Some(("def coupon():\n    return 5\n".to_string(), true)), "her version, to read, not an empty file to save");
     }
 
     #[gpui::test]
