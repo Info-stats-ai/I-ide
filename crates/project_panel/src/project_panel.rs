@@ -8268,6 +8268,10 @@ impl Panel for ProjectPanel {
         Box::new(ToggleFocus)
     }
 
+    fn layout_role(&self) -> workspace::dock::PanelRole {
+        workspace::dock::PanelRole::Files
+    }
+
     fn persistent_name() -> &'static str {
         "Project Panel"
     }

@@ -192,6 +192,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    customize_layout::restore_side_by_side(cx);
     #[cfg(target_os = "macos")]
     cx.on_action(|_: &Hide, cx| cx.hide());
     #[cfg(target_os = "macos")]

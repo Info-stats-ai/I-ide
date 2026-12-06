@@ -2011,6 +2011,9 @@ enum BlueprintMessage {
         // On a git branch of their own: commits ahead of main, and behind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commits: Option<[u32; 2]>,
+        // And what that branch holds, when this person shows their changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work: Option<BranchWork>,
     },
     // What this user's AI agent is doing; no status means it's idle.
     AgentActivity {
@@ -2359,6 +2362,8 @@ enum ServerNotice {
         #[serde(default)]
         track_commits: HashMap<String, [u32; 2]>,
         #[serde(default)]
+        track_work: HashMap<String, BranchWork>,
+        #[serde(default)]
         agent_steps: Vec<AgentStep>,
         #[serde(default)]
         agent_runs: Vec<AgentRunRecord>,
@@ -2434,6 +2439,8 @@ enum ServerNotice {
         behind: u32,
         #[serde(default)]
         commits: Option<[u32; 2]>,
+        #[serde(default)]
+        work: Option<BranchWork>,
     },
     AgentActivity {
         user_id: String,
@@ -3527,7 +3534,11 @@ pub struct BlueprintPanel {
     // How each teammate's copy compares with main (not in main yet, in main
     // not taken yet), and what this person last told the session of theirs.
     peer_track: HashMap<String, (u32, u32)>,
-    sent_track: Option<((u32, u32), Option<(u32, u32)>)>,
+    sent_track: Option<((u32, u32), Option<(u32, u32)>, Option<BranchWork>)>,
+    // What each teammate's git branch holds that main doesn't, as their
+    // computer read it from git; and the same for this person's own.
+    peer_work: HashMap<String, BranchWork>,
+    my_work: Option<BranchWork>,
     // The same in git's terms for someone on a branch of their own: commits
     // ahead of the session's main branch, and behind it.
     peer_commits: HashMap<String, (u32, u32)>,
@@ -4154,6 +4165,8 @@ impl BlueprintPanel {
                 peer_agent_activity: HashMap::default(),
                 peer_track: HashMap::default(),
                 sent_track: None,
+                peer_work: HashMap::default(),
+                my_work: None,
                 peer_commits: HashMap::default(),
                 my_commits: None,
                 sharing_level: SharingLevel::default(),
@@ -16700,6 +16713,7 @@ impl BlueprintPanel {
                     agent_activity,
                     track,
                     track_commits,
+                    track_work,
                     agent_steps,
                     agent_runs,
                     decisions,
@@ -16799,6 +16813,7 @@ impl BlueprintPanel {
                     self.peer_agent_activity = agent_activity;
                     self.peer_track = track.into_iter().map(|(user_id, [ahead, behind])| (user_id, (ahead, behind))).collect();
                     self.peer_commits = track_commits.into_iter().map(|(user_id, [ahead, behind])| (user_id, (ahead, behind))).collect();
+                    self.peer_work = track_work;
                     // This person's own side is told again after joining.
                     self.sent_track = None;
                     let mut agent_steps: Vec<AgentStep> = agent_steps
@@ -17392,10 +17407,14 @@ impl BlueprintPanel {
                         cx.notify();
                     }
                 }
-                ServerNotice::Track { user_id, ahead, behind, commits } => {
+                ServerNotice::Track { user_id, ahead, behind, commits, work } => {
                     match commits {
                         Some([ahead, behind]) => self.peer_commits.insert(user_id.clone(), (ahead, behind)),
                         None => self.peer_commits.remove(&user_id),
+                    };
+                    match work {
+                        Some(work) => self.peer_work.insert(user_id.clone(), work),
+                        None => self.peer_work.remove(&user_id),
                     };
                     self.peer_track.insert(user_id, (ahead, behind));
                     cx.notify();
@@ -21058,6 +21077,14 @@ impl BlueprintPanel {
         cx.notify();
     }
 
+    /// Opens Track beside Team activity if it isn't open.
+    pub fn show_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_track_state(cx);
+        if !self.track_shown {
+            self.toggle_track(window, cx);
+        }
+    }
+
     /// Track's own column: its title, a close button, and the tree.
     fn render_track_column(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().colors().border;
@@ -21131,12 +21158,30 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected {
             return;
         }
-        let now = (self.own_track(), self.my_commits);
-        if self.sent_track != Some(now) {
-            self.sent_track = Some(now);
-            let ((ahead, behind), commits) = now;
+        // What the branch holds is named only by someone who shows their
+        // changes to other branches, and never a private or secret file.
+        let work = self.my_work.as_ref().filter(|_| self.share_across_branches).map(|work| {
+            let shown = |paths: &[String]| -> Vec<String> {
+                paths
+                    .iter()
+                    .filter(|path| !is_sensitive_path(path) && !build_leftover(path) && !path_is_private(path, &self.private_paths))
+                    .take(BranchWork::MAX_FILES)
+                    .cloned()
+                    .collect()
+            };
+            BranchWork {
+                committed: shown(&work.committed),
+                staged: shown(&work.staged),
+                changed: shown(&work.changed),
+                log: work.log.iter().take(BranchWork::MAX_COMMITS).map(|line| redact_secrets(line)).collect(),
+            }
+        });
+        let now = (self.own_track(), self.my_commits, work);
+        if self.sent_track.as_ref() != Some(&now) {
+            self.sent_track = Some(now.clone());
+            let ((ahead, behind), commits, work) = now;
             self.send_wire_message(
-                BlueprintMessage::Track { ahead, behind, commits: commits.map(|(ahead, behind)| [ahead, behind]) },
+                BlueprintMessage::Track { ahead, behind, commits: commits.map(|(ahead, behind)| [ahead, behind]), work },
                 cx,
             );
         }
@@ -21153,16 +21198,17 @@ impl BlueprintPanel {
             // A branch name goes to git as an argument: only a plain one.
             .filter(|main| !main.is_empty() && !main.starts_with('-') && main.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '/' | '-')));
         let (Some(main), Some((_, root))) = (main, self.project_root(cx)) else {
-            if self.my_commits.take().is_some() {
+            if self.my_commits.take().is_some() | self.my_work.take().is_some() {
                 cx.notify();
             }
             return;
         };
         cx.spawn(async move |this, cx| {
-            let counted = cx.background_spawn(async move { commits_against(&root, &main) }).await;
+            let (counted, work) = cx.background_spawn(async move { (commits_against(&root, &main), branch_work(&root, &main)) }).await;
             this.update(cx, |panel, cx| {
-                if panel.my_commits != counted {
+                if panel.my_commits != counted || panel.my_work != work {
                     panel.my_commits = counted;
+                    panel.my_work = work;
                     cx.notify();
                 }
             })
@@ -21485,12 +21531,50 @@ impl BlueprintPanel {
                     }
                 }
             }
-            for path in paths.into_iter().take(4) {
+            // On a git branch of their own: what that branch holds, from
+            // their own git. A file listed there isn't listed twice.
+            let work = (if own { self.my_work.as_ref() } else { self.peer_work.get(&person) }).filter(|_| on_own_branch);
+            let in_work = |path: &str| work.is_some_and(|work| work.files().iter().any(|(listed, _)| *listed == path));
+            for path in paths.into_iter().filter(|path| !in_work(path.as_str())).take(4) {
                 let key = format!("blueprint_board_file_{person}_{path}");
                 rows.push(match self.file_sync.get(path).map(|status| status.state) {
                     Some(FileSyncState::ToReview) => file_row(key, IconName::Eye, Color::Warning, path, "to review"),
                     _ => file_row(key, IconName::Check, Color::Success, path, in_note),
                 });
+            }
+            // Newest commits, then each file by how far along it is. A
+            // teammate's are read-only here: their file isn't the one in
+            // this copy.
+            if let Some(work) = work {
+                for (index, subject) in work.log.iter().take(3).enumerate() {
+                    rows.push(
+                        Self::board_row(IconName::GitCommit, Color::Muted, subject.clone(), false)
+                            .id(SharedString::from(format!("blueprint_board_commit_{person}_{index}")))
+                            .tooltip(Tooltip::text("A commit on this branch, not in main"))
+                            .into_any_element(),
+                    );
+                }
+                let files = work.files();
+                for (path, state) in files.iter().take(6) {
+                    let (icon, color) = match *state {
+                        "committed" => (IconName::Check, Color::Success),
+                        "staged" => (IconName::Plus, Color::Accent),
+                        _ => (IconName::Pencil, Color::Muted),
+                    };
+                    let key = format!("blueprint_board_work_{person}_{path}");
+                    rows.push(if own {
+                        file_row(key, icon, color, path, state)
+                    } else {
+                        let name = path.rsplit('/').next().unwrap_or(path);
+                        Self::board_row(icon, color, format!("{name} · {state}"), false)
+                            .id(SharedString::from(key))
+                            .tooltip(Tooltip::text(format!("{path}, {state} on their branch")))
+                            .into_any_element()
+                    });
+                }
+                if files.len() > 6 {
+                    rows.push(Self::board_row(IconName::Circle, Color::Muted, format!("{} more files", files.len() - 6), true).into_any_element());
+                }
             }
             let git_branch = if own { self.my_branch.clone() } else { self.member_branches.get(&person).cloned().unwrap_or_default() };
             let compared = if own { Some(self.own_track()) } else { self.peer_track.get(&person).copied() };
@@ -26033,6 +26117,74 @@ fn commits_against(root: &std::path::Path, main: &str) -> Option<(u32, u32)> {
     Some((ahead, behind))
 }
 
+/// What a git branch holds that the session's main branch doesn't, read
+/// from the person's own git: no GitHub involved. Track draws it on their
+/// line: the newest commits, and each file by how far along it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct BranchWork {
+    /// In a commit on the branch.
+    #[serde(default)]
+    committed: Vec<String>,
+    /// Staged for the next commit.
+    #[serde(default)]
+    staged: Vec<String>,
+    /// Changed or new, not staged.
+    #[serde(default)]
+    changed: Vec<String>,
+    /// First lines of the newest commits not in main, newest first.
+    #[serde(default)]
+    log: Vec<String>,
+}
+
+impl BranchWork {
+    const MAX_FILES: usize = 30;
+    const MAX_COMMITS: usize = 8;
+
+    /// Each file once, by the state furthest from done: a committed file
+    /// changed again reads "changed".
+    fn files(&self) -> Vec<(&str, &'static str)> {
+        let mut files: Vec<(&str, &'static str)> = Vec::new();
+        for (paths, state) in [(&self.changed, "changed"), (&self.staged, "staged"), (&self.committed, "committed")] {
+            for path in paths {
+                if !files.iter().any(|(seen, _)| *seen == path.as_str()) {
+                    files.push((path.as_str(), state));
+                }
+            }
+        }
+        files
+    }
+}
+
+/// Reads `BranchWork` for the branch checked out in `root`, against `main`.
+/// `None` when git can't say (not a repository, or no such branch).
+fn branch_work(root: &std::path::Path, main: &str) -> Option<BranchWork> {
+    let git = |args: &[&str]| -> Option<Vec<String>> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "core.quotepath=off"])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        output.status.success().then(|| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+    };
+    // Since the branch left main, in commits; paths as the project has them.
+    let committed = git(&["diff", "--relative", "--name-only", &format!("{main}...HEAD")])?;
+    let staged = git(&["diff", "--relative", "--cached", "--name-only"]).unwrap_or_default();
+    let mut changed = git(&["diff", "--relative", "--name-only"]).unwrap_or_default();
+    changed.extend(git(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default());
+    let log = git(&["log", "--format=%s", "-n", "8", &format!("{main}..HEAD")]).unwrap_or_default();
+    Some(BranchWork { committed, staged, changed, log })
+}
+
 /// A path with `~` put back as the home folder.
 fn expand_home(path: &str) -> std::path::PathBuf {
     let path = path.trim();
@@ -28477,6 +28629,11 @@ impl Render for TeamActivityPanel {
 }
 
 impl Panel for TeamActivityPanel {
+    // In the side-by-side layout it shows instead of the code, never beside it.
+    fn layout_role(&self) -> workspace::dock::PanelRole {
+        workspace::dock::PanelRole::Overview
+    }
+
     fn persistent_name() -> &'static str {
         "TeamActivityPanel"
     }
@@ -29919,6 +30076,55 @@ mod tests {
         assert_eq!(committed_content(&root, "shop/new_file.py", &mut async_cx).await, None, "not committed");
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(committed_content(outside.path(), "a.py", &mut async_cx).await, None, "no git here");
+    }
+
+    #[test]
+    fn a_branch_is_read_from_git_by_how_far_along_each_file_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        std::fs::create_dir_all(root.join("shop")).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        for file in ["shipping.py", "returns.py", "cart.py"] {
+            std::fs::write(root.join("shop").join(file), "start\n").unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "Start"]);
+        assert_eq!(branch_work(root, "main"), Some(BranchWork::default()), "on main itself there is nothing to tell");
+
+        // Bob's branch: one file committed, one staged, one only changed,
+        // and a new file git has never seen.
+        git(&["checkout", "-q", "-b", "feature/shipping"]);
+        std::fs::write(root.join("shop/shipping.py"), "express\n").unwrap();
+        git(&["add", "shop/shipping.py"]);
+        git(&["commit", "-qm", "Express delivery fee"]);
+        std::fs::write(root.join("shop/returns.py"), "refunds\n").unwrap();
+        git(&["add", "shop/returns.py"]);
+        std::fs::write(root.join("shop/cart.py"), "totals\n").unwrap();
+        std::fs::write(root.join("shop/gift.py"), "wrap\n").unwrap();
+
+        let work = branch_work(root, "main").unwrap();
+        assert_eq!(work.committed, ["shop/shipping.py"]);
+        assert_eq!(work.staged, ["shop/returns.py"]);
+        assert_eq!(work.changed, ["shop/cart.py", "shop/gift.py"]);
+        assert_eq!(work.log, ["Express delivery fee"]);
+
+        // A committed file changed again reads as changed, once.
+        std::fs::write(root.join("shop/shipping.py"), "express, twice\n").unwrap();
+        let work = branch_work(root, "main").unwrap();
+        let files = work.files();
+        assert_eq!(files.iter().filter(|(path, _)| *path == "shop/shipping.py").collect::<Vec<_>>(), [&("shop/shipping.py", "changed")]);
+
+        assert_eq!(branch_work(root, "no-such-branch"), None);
     }
 
     #[test]

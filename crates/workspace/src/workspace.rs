@@ -55,6 +55,22 @@ use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
 
 /// Side docks holding two panels side by side leave the editor at least this.
 const MIN_CENTER_WIDTH: Pixels = px(280.);
+
+/// On while the window is laid out with everything side by side: the files
+/// (or a second chat), the team's activity, the terminal and the chat as
+/// columns, five at most. The code is not a sixth: opening a file puts it
+/// where the team's activity was, and showing the activity again takes the
+/// code's place.
+#[derive(Clone, Copy, Default)]
+pub struct SideBySideLayout(pub bool);
+
+impl gpui::Global for SideBySideLayout {}
+
+impl SideBySideLayout {
+    pub fn is_on(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|layout| layout.0)
+    }
+}
 use fs::Fs;
 use futures::{
     Future, FutureExt, StreamExt,
@@ -2029,6 +2045,14 @@ impl Workspace {
 
         let subscriptions = vec![
             cx.observe_window_activation(window, Self::on_window_activation_changed),
+            cx.observe_in(&left_dock, window, |this, _, window, cx| this.keep_side_by_side(window, cx)),
+            cx.observe_global_in::<SideBySideLayout>(window, |this, window, cx| {
+                this.keep_side_by_side(window, cx);
+                if SideBySideLayout::is_on(cx) && this.center_is_empty(cx) {
+                    this.show_overview(true, window, cx);
+                }
+                cx.notify();
+            }),
             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
                 // Settings can only affect the title through these two values,
                 // so skip the recomputation when they are unchanged.
@@ -2736,31 +2760,54 @@ impl Workspace {
         });
     }
 
+    /// No file is open anywhere in the code area.
+    pub fn center_is_empty(&self, cx: &App) -> bool {
+        self.center.panes().iter().all(|pane| pane.read(cx).items_len() == 0)
+    }
+
+    /// In the side-by-side layout the code gives its room up while the
+    /// team's activity shows: the two are never next to each other.
+    fn overview_hides_code(&self, cx: &App) -> bool {
+        SideBySideLayout::is_on(cx)
+            && self.zoomed.is_none()
+            && self.left_dock.read(cx).role_is_visible(dock::PanelRole::Overview, cx)
+    }
+
+    /// What a side would take with room to spare: its panel next to the
+    /// editor, plus the one at the window's edge when it shows two.
+    fn wanted_dock_width(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
+        if !dock.is_open() {
+            return None;
+        }
+        let inner = self.sizing_panel_size(dock, window, cx)?;
+        Some(inner + dock.beside_outer_width(window, cx).unwrap_or_default())
+    }
+
     /// The dock's width (or height, at the bottom). Two panels side by side
     /// add up, but never so far that the editor is squeezed out.
     fn dock_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
         let size = self.sizing_panel_size(dock, window, cx)?;
-        let Some(outer) = dock.beside_outer_width(window, cx) else {
-            return Some(size);
-        };
-        let wanted = size + outer;
+        let outer = dock.beside_outer_width(window, cx);
+        let wanted = size + outer.unwrap_or_default();
         let opposite = match dock.position() {
             DockPosition::Left => Some(&self.right_dock),
             DockPosition::Right => Some(&self.left_dock),
             DockPosition::Bottom => None,
         };
-        // What the other side would take with room to spare: its panel next
-        // to the editor, plus the one at the window's edge when it shows two.
         let opposite_wanted = opposite
-            .and_then(|opposite| {
-                let opposite = opposite.read(cx);
-                if !opposite.is_open() {
-                    return None;
-                }
-                let inner = self.sizing_panel_size(opposite, window, cx)?;
-                Some(inner + opposite.beside_outer_width(window, cx).unwrap_or_default())
-            })
+            .and_then(|opposite| self.wanted_dock_width(opposite.read(cx), window, cx))
             .unwrap_or_default();
+        if dock.position() != DockPosition::Bottom
+            && self.overview_hides_code(cx)
+            && self.bounds.size.width > Pixels::ZERO
+            && wanted + opposite_wanted > Pixels::ZERO
+        {
+            // No code on screen: the two sides share the whole window.
+            return Some(self.bounds.size.width * (wanted / (wanted + opposite_wanted)));
+        }
+        if outer.is_none() {
+            return Some(size);
+        }
         let floor = px(2. * dock::BESIDE_MIN_WIDTH);
         let available = (self.bounds.size.width - MIN_CENTER_WIDTH).max(floor);
         if wanted + opposite_wanted <= available {
@@ -2772,6 +2819,66 @@ impl Workspace {
         // (files, activity, Track, terminal and chat open at once).
         let share = available * (wanted / (wanted + opposite_wanted));
         Some(share.max(floor).min(wanted))
+    }
+
+    /// Keeps the left side as the side-by-side layout has it: the file list
+    /// or the second chat, never both. Whichever was asked for last stays.
+    fn keep_side_by_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use dock::PanelRole;
+        if !SideBySideLayout::is_on(cx) {
+            return;
+        }
+        let left = self.left_dock.clone();
+        let wanted = {
+            let dock = left.read(cx);
+            let leads = |index: usize| matches!(dock.panel_role(index, cx), PanelRole::Files | PanelRole::SecondChat);
+            let stacked = dock.stacked_panel_index();
+            match dock.active_panel_index().filter(|_| dock.is_open()) {
+                None => None,
+                // Some other panel was put there: that is the person's call.
+                Some(active) if dock.panel_role(active, cx) == PanelRole::Other => None,
+                Some(_) if stacked.is_some_and(|stacked| dock.panel_role(stacked, cx) == PanelRole::Other) => None,
+                Some(active) if dock.panel_role(active, cx) == PanelRole::Overview => {
+                    let lead = stacked.filter(|stacked| leads(*stacked)).or_else(|| dock.panel_index_for_role(PanelRole::Files, cx));
+                    Some((active, lead))
+                }
+                Some(active) => {
+                    let overview = stacked.filter(|stacked| dock.panel_role(*stacked, cx) == PanelRole::Overview);
+                    Some((active, overview))
+                }
+            }
+        };
+        if let Some((active, other)) = wanted {
+            left.update(cx, |dock, cx| dock.show_panels(active, other, window, cx));
+        }
+    }
+
+    /// In the side-by-side layout: brings the team's activity back beside
+    /// the left side's leading panel, or takes it away so the code shows.
+    fn show_overview(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use dock::PanelRole;
+        self.left_dock.clone().update(cx, |dock, cx| {
+            if !dock.is_open() || dock.role_is_visible(PanelRole::Overview, cx) == show {
+                return;
+            }
+            let Some(overview) = dock.panel_index_for_role(PanelRole::Overview, cx) else {
+                return;
+            };
+            let (active, stacked) = (dock.active_panel_index(), dock.stacked_panel_index());
+            if show {
+                match active {
+                    Some(active) => dock.show_panels(active, Some(overview), window, cx),
+                    None => dock.show_panels(overview, None, window, cx),
+                }
+            } else if let Some(rest) = [active, stacked]
+                .into_iter()
+                .flatten()
+                .find(|index| *index != overview)
+                .or_else(|| dock.panel_index_for_role(PanelRole::Files, cx))
+            {
+                dock.show_panels(rest, None, window, cx);
+            }
+        });
     }
 
     fn sizing_panel_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
@@ -6083,6 +6190,15 @@ impl Workspace {
             self.set_active_pane(&pane, window, cx);
         }
 
+        // In the side-by-side layout, working in a file is the code view:
+        // the team's activity steps aside for it.
+        if SideBySideLayout::is_on(cx)
+            && pane.read(cx).items_len() > 0
+            && self.center.panes().iter().any(|center| **center == pane)
+        {
+            self.show_overview(false, window, cx);
+        }
+
         if self.last_active_center_pane.is_none() {
             self.last_active_center_pane = Some(pane.downgrade());
         }
@@ -6208,6 +6324,12 @@ impl Workspace {
                 if *local {
                     self.unfollow_in_pane(pane, window, cx);
                 }
+                // In the side-by-side layout a file brought to the front is
+                // the code view, whether or not the cursor went into it (a
+                // single click in the file list doesn't move it).
+                if SideBySideLayout::is_on(cx) && self.center.panes().iter().any(|center| *center == pane) {
+                    self.show_overview(false, window, cx);
+                }
                 serialize_workspace = *focus_changed || pane != self.active_pane();
                 if pane == self.active_pane() {
                     self.active_item_path_changed(*focus_changed, window, cx);
@@ -6242,6 +6364,9 @@ impl Workspace {
                 cx.emit(Event::ItemRemoved {
                     item_id: item.item_id(),
                 });
+                if SideBySideLayout::is_on(cx) && self.center_is_empty(cx) {
+                    self.show_overview(true, window, cx);
+                }
             }
             pane::Event::Focus => {
                 window.invalidate_character_coordinates();
@@ -8771,7 +8896,8 @@ impl Workspace {
         // this, toggle_panel_focus cannot focus the panel when the dock is closed.
         let dock = dock.read(cx);
         if dock.is_open()
-            && dock.beside_outer_width(window, cx).is_some()
+            && (dock.beside_outer_width(window, cx).is_some()
+                || (position != DockPosition::Bottom && self.overview_hides_code(cx)))
             && let Some(size) = self.dock_size(dock, window, cx)
         {
             // Two panels side by side: the dock is as wide as both together.
@@ -16967,6 +17093,95 @@ mod tests {
             assert!(dock.read(cx).is_panel_visible(chat.panel_id()));
             assert!(!dock.read(cx).is_panel_visible(outline.panel_id()));
         });
+    }
+
+    #[gpui::test]
+    async fn test_side_by_side_layout_is_five_columns_or_the_code(cx: &mut gpui::TestAppContext) {
+        use dock::PanelRole;
+        init_test(cx);
+        cx.update(|cx| cx.set_global(SideBySideLayout(true)));
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        // Left: the files, a second chat, the team's activity. Right: the
+        // chat and the terminal.
+        let (left, right) = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = |position, priority, role, tall: bool, cx: &mut Context<Workspace>| {
+                cx.new(|cx| {
+                    let mut panel = TestPanel::new(position, priority, cx);
+                    panel.role = role;
+                    panel.agent = tall;
+                    panel
+                })
+            };
+            workspace.add_panel(panel(DockPosition::Left, 100, PanelRole::Files, false, cx), window, cx);
+            workspace.add_panel(panel(DockPosition::Left, 101, PanelRole::SecondChat, true, cx), window, cx);
+            workspace.add_panel(panel(DockPosition::Left, 102, PanelRole::Overview, true, cx), window, cx);
+            workspace.add_panel(panel(DockPosition::Right, 103, PanelRole::Other, true, cx), window, cx);
+            workspace.add_panel(panel(DockPosition::Right, 104, PanelRole::Other, true, cx), window, cx);
+            let (left, right) = (workspace.left_dock().clone(), workspace.right_dock().clone());
+            left.update(cx, |dock, cx| {
+                dock.activate_panel(0, window, cx);
+                dock.set_open(true, window, cx);
+                dock.activate_panel(2, window, cx);
+            });
+            right.update(cx, |dock, cx| {
+                dock.activate_panel(0, window, cx);
+                dock.set_open(true, window, cx);
+                dock.activate_panel(1, window, cx);
+            });
+            (left, right)
+        });
+        cx.run_until_parked();
+        let shows = |cx: &mut VisualTestContext, role| left.read_with(cx, |dock, cx| dock.role_is_visible(role, cx));
+
+        // No file open: the two sides share the whole window. No sixth
+        // column is kept for the code.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let left_width = workspace.dock_size(left.read(cx), window, cx).unwrap();
+            let right_width = workspace.dock_size(right.read(cx), window, cx).unwrap();
+            let window_width = workspace.bounds.size.width;
+            assert!((left_width + right_width - window_width).abs() < px(1.), "{left_width:?} + {right_width:?} in {window_width:?}");
+        });
+        assert!(shows(cx, PanelRole::Files) && shows(cx, PanelRole::Overview));
+
+        // The second chat opens: the files give way, the activity stays.
+        workspace.update_in(cx, |_, window, cx| left.update(cx, |dock, cx| dock.activate_panel(1, window, cx)));
+        cx.run_until_parked();
+        assert!(shows(cx, PanelRole::SecondChat) && shows(cx, PanelRole::Overview));
+        assert!(!shows(cx, PanelRole::Files));
+
+        // A file opens: the code takes the activity's place.
+        let item = cx.new(TestItem::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            // As a single click in the file list does: without the cursor.
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, false, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!shows(cx, PanelRole::Overview), "the activity and the code are never side by side");
+        assert!(shows(cx, PanelRole::SecondChat));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let left_width = workspace.dock_size(left.read(cx), window, cx).unwrap();
+            assert_eq!(left_width, px(300.), "one column at its own width, the rest is the code's");
+        });
+
+        // The second chat closes and the files are asked for: they come back.
+        workspace.update_in(cx, |_, window, cx| left.update(cx, |dock, cx| dock.activate_panel(0, window, cx)));
+        cx.run_until_parked();
+        assert!(shows(cx, PanelRole::Files) && !shows(cx, PanelRole::SecondChat));
+
+        // The last file closes: the activity is back.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            pane.update(cx, |pane, cx| {
+                pane.close_all_items(&CloseAllItems::default(), window, cx).detach_and_log_err(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(shows(cx, PanelRole::Files) && shows(cx, PanelRole::Overview));
     }
 
     #[gpui::test]

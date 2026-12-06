@@ -12,10 +12,30 @@ use ui::{
     Color, Context, Icon, IconName, IconSize, KeyBinding, Label, LabelSize, ListItem,
     ListItemSpacing, ListSubHeader, prelude::*, v_flex,
 };
+use util::ResultExt as _;
 use workspace::{
-    ModalView, StatusBarSettings, ToggleBottomDock, ToggleCenteredLayout,
+    ModalView, SideBySideLayout, StatusBarSettings, ToggleBottomDock, ToggleCenteredLayout,
     ToggleLeftDock, ToggleRightDock, ToggleZoom, Workspace, WorkspaceSettings,
 };
+
+/// Where the side-by-side layout is remembered between launches.
+const SIDE_BY_SIDE_KEY: &str = "layout_side_by_side";
+
+/// Puts the window back in the layout it was left in.
+pub fn restore_side_by_side(cx: &mut App) {
+    let on = db::kvp::KeyValueStore::global(cx)
+        .read_kvp(SIDE_BY_SIDE_KEY)
+        .log_err()
+        .flatten()
+        .is_some_and(|value| value == "true");
+    cx.set_global(SideBySideLayout(on));
+}
+
+fn set_side_by_side(on: bool, cx: &mut App) {
+    cx.set_global(SideBySideLayout(on));
+    let kvp = db::kvp::KeyValueStore::global(cx);
+    db::write_and_log(cx, move || async move { kvp.write_kvp(SIDE_BY_SIDE_KEY.to_string(), on.to_string()).await });
+}
 
 use super::ToggleFullScreen;
 
@@ -27,6 +47,7 @@ enum Choice {
     StatusBar,
     Align(BottomDockLayout),
     Terminal(TerminalDockPosition),
+    SideBySide,
     FullScreen,
     ZoomPane,
     Centered,
@@ -51,6 +72,7 @@ const GROUPS: &[(&str, &[Choice])] = &[
             Choice::Align(BottomDockLayout::Full),
         ],
     ),
+    ("Layout", &[Choice::SideBySide]),
     (
         "Terminal",
         &[
@@ -83,6 +105,7 @@ impl Choice {
             Choice::Terminal(TerminalDockPosition::Right) => "Right of the code",
             // Not offered: the left side is the files and the team's activity.
             Choice::Terminal(TerminalDockPosition::Left) => "Left of the code",
+            Choice::SideBySide => "Everything side by side",
             Choice::FullScreen => "Full screen",
             Choice::ZoomPane => "Zoom the current pane",
             Choice::Centered => "Centered layout",
@@ -98,7 +121,7 @@ impl Choice {
             // Shown for its shortcut; the pane itself does the zooming.
             Choice::ZoomPane => Box::new(ToggleZoom),
             Choice::Centered => Box::new(ToggleCenteredLayout),
-            Choice::StatusBar | Choice::Align(_) | Choice::Terminal(_) => {
+            Choice::StatusBar | Choice::Align(_) | Choice::Terminal(_) | Choice::SideBySide => {
                 return None;
             }
         })
@@ -153,6 +176,7 @@ impl CustomizeLayout {
             Choice::Align(layout) => WorkspaceSettings::get_global(cx).bottom_dock_layout == layout,
             Choice::Terminal(TerminalDockPosition::Right) => TerminalSettings::get_global(cx).dock == TerminalDockPosition::Right,
             Choice::Terminal(_) => TerminalSettings::get_global(cx).dock != TerminalDockPosition::Right,
+            Choice::SideBySide => SideBySideLayout::is_on(cx),
             Choice::FullScreen => window.is_fullscreen() || window.is_simple_fullscreen(),
             Choice::ZoomPane => workspace.active_pane().read(cx).is_zoomed(),
             Choice::Centered => workspace.centered_layout,
@@ -182,6 +206,30 @@ impl CustomizeLayout {
                 update_settings_file(fs, cx, move |content, _| {
                     content.terminal.get_or_insert_default().dock = Some(side);
                 });
+            }
+            Choice::SideBySide => {
+                // Files, team activity, Track, the terminal and the chat as
+                // columns. A file opens where the activity was; showing the
+                // activity again takes the code's place.
+                let on = !SideBySideLayout::is_on(cx);
+                set_side_by_side(on, cx);
+                let fs = workspace.read(cx).project().read(cx).fs().clone();
+                update_settings_file(fs, cx, move |content, _| {
+                    content.terminal.get_or_insert_default().dock =
+                        Some(if on { TerminalDockPosition::Right } else { TerminalDockPosition::Bottom });
+                });
+                if on {
+                    let chat = workspace.update(cx, |workspace, cx| {
+                        workspace.open_panel::<project_panel::ProjectPanel>(window, cx);
+                        workspace.open_panel::<blueprint_panel::TeamActivityPanel>(window, cx);
+                        workspace.open_panel::<blueprint_panel::BlueprintPanel>(window, cx);
+                        workspace.open_panel::<terminal_view::terminal_panel::TerminalPanel>(window, cx);
+                        workspace.panel::<blueprint_panel::BlueprintPanel>(cx)
+                    });
+                    if let Some(chat) = chat {
+                        chat.update(cx, |chat, cx| chat.show_track(window, cx));
+                    }
+                }
             }
             Choice::ZoomPane => {
                 let pane = workspace.read(cx).active_pane().clone();

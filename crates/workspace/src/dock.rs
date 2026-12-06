@@ -33,6 +33,21 @@ pub enum PanelEvent {
 
 pub use proto::PanelId;
 
+/// What a panel is to the side-by-side layout (`SideBySideLayout`), where
+/// files, the team's activity, the terminal and the chat are all columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelRole {
+    /// Nothing special: the layout leaves it alone.
+    #[default]
+    Other,
+    /// The file list, which leads the left side.
+    Files,
+    /// A second chat, which takes the file list's place while it is open.
+    SecondChat,
+    /// What the team is doing. It shows instead of the code, never beside it.
+    Overview,
+}
+
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn persistent_name() -> &'static str;
     fn panel_key() -> &'static str;
@@ -101,6 +116,10 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn wants_own_column(&self) -> bool {
         self.is_agent_panel()
     }
+    /// What this panel is to the side-by-side layout.
+    fn layout_role(&self) -> PanelRole {
+        PanelRole::Other
+    }
     /// Returns metadata describing how to hide this panel's button from the
     /// status bar by writing to user settings. Implementors should return
     /// `None` if the panel button cannot be hidden through settings.
@@ -140,6 +159,7 @@ pub trait PanelHandle: Send + Sync {
     fn enabled(&self, cx: &App) -> bool;
     fn is_agent_panel(&self, cx: &App) -> bool;
     fn wants_own_column(&self, cx: &App) -> bool;
+    fn layout_role(&self, cx: &App) -> PanelRole;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
     fn move_to_next_position(&self, window: &mut Window, cx: &mut App) {
         let current_position = self.position(window, cx);
@@ -276,6 +296,10 @@ where
 
     fn wants_own_column(&self, cx: &App) -> bool {
         self.read(cx).wants_own_column()
+    }
+
+    fn layout_role(&self, cx: &App) -> PanelRole {
+        self.read(cx).layout_role()
     }
 
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem> {
@@ -1048,6 +1072,19 @@ impl Dock {
                 {
                     entry.size_state = width;
                 }
+            } else if self.is_open
+                && self.stacks_panels(cx)
+                && let Some(active) = self.active_panel_index
+                && let Some(stacked) = self.stacked_panel_index()
+                && self.panel_entries.get(active).is_some_and(|entry| entry.panel.wants_own_column(cx))
+                && self.panel_entries.get(stacked).is_some_and(|entry| !entry.panel.wants_own_column(cx))
+            {
+                // Two panels show and a third opens: the narrow one (the file
+                // list) gives way, and the full-height one keeps its column.
+                if let Some(entry) = self.panel_entries.get(stacked) {
+                    entry.panel.set_active(false, window, cx);
+                }
+                self.stacked_panel_index = Some(active);
             } else if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(false, window, cx);
             }
@@ -1085,6 +1122,16 @@ impl Dock {
         }
         let active = self.active_panel_index?;
         let stacked = self.stacked_panel_index.filter(|stacked| *stacked != active)?;
+        // The team's activity sits next to the code, with the file list or
+        // the second chat at the window's edge, whichever was opened last.
+        let role = |index: usize| self.panel_role(index, cx);
+        let leads = |index: usize| matches!(role(index), PanelRole::Files | PanelRole::SecondChat);
+        if role(active) == PanelRole::Overview && leads(stacked) {
+            return Some((stacked, active));
+        }
+        if role(stacked) == PanelRole::Overview && leads(active) {
+            return Some((active, stacked));
+        }
         let tall = |index: usize| self.panel_entries.get(index).is_some_and(|entry| entry.panel.wants_own_column(cx));
         match (tall(active), tall(stacked)) {
             (false, true) => Some((active, stacked)),
@@ -1116,6 +1163,54 @@ impl Dock {
         self.is_open
             && (self.active_panel_entry().is_some_and(|entry| entry.panel.panel_id() == panel_id)
                 || self.stacked_entry().is_some_and(|entry| entry.panel.panel_id() == panel_id))
+    }
+
+    /// The second panel on screen, when the dock shows two.
+    pub fn stacked_panel_index(&self) -> Option<usize> {
+        self.stacked_panel_index.filter(|stacked| Some(*stacked) != self.active_panel_index)
+    }
+
+    pub fn panel_role(&self, panel_ix: usize, cx: &App) -> PanelRole {
+        self.panel_entries.get(panel_ix).map(|entry| entry.panel.layout_role(cx)).unwrap_or_default()
+    }
+
+    pub fn panel_index_for_role(&self, role: PanelRole, cx: &App) -> Option<usize> {
+        self.panel_entries.iter().position(|entry| entry.panel.layout_role(cx) == role)
+    }
+
+    /// Whether a panel of this kind is on screen here.
+    pub fn role_is_visible(&self, role: PanelRole, cx: &App) -> bool {
+        self.is_open
+            && [self.active_panel_index, self.stacked_panel_index()]
+                .into_iter()
+                .flatten()
+                .any(|index| self.panel_role(index, cx) == role)
+    }
+
+    /// Puts exactly these panels on screen: `active` alone, or with `other`
+    /// beside it. Nothing happens when that is what shows already.
+    pub fn show_panels(&mut self, active: usize, other: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let other = other.filter(|other| *other != active);
+        let before = [self.active_panel_index, self.stacked_panel_index()];
+        if before == [Some(active), other] {
+            return;
+        }
+        for index in before.into_iter().flatten() {
+            if index != active
+                && Some(index) != other
+                && let Some(entry) = self.panel_entries.get(index)
+            {
+                entry.panel.set_active(false, window, cx);
+            }
+        }
+        self.active_panel_index = Some(active);
+        self.stacked_panel_index = other;
+        if before[0] != Some(active)
+            && let Some(entry) = self.panel_entries.get(active)
+        {
+            entry.panel.set_active(true, window, cx);
+        }
+        cx.notify();
     }
 
     /// Takes one of two stacked panels out of view; the other fills the dock.
@@ -1413,6 +1508,9 @@ impl Dock {
             .h_full()
             .w(outer_width)
             .min_w(px(BESIDE_MIN_WIDTH))
+            // In a dock wider than the two together (the side-by-side layout
+            // with no code showing), both columns take their share.
+            .flex_grow(f32::from(outer_width))
             .flex_shrink(1.)
             .overflow_hidden()
             .child(column(outer));
@@ -1422,7 +1520,7 @@ impl Dock {
         let inner_width = inner.size_state.size.unwrap_or_else(|| inner.panel.default_size(window, cx));
         let inner_column = div()
             .h_full()
-            .flex_grow_1()
+            .flex_grow(f32::from(inner_width))
             .flex_shrink(1.)
             .flex_basis(inner_width)
             .min_w(px(BESIDE_MIN_WIDTH))
@@ -2054,6 +2152,7 @@ pub mod test {
         pub flexible: bool,
         pub activation_priority: u32,
         pub agent: bool,
+        pub role: PanelRole,
     }
     actions!(test_only, [ToggleTestPanel]);
 
@@ -2071,6 +2170,7 @@ pub mod test {
                 flexible: false,
                 activation_priority,
                 agent: false,
+                role: PanelRole::Other,
             }
         }
 
@@ -2111,6 +2211,10 @@ pub mod test {
     impl Panel for TestPanel {
         fn is_agent_panel(&self) -> bool {
             self.agent
+        }
+
+        fn layout_role(&self) -> PanelRole {
+            self.role
         }
 
         fn activation_focus_handle(&self, cx: &App) -> FocusHandle {

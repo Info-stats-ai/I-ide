@@ -5172,6 +5172,11 @@ impl Panel for AgentPanel {
         true
     }
 
+    // In the side-by-side layout it takes the file list's place while open.
+    fn layout_role(&self) -> workspace::dock::PanelRole {
+        workspace::dock::PanelRole::SecondChat
+    }
+
     fn hide_button_setting(&self, _: &App) -> Option<workspace::HideStatusItem> {
         Some(workspace::HideStatusItem::new(|settings| {
             settings.agent.get_or_insert_default().button = Some(false);
