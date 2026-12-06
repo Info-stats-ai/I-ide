@@ -3641,9 +3641,6 @@ pub struct BlueprintPanel {
     sandbox_default_told: bool,
     /// The server passes documents and pictures on whole.
     server_takes_whole_files: bool,
-    /// Whether the server can comment on pull requests (its GitHub App is
-    /// set up): the session menu offers GitHub only then.
-    server_has_github: bool,
     // Whether it also takes ones too big for one message, in parts.
     server_takes_file_parts: bool,
     // A teammate's document or picture arriving in parts, by path and version.
@@ -3745,7 +3742,10 @@ enum SessionForm {
     Join,
     Invite,
     Share,
+    // No way in from the menu since 2026-12-05 (see the session menu).
+    #[allow(dead_code)]
     Preview,
+    #[allow(dead_code)]
     GithubRepo,
     AiSettings,
     /// The owner is asked once more before the session ends for everyone.
@@ -4172,7 +4172,6 @@ impl BlueprintPanel {
                 server_has_safeguards: false,
                 server_confirms_claims: false,
                 server_takes_whole_files: false,
-                server_has_github: false,
                 server_takes_file_parts: false,
                 incoming_file_parts: HashMap::default(),
                 outgoing_file_parts: VecDeque::new(),
@@ -8889,6 +8888,7 @@ impl BlueprintPanel {
         self.send_wire_message(BlueprintMessage::PreviewStart { port }, cx);
     }
 
+    #[allow(dead_code)]
     fn stop_preview_share(&mut self, cx: &mut Context<Self>) {
         self.send_wire_message(BlueprintMessage::PreviewStop, cx);
     }
@@ -16721,7 +16721,6 @@ impl BlueprintPanel {
                     self.server_has_safeguards = features.iter().any(|feature| feature == "context_safeguards");
                     self.server_confirms_claims = features.iter().any(|feature| feature == "claim_requests");
                     self.server_takes_whole_files = features.iter().any(|feature| feature == "file_blob");
-                    self.server_has_github = features.iter().any(|feature| feature == "github_app");
                     self.server_takes_file_parts = features.iter().any(|feature| feature == "file_blob_parts");
                     if self.server_confirms_claims {
                         self.start_confirming_claims(cx);
@@ -16835,6 +16834,12 @@ impl BlueprintPanel {
                     // machine, not only in the window that created the session.
                     if let Some(owner_id) = owner_id {
                         self.is_owner = self.is_own_sender(&owner_id);
+                    }
+                    // The team AI's switch is gone from the menu: a session
+                    // that still had it on is switched off by its owner's
+                    // app, so none is left with a listener nobody can stop.
+                    if self.is_owner && self.agent_listens {
+                        self.send_wire_message(BlueprintMessage::SetAgentListens { on: false }, cx);
                     }
                     // Authoritative from the server, so these also correct
                     // a creator's own locally-typed values if they drifted,
@@ -18808,11 +18813,7 @@ impl BlueprintPanel {
         let connection = self.connection;
         let session_id = self.current_session_id.clone();
         let may_share = self.may_share_files();
-        let sharing_preview = self.sharing_preview;
         let is_owner = self.is_owner;
-        let github_repo = self.github_repo.clone();
-        let server_has_github = self.server_has_github;
-        let agent_listens = self.agent_listens;
         let invite_token = self.invite_token.clone();
         let join_code = self.join_code.clone();
         let joining = self.session_task.is_some();
@@ -18826,7 +18827,6 @@ impl BlueprintPanel {
             .menu(move |window, cx| {
                 let weak_panel = weak_panel.clone();
                 let session_id = session_id.clone();
-                let github_repo = github_repo.clone();
                 let invite_token = invite_token.clone();
                 let join_code = join_code.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
@@ -18875,36 +18875,10 @@ impl BlueprintPanel {
                                 // Members still send single files with the tab's
                                 // Sync button; only the lead sends the lot.
                                 .item(line(IconName::FolderShare, "Share files").disabled(!may_share).handler(action(SessionForm::Share)));
-                            menu = if sharing_preview.is_some() {
-                                let weak_panel = weak_panel.clone();
-                                menu.item(line(IconName::Screen, "Stop sharing app").handler(move |_window, cx| {
-                                    weak_panel.update(cx, |panel, cx| panel.stop_preview_share(cx)).ok();
-                                }))
-                            } else {
-                                menu.item(line(IconName::Screen, "Share app").handler(action(SessionForm::Preview)))
-                            };
-                            if is_owner {
-                                let weak_panel = weak_panel.clone();
-                                menu = menu.item(
-                                    line(if agent_listens { IconName::AudioOn } else { IconName::AudioOff }, "Team AI listens")
-                                        .icon_color(if agent_listens { Color::Accent } else { Color::Muted })
-                                        .handler(move |_window, cx| {
-                                            weak_panel
-                                                .update(cx, |panel, cx| {
-                                                    panel.send_wire_message(BlueprintMessage::SetAgentListens { on: !agent_listens }, cx);
-                                                })
-                                                .ok();
-                                        }),
-                                );
-                                // Only where the server is set up for it: an
-                                // entry that can't do anything isn't shown.
-                                if server_has_github {
-                                    menu = menu.item(
-                                        line(IconName::Github, github_repo.as_deref().unwrap_or("GitHub"))
-                                            .handler(action(SessionForm::GithubRepo)),
-                                    );
-                                }
-                            }
+                            // Sharing a running app, the team AI's switch and the
+                            // GitHub link were here until 2026-12-05: the owner of I
+                            // found them too much for this menu. What they did is
+                            // still in the code, with no way in.
                             menu = menu.separator();
                             if let Some(code) = join_code.clone() {
                                 let link = short_invite_link(&code);
