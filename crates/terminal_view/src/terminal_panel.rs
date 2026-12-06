@@ -1736,6 +1736,9 @@ impl Focusable for TerminalPanel {
     }
 }
 
+/// How wide the terminal starts as a column right of the code.
+const SIDE_COLUMN_WIDTH: f32 = 360.;
+
 impl Panel for TerminalPanel {
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         self.active_pane.focus_handle(cx)
@@ -1784,17 +1787,21 @@ impl Panel for TerminalPanel {
     fn default_size(&self, window: &Window, cx: &App) -> Pixels {
         let settings = TerminalSettings::get_global(cx);
         match self.position(window, cx) {
-            DockPosition::Left | DockPosition::Right => settings.default_width,
+            // A column beside the code, not half the window: files, team
+            // activity, Track, the terminal and the chat all fit side by side.
+            DockPosition::Left | DockPosition::Right => settings.default_width.min(px(SIDE_COLUMN_WIDTH)),
             DockPosition::Bottom => settings.default_height,
         }
     }
 
+    // Beside the code it keeps the width it was given, like the panels
+    // around it, instead of taking a share of the window.
     fn supports_flexible_size(&self) -> bool {
-        true
+        false
     }
 
-    fn has_flexible_size(&self, _window: &Window, cx: &App) -> bool {
-        TerminalSettings::get_global(cx).flexible
+    fn has_flexible_size(&self, _window: &Window, _cx: &App) -> bool {
+        false
     }
 
     fn set_flexible_size(&mut self, flexible: bool, _window: &mut Window, cx: &mut Context<Self>) {

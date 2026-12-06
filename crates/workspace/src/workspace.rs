@@ -2743,20 +2743,35 @@ impl Workspace {
         let Some(outer) = dock.beside_outer_width(window, cx) else {
             return Some(size);
         };
+        let wanted = size + outer;
         let opposite = match dock.position() {
             DockPosition::Left => Some(&self.right_dock),
             DockPosition::Right => Some(&self.left_dock),
             DockPosition::Bottom => None,
         };
-        let opposite_width = opposite
-            .map(|opposite| {
+        // What the other side would take with room to spare: its panel next
+        // to the editor, plus the one at the window's edge when it shows two.
+        let opposite_wanted = opposite
+            .and_then(|opposite| {
                 let opposite = opposite.read(cx);
-                opposite.stored_active_panel_size(window, cx).unwrap_or_default()
-                    + opposite.beside_outer_width(window, cx).unwrap_or_default()
+                if !opposite.is_open() {
+                    return None;
+                }
+                let inner = self.sizing_panel_size(opposite, window, cx)?;
+                Some(inner + opposite.beside_outer_width(window, cx).unwrap_or_default())
             })
             .unwrap_or_default();
-        let room = (self.bounds.size.width - opposite_width - MIN_CENTER_WIDTH).max(px(2. * dock::BESIDE_MIN_WIDTH));
-        Some((size + outer).min(room))
+        let floor = px(2. * dock::BESIDE_MIN_WIDTH);
+        let available = (self.bounds.size.width - MIN_CENTER_WIDTH).max(floor);
+        if wanted + opposite_wanted <= available {
+            return Some(wanted);
+        }
+        // Not enough room for both sides at their own widths: each gives way
+        // in proportion. Capping each side as if the other stood at full
+        // width starved both and left the editor with room nobody used
+        // (files, activity, Track, terminal and chat open at once).
+        let share = available * (wanted / (wanted + opposite_wanted));
+        Some(share.max(floor).min(wanted))
     }
 
     fn sizing_panel_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
@@ -16951,6 +16966,59 @@ mod tests {
             assert!(dock.read(cx).is_open());
             assert!(dock.read(cx).is_panel_visible(chat.panel_id()));
             assert!(!dock.read(cx).is_panel_visible(outline.panel_id()));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_both_sides_give_way_in_proportion(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            // Files and team activity (with Track) on the left; the chat and
+            // the terminal on the right: five columns around the code.
+            let tall = |position, priority, width: f32, cx: &mut Context<Workspace>| {
+                cx.new(|cx| {
+                    let mut panel = TestPanel::new(position, priority, cx);
+                    panel.agent = true;
+                    panel.default_size = px(width);
+                    panel
+                })
+            };
+            let files = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            let activity = tall(DockPosition::Left, 101, 640., cx);
+            let chat = tall(DockPosition::Right, 102, 320., cx);
+            let terminal = tall(DockPosition::Right, 103, 360., cx);
+            workspace.add_panel(files, window, cx);
+            workspace.add_panel(activity, window, cx);
+            workspace.add_panel(chat, window, cx);
+            workspace.add_panel(terminal, window, cx);
+            let (left, right) = (workspace.left_dock().clone(), workspace.right_dock().clone());
+            for dock in [&left, &right] {
+                dock.update(cx, |dock, cx| {
+                    dock.activate_panel(0, window, cx);
+                    dock.set_open(true, window, cx);
+                    dock.activate_panel(1, window, cx);
+                });
+            }
+
+            // A laptop screen: the sides want 940 and 680, and 1232 is free
+            // beside the code. Each used to be cut as if the other stood at
+            // full width, which left 320 and 352 and wasted the rest.
+            workspace.bounds.size.width = px(1512.);
+            let left_width = workspace.dock_size(left.read(cx), window, cx).unwrap();
+            let right_width = workspace.dock_size(right.read(cx), window, cx).unwrap();
+            assert!((left_width + right_width - px(1232.)).abs() < px(1.), "{left_width:?} + {right_width:?}");
+            assert!((left_width / right_width - 940. / 680.).abs() < 0.01, "{left_width:?} : {right_width:?}");
+
+            // With room for everything, each side keeps its own width.
+            workspace.bounds.size.width = px(2560.);
+            assert_eq!(workspace.dock_size(left.read(cx), window, cx), Some(px(940.)));
+            assert_eq!(workspace.dock_size(right.read(cx), window, cx), Some(px(680.)));
         });
     }
 

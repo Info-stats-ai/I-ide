@@ -1416,9 +1416,15 @@ impl Dock {
             .flex_shrink(1.)
             .overflow_hidden()
             .child(column(outer));
+        // Starts from its own width, like the outer one, so a dock too
+        // narrow for both shrinks the two in proportion. Starting from
+        // nothing left it at its minimum while the outer kept everything.
+        let inner_width = inner.size_state.size.unwrap_or_else(|| inner.panel.default_size(window, cx));
         let inner_column = div()
             .h_full()
-            .flex_1()
+            .flex_grow_1()
+            .flex_shrink(1.)
+            .flex_basis(inner_width)
             .min_w(px(BESIDE_MIN_WIDTH))
             .overflow_hidden()
             .child(column(inner));
