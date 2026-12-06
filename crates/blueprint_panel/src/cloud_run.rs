@@ -1183,6 +1183,24 @@ impl Live {
     }
 }
 
+/// How long this computer keeps trying, while awake, to reach a machine
+/// it has lost touch with. Time asleep doesn't count.
+const LONGEST_OUT_OF_REACH: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The pause before looking for the machine again: short when the last
+/// try reached it (a stream that simply ended), longer the more tries in
+/// a row have failed, half a minute at most.
+fn wait_before_retry(failed_in_a_row: u32) -> Duration {
+    match failed_in_a_row {
+        0 => Duration::from_millis(800),
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(5),
+        3 => Duration::from_secs(10),
+        4 => Duration::from_secs(20),
+        _ => Duration::from_secs(30),
+    }
+}
+
 /// Runs one task on a cloud machine, start to hand-back. `progress` gets
 /// what to show while it goes; `answers` brings the person's yes or no to
 /// each [`Progress::NeedsOk`]. Dropping the `progress` receiver stops the
@@ -1270,7 +1288,9 @@ pub async fn run(
         outcome: Outcome::default(),
         first_step_logged: false,
     };
-    let mut reconnects = 0;
+    // How many tries in a row found the machine out of reach, and since when.
+    let mut out_of_reach = 0u32;
+    let mut out_since: Option<Instant> = None;
     'run: loop {
         if progress.is_closed() {
             bail!("stopped");
@@ -1286,7 +1306,19 @@ pub async fn run(
             Ok(response) => Api::checked(response).await.ok(),
             Err(_) => None,
         };
-        if let Ok(listed) = api.get(&format!("/sessions/{session}/events?limit=1000")).await {
+        let listed = tokio::time::timeout(Duration::from_secs(60), api.get(&format!("/sessions/{session}/events?limit=1000"))).await;
+        // Reached: the lid was closed, or the network was away, and is back.
+        if matches!(listed, Ok(Ok(_))) || stream.is_some() {
+            if out_of_reach > 1 {
+                say("Back in touch with the cloud machine…");
+            }
+            out_of_reach = 0;
+            out_since = None;
+        } else {
+            out_of_reach += 1;
+            out_since.get_or_insert_with(Instant::now);
+        }
+        if let Ok(Ok(listed)) = listed {
             let all = listed["data"].as_array().or(listed["events"].as_array()).cloned().unwrap_or_default();
             for event in all {
                 if live.take(event, &mut answers).await? {
@@ -1317,12 +1349,18 @@ pub async fn run(
                 }
             }
         }
-        reconnects += 1;
-        if reconnects > 40 {
-            live.outcome.trouble = Some("The connection to the cloud machine kept dropping.".to_string());
+        // A closed lid or a lost connection doesn't end the run: the machine
+        // keeps working (its spending cap is the service's own), and this
+        // computer catches up from the session's list when it is back.
+        // Only a long stretch awake and out of reach gives up.
+        if out_since.is_some_and(|since| since.elapsed() > LONGEST_OUT_OF_REACH) {
+            live.outcome.trouble = Some("The cloud machine couldn't be reached for two hours.".to_string());
             break;
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        if out_of_reach == 2 {
+            say("Waiting for the connection. The cloud machine keeps working.");
+        }
+        tokio::time::sleep(wait_before_retry(out_of_reach)).await;
     }
     let mut outcome = live.outcome;
 
@@ -1427,6 +1465,18 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_out_of_reach_is_waited_for_patiently() {
+        // A stream that simply ended is picked up again at once.
+        assert_eq!(wait_before_retry(0), Duration::from_millis(800));
+        // Out of reach (the lid is closed, the network is away): the tries
+        // slow down and never stop on their own count.
+        let waits: Vec<u64> = (1..=8).map(|failed| wait_before_retry(failed).as_secs()).collect();
+        assert_eq!(waits, [2, 5, 10, 20, 30, 30, 30, 30]);
+        assert_eq!(wait_before_retry(10_000), Duration::from_secs(30));
+        assert!(LONGEST_OUT_OF_REACH >= Duration::from_secs(60 * 60));
+    }
 
     #[test]
     fn a_project_goes_up_without_its_secrets_and_comes_back_as_files() {

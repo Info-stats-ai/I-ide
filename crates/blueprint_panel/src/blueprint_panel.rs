@@ -4,6 +4,7 @@ mod cloud_run;
 mod crdt_wire;
 mod file_patch;
 mod mcp_server;
+mod pull_request;
 mod team_code;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -2056,6 +2057,9 @@ enum BlueprintMessage {
         // phone with `remote_ok`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        // For "pr": the page where the pull request is opened.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
     },
     PinDecision {
         text: String,
@@ -2607,6 +2611,9 @@ enum ServerNotice {
         id: String,
         allow: bool,
     },
+    // This person, from their phone, asking for the last task's files to
+    // go out as a pull request.
+    RemotePr,
     // A task this person sent from their phone, Slack or Jira, for their
     // AI here.
     RemoteAsk {
@@ -3259,6 +3266,14 @@ pub struct BlueprintPanel {
     ended_sessions: HashSet<String>,
     /// What recent AI runs changed, newest last, for undoing.
     run_changes: Vec<RunChanges>,
+    // A pull request for one run's files: the run being asked about, the
+    // one on its way, and the branch each sent run went out as.
+    pr_asked: Option<u64>,
+    pr_sending: Option<u64>,
+    pr_sent: HashMap<u64, String>,
+    // The last run started from this person's phone that changed files:
+    // the one a pull request asked for from the phone is made of.
+    outside_last_run: Option<u64>,
     ai_replies_pending: usize,
     live_replies: std::collections::BTreeMap<u64, LiveReply>,
     next_live_reply: u64,
@@ -4049,6 +4064,10 @@ impl BlueprintPanel {
                 removed_files: HashSet::default(),
                 ended_sessions: HashSet::default(),
                 run_changes: Vec::new(),
+                pr_asked: None,
+                pr_sending: None,
+                pr_sent: HashMap::default(),
+                outside_last_run: None,
                 ai_replies_pending: 0,
                 live_replies: std::collections::BTreeMap::new(),
                 next_live_reply: 0,
@@ -8473,7 +8492,7 @@ impl BlueprintPanel {
             .take(20)
             .collect();
         self.send_wire_message(
-            BlueprintMessage::RemoteAskUpdate { ask_id: ask_id.to_string(), state: state.to_string(), text, files, id: None },
+            BlueprintMessage::RemoteAskUpdate { ask_id: ask_id.to_string(), state: state.to_string(), text, files, id: None, link: None },
             cx,
         );
     }
@@ -9169,6 +9188,7 @@ impl BlueprintPanel {
                     text: Some(what),
                     files: Vec::new(),
                     id: Some(id.to_string()),
+                    link: None,
                 },
                 cx,
             );
@@ -10561,6 +10581,9 @@ impl BlueprintPanel {
                     }
                     match &outcome {
                         Ok((_, _, written, answer, _)) => {
+                            if !written.is_empty() {
+                                panel.outside_last_run = Some(live_id);
+                            }
                             panel.send_outside_update(ask_id, "done", Some(answer.as_str()), written.clone(), run_id.as_deref(), cx)
                         }
                         Err(error) => {
@@ -10663,6 +10686,92 @@ impl BlueprintPanel {
         }
         let (_, root) = self.project_root(cx)?;
         std::fs::read_to_string(root.join(path)).ok().map(shared_text)
+    }
+
+    /// Sends one run's files to the project's remote as a branch of their
+    /// own and opens the page for a pull request, with this computer's own
+    /// git. Nothing here is checked out, staged or committed, and nothing
+    /// goes through I's server.
+    fn send_pull_request(&mut self, run: u64, cx: &mut Context<Self>) {
+        self.send_pull_request_for(run, false, cx);
+    }
+
+    /// Tells this person's phone how sending a pull request went.
+    fn tell_phone_of_pull_request(&mut self, text: String, link: Option<String>, cx: &mut Context<Self>) {
+        self.send_wire_message(
+            BlueprintMessage::RemoteAskUpdate {
+                ask_id: "phone".to_string(),
+                state: "pr".to_string(),
+                text: Some(text),
+                files: Vec::new(),
+                id: None,
+                link,
+            },
+            cx,
+        );
+    }
+
+    /// `for_phone`: asked for from this person's phone, so the page goes
+    /// there instead of opening in this computer's browser.
+    fn send_pull_request_for(&mut self, run: u64, for_phone: bool, cx: &mut Context<Self>) {
+        self.pr_asked = None;
+        let found = self.project_root(cx).map(|(_, root)| root).zip(self.run_changes.iter().find(|changes| changes.id == run && !changes.undone));
+        let Some((root, changes)) = found else {
+            if for_phone {
+                self.tell_phone_of_pull_request("There are no changed files from that task to send.".to_string(), None, cx);
+            }
+            return;
+        };
+        let files: Vec<String> = changes
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .filter(|path| !is_sensitive_path(path) && !path_is_private(path, &self.private_paths))
+            .collect();
+        let said = self.live_replies.get(&run).map(|reply| reply.text.to_string()).unwrap_or_default();
+        let (title, body) = pull_request::title_and_body(&redact_secrets(&said), &files);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| format!("{:04x}", since.as_secs() & 0xffff))
+            .unwrap_or_default();
+        let branch = pull_request::branch_name(&title, &unique);
+        self.pr_sending = Some(run);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let sent = cx.background_spawn(async move { pull_request::send_as_branch(&root, &files, &branch, &title, &body) }).await;
+            this.update(cx, |panel, cx| {
+                panel.pr_sending = None;
+                match sent {
+                    Ok(sent) => {
+                        let note = match (&sent.page, for_phone) {
+                            (Some(_), true) => format!("Sent as branch {}.", sent.branch),
+                            (Some(page), false) => {
+                                cx.open_url(page);
+                                format!("Sent as branch {}. The page for the pull request is open in your browser.", sent.branch)
+                            }
+                            (None, _) => format!("Sent to origin as branch {}. Open the pull request where your project is hosted.", sent.branch),
+                        };
+                        panel.pr_sent.insert(run, sent.branch.clone());
+                        if for_phone {
+                            panel.tell_phone_of_pull_request(note.clone(), sent.page.clone(), cx);
+                            panel.push_notice(NoticeTone::Info, format!("From your phone: {note}").into(), cx);
+                        } else {
+                            panel.push_notice(NoticeTone::Info, note.into(), cx);
+                        }
+                    }
+                    Err(error) => {
+                        let note = format!("The pull request wasn't opened: {error}.");
+                        if for_phone {
+                            panel.tell_phone_of_pull_request(note.clone(), None, cx);
+                        }
+                        panel.push_notice(NoticeTone::Problem, note.into(), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Run `run` changed `path` from `before` to `after`. The first change
@@ -17195,6 +17304,23 @@ impl BlueprintPanel {
                     }
                 }
                 ServerNotice::SessionEnded { user_id } => self.session_was_ended(user_id, cx),
+                ServerNotice::RemotePr => {
+                    // Only while tasks from the phone are allowed here, and
+                    // only the files of a task that came from it.
+                    let allowed = self.phone_tasks_until.is_some_and(|until| std::time::Instant::now() < until);
+                    match self.outside_last_run.filter(|_| allowed) {
+                        Some(run) => self.send_pull_request_for(run, true, cx),
+                        None => self.tell_phone_of_pull_request(
+                            if allowed {
+                                "There is no finished task from your phone with changed files to send.".to_string()
+                            } else {
+                                "On your computer, choose Open on phone in the session menu first.".to_string()
+                            },
+                            None,
+                            cx,
+                        ),
+                    }
+                }
                 ServerNotice::RemoteOk { id, allow } => {
                     // Only while a task from outside is running, and only
                     // for a step that is really waiting.
@@ -17941,6 +18067,9 @@ impl BlueprintPanel {
                 };
                 let count = changes.files.len();
                 let undone = changes.undone;
+                let (asking, sending) = (self.pr_asked == Some(run), self.pr_sending == Some(run));
+                let sent_as = self.pr_sent.get(&run).cloned();
+                let in_git = !self.current_branch(cx).is_empty();
                 let files = if count == 1 {
                     changes.files[0].path.rsplit('/').next().unwrap_or_default().to_string()
                 } else {
@@ -17953,12 +18082,55 @@ impl BlueprintPanel {
                     .gap_1p5()
                     .child(Icon::new(if undone { IconName::Undo } else { IconName::Pencil }).size(IconSize::XSmall).color(Color::Muted))
                     .child(
-                        Label::new(if undone { format!("{files} put back") } else { format!("Your AI changed {files}") })
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
+                        Label::new(if undone {
+                            format!("{files} put back")
+                        } else if asking {
+                            format!("Send {files} to origin as a new branch and open a pull request?")
+                        } else {
+                            format!("Your AI changed {files}")
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
                     )
                     .child(div().flex_1())
+                    // A pull request with these files, from this computer's
+                    // own git: asked once more before anything is pushed.
+                    .when(!undone && in_git, |this| {
+                        if sending {
+                            this.child(Label::new("Sending…").size(LabelSize::XSmall).color(Color::Muted))
+                        } else if asking {
+                            this.child(
+                                Button::new(SharedString::from(format!("blueprint_run_pr_send_{run}")), "Send")
+                                    .label_size(LabelSize::XSmall)
+                                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                    .on_click(cx.listener(move |panel, _, _, cx| panel.send_pull_request(run, cx))),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("blueprint_run_pr_cancel_{run}")), "Cancel")
+                                    .label_size(LabelSize::XSmall)
+                                    .style(ButtonStyle::Subtle)
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        panel.pr_asked = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        } else {
+                            this.child(
+                                IconButton::new(SharedString::from(format!("blueprint_run_pr_{run}")), IconName::PullRequest)
+                                    .icon_size(IconSize::XSmall)
+                                    .icon_color(if sent_as.is_some() { Color::Accent } else { Color::Muted })
+                                    .tooltip(Tooltip::text(match &sent_as {
+                                        Some(branch) => format!("Sent as {branch} · send again"),
+                                        None => "Open a pull request with these files".to_string(),
+                                    }))
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        panel.pr_asked = Some(run);
+                                        cx.notify();
+                                    })),
+                            )
+                        }
+                    })
                     .child(
                         IconButton::new(
                             SharedString::from(format!("blueprint_run_undo_{run}")),
