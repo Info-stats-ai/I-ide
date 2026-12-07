@@ -3271,6 +3271,8 @@ pub struct BlueprintPanel {
     run_changes: Vec<RunChanges>,
     // A pull request for one run's files: the run being asked about, the
     // one on its way, and the branch each sent run went out as.
+    // How much one cloud run may spend: the person's own choice.
+    cloud_cap_cents: u32,
     pr_asked: Option<u64>,
     pr_sending: Option<u64>,
     pr_sent: HashMap<u64, String>,
@@ -4067,6 +4069,13 @@ impl BlueprintPanel {
                 removed_files: HashSet::default(),
                 ended_sessions: HashSet::default(),
                 run_changes: Vec::new(),
+                cloud_cap_cents: db::kvp::KeyValueStore::global(cx)
+                    .read_kvp(CLOUD_CAP_KEY)
+                    .log_err()
+                    .flatten()
+                    .and_then(|saved| saved.parse().ok())
+                    .filter(|cap| CLOUD_RUN_CAPS.contains(cap))
+                    .unwrap_or(CLOUD_RUN_CAP_CENTS),
                 pr_asked: None,
                 pr_sending: None,
                 pr_sent: HashMap::default(),
@@ -6436,6 +6445,16 @@ impl BlueprintPanel {
             && family(agent).is_some()
             && family(asking_agent).is_some()
             && family(agent) != family(asking_agent)
+    }
+
+    fn set_cloud_cap(&mut self, cents: u32, cx: &mut Context<Self>) {
+        if self.cloud_cap_cents == cents || !CLOUD_RUN_CAPS.contains(&cents) {
+            return;
+        }
+        self.cloud_cap_cents = cents;
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        db::write_and_log(cx, move || async move { kvp.write_kvp(CLOUD_CAP_KEY.to_string(), cents.to_string()).await });
+        cx.notify();
     }
 
     fn set_ais_together(&mut self, together: bool, cx: &mut Context<Self>) {
@@ -9662,13 +9681,22 @@ impl BlueprintPanel {
                 let (mut model_ms, mut tool_ms, mut waiting_ms, mut steps) = (0u128, 0u128, 0u128, 0usize);
                 let mut file_context = String::new();
                 let mut user_content: Vec<MessageContent> = Vec::new();
+                // What goes up with a cloud task: the text of attached files
+                // and documents. (A picture can't be put in front of the
+                // machine's AI yet; the person is told.)
+                let mut cloud_attached: Vec<(String, String)> = Vec::new();
+                let mut cloud_pictures = 0usize;
                 for attachment in attachments {
                     match attachment {
                         PendingAttachment::Image { name, image } => {
                             file_context.push_str(&format!("[Attached image: {name}]\n"));
                             user_content.push(MessageContent::Image(image));
+                            cloud_pictures += 1;
                         }
                         PendingAttachment::File { name, content } => {
+                            if mode == ChatMode::Cloud {
+                                cloud_attached.push((name.to_string(), content.clone()));
+                            }
                             file_context.push_str(&format!("[Attached file: {name}]\n```\n{content}\n```\n\n"));
                         }
                     }
@@ -9747,6 +9775,19 @@ impl BlueprintPanel {
                     let Some(root) = root else {
                         anyhow::bail!("Open a project folder first: a cloud run works on a copy of it.");
                     };
+                    if cloud_pictures > 0 {
+                        this.update(cx, |panel, cx| {
+                            panel.push_notice(
+                                NoticeTone::Info,
+                                "Pictures stay on this computer: a cloud machine gets attached files and documents, as text.".into(),
+                                cx,
+                            )
+                        })?;
+                    }
+                    // The model the person chose for their chat, and their
+                    // own cap for a run.
+                    let cloud_model = model.id.0.to_string();
+                    let cloud_cap = this.update(cx, |panel, _| panel.cloud_cap_cents)?;
                     // Continuing from a step of an earlier cloud run: that
                     // run's changes come off this computer first, and what
                     // it had written up to the step is put back on the
@@ -9810,13 +9851,14 @@ impl BlueprintPanel {
                     let (answer, answers) = futures::channel::mpsc::unbounded();
                     let request = cloud_run::RunRequest {
                         api_key: api_key.clone(),
-                        model: model.id.0.to_string(),
+                        model: cloud_model,
                         task: cloud_task,
                         replay,
                         archive,
-                        cap_cents: CLOUD_RUN_CAP_CENTS,
+                        cap_cents: cloud_cap,
                         saved,
                         left_behind,
+                        attached: std::mem::take(&mut cloud_attached),
                     };
                     let mut machine: Option<String> = None;
                     let running = Tokio::spawn_result(cx, cloud_run::run(request, progress, answers));
@@ -19258,6 +19300,24 @@ impl BlueprintPanel {
                         "Together, each knows what the other was asked, is doing and changed. Either way they never edit the same function at once.",
                         cx,
                     ))
+                    .child(heading("Cloud machine"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(choice("blueprint_cloud_cap_10", "10¢ a run", self.cloud_cap_cents == 10).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_cloud_cap(10, cx)),
+                            ))
+                            .child(choice("blueprint_cloud_cap_25", "25¢", self.cloud_cap_cents == 25).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_cloud_cap(25, cx)),
+                            ))
+                            .child(choice("blueprint_cloud_cap_100", "$1", self.cloud_cap_cents == 100).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_cloud_cap(100, cx)),
+                            )),
+                    )
+                    .child(muted_text(
+                        "A cloud run uses the model your chat is set to. It stops at its cap and hands back what it has.",
+                        cx,
+                    ))
                     .child(heading("What your agents share with the team"))
                     .child(h_flex().gap_1().flex_wrap().children(SharingLevel::ALL.iter().map(|level| {
                         let level = *level;
@@ -26475,6 +26535,15 @@ const PHONE_LINK_LASTS: std::time::Duration = std::time::Duration::from_secs(12 
 
 /// The most one cloud run may spend, in cents, at Claude's listed prices.
 const CLOUD_RUN_CAP_CENTS: u32 = 100;
+/// The caps a person can pick for one cloud run, in cents.
+const CLOUD_RUN_CAPS: [u32; 3] = [10, 25, 100];
+const CLOUD_CAP_KEY: &str = "blueprint_cloud_cap_cents";
+
+/// A run's cost in plain words. The service counts in whole cents, so a
+/// small run comes back as nothing: that is "under 1 cent", not free.
+fn cloud_cost_words(cost_usd: f64) -> String {
+    if cost_usd < 0.01 { "under 1 cent".to_string() } else { format!("about ${cost_usd:.2}") }
+}
 
 /// Where what Claude's service keeps between cloud runs is remembered, per
 /// Claude key (named by a hash of it, never the key).
@@ -26672,10 +26741,7 @@ fn cloud_hand_back(
         answer.push_str(&format!("\n\nNot brought back (they aren't text): {}.", list(&not_text)));
     }
     if outcome.stopped_at_cap {
-        answer.push_str(&format!(
-            "\n\nIt reached this run's spending cap (${:.2}) and stopped there.",
-            CLOUD_RUN_CAP_CENTS as f64 / 100.
-        ));
+        answer.push_str("\n\nIt reached this run's spending cap and stopped there. The cap is under AI & sharing in the session menu.");
     }
     if let Some(trouble) = outcome.trouble {
         answer.push_str(&format!("\n\n{trouble}"));
@@ -26689,7 +26755,7 @@ fn cloud_hand_back(
         format!("{} s", outcome.seconds)
     };
     answer.push_str(&match outcome.cost_usd {
-        Some(cost) => format!("\n\nCloud machine: {time}, about ${cost:.2}."),
+        Some(cost) => format!("\n\nCloud machine: {time}, {}.", cloud_cost_words(cost)),
         None => format!("\n\nCloud machine: {time}."),
     });
     (steps, answer)
@@ -30300,6 +30366,15 @@ mod tests {
         assert_eq!(committed_content(&root, "shop/new_file.py", &mut async_cx).await, None, "not committed");
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(committed_content(outside.path(), "a.py", &mut async_cx).await, None, "no git here");
+    }
+
+    #[test]
+    fn a_cloud_runs_cost_is_said_in_plain_words() {
+        // The service counts in whole cents: a small run isn't free.
+        assert_eq!(cloud_cost_words(0.0), "under 1 cent");
+        assert_eq!(cloud_cost_words(0.05), "about $0.05");
+        assert_eq!(cloud_cost_words(0.35), "about $0.35");
+        assert!(CLOUD_RUN_CAPS.contains(&CLOUD_RUN_CAP_CENTS));
     }
 
     #[test]
