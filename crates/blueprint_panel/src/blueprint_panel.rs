@@ -8527,7 +8527,7 @@ impl BlueprintPanel {
                     } else {
                         panel.push_notice(
                             NoticeTone::Info,
-                            "Link copied. Open it on your phone: for 12 hours it follows this session and can give your AI here a task (Ask, Plan, Agent or Cloud). Keep it to yourself.".into(),
+                            "Link copied. Open it on your phone: for 12 hours it follows this session and can give your AI a task. Keep it to yourself.".into(),
                             cx,
                         );
                     }
@@ -8954,7 +8954,7 @@ impl BlueprintPanel {
     /// in this chat, that a message can wait its turn.
     fn refresh_composer_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ai_running_in(&self.active_chat) {
-            let hint = format!("{} to queue for when your AI is done…", queue_keys());
+            let hint = format!("{} to send when your AI is done…", queue_keys());
             self.chat_input_editor.update(cx, |editor, cx| editor.set_placeholder_text(&hint, window, cx));
         } else if CollabModeSetting::is_multi_user(cx) {
             self.set_compose_mode(self.current_compose_mode(), window, cx);
@@ -9973,7 +9973,7 @@ impl BlueprintPanel {
                         this.update(cx, |panel, cx| {
                             panel.push_notice(
                                 NoticeTone::Info,
-                                "Pictures stay on this computer: a cloud machine gets attached files and documents, as text.".into(),
+                                "Pictures stay on this computer. Files and documents go up as text.".into(),
                                 cx,
                             )
                         })?;
@@ -10232,11 +10232,12 @@ impl BlueprintPanel {
                         }
                     }
                     // Off the main thread: it reads files and may merge them.
+                    let solo = this.update(cx, |_, cx| !CollabModeSetting::is_multi_user(cx))?;
                     let (steps, answer) = cx
                         .background_executor()
                         .spawn({
                             let root = root.clone();
-                            async move { cloud_hand_back(outcome, &root, &sent, &archive_file, &left_out, live_id) }
+                            async move { cloud_hand_back(outcome, &root, &sent, &archive_file, &left_out, live_id, solo) }
                         })
                         .await;
                     drop(archive_kept);
@@ -14783,7 +14784,7 @@ impl BlueprintPanel {
                     self.show_toast(
                         NoticeTone::Info,
                         format!(
-                            "Some tests need {}, which isn't installed on this computer, so they weren't run here.",
+                            "Tests not run here: {} isn't installed on this computer.",
                             new_to_them.join(", ")
                         )
                         .into(),
@@ -19612,7 +19613,7 @@ impl BlueprintPanel {
                             )),
                     )
                     .child(muted_text(
-                        "A cloud run uses the model your chat is set to. It stops at its cap and hands back what it has. Kept going, the machine finishes while I is closed: its copy of your project stays there until you open I again, and the changes come in then.",
+                        "A run stops at that cost and hands back what it has. Keep going: it finishes while I is closed, and its changes come in when you open I again.",
                         cx,
                     ))
                     .child(heading("What your agents share with the team"))
@@ -24178,7 +24179,7 @@ impl BlueprintPanel {
                         IconButton::new(SharedString::from(format!("blueprint_remove_queued_{index}")), IconName::Close)
                             .icon_size(IconSize::XSmall)
                             .icon_color(Color::Muted)
-                            .tooltip(Tooltip::text("Take it off the queue"))
+                            .tooltip(Tooltip::text("Remove"))
                             .on_click(cx.listener(move |panel, _, _window, cx| {
                                 if index < panel.queued_messages.len() {
                                     panel.queued_messages.remove(index);
@@ -26996,6 +26997,7 @@ fn cloud_hand_back(
     archive_file: &std::path::Path,
     left_out: &[String],
     live_id: u64,
+    solo: bool,
 ) -> (Vec<LanguageModelToolUse>, String) {
     let as_sent = |path: &str| {
         let now = std::fs::read(root.join(path)).ok().map(|bytes| cloud_run::content_hash(&bytes));
@@ -27112,7 +27114,11 @@ fn cloud_hand_back(
         answer.push_str(&format!("\n\nNot brought back (they aren't text): {}.", list(&not_text)));
     }
     if outcome.stopped_at_cap {
-        answer.push_str("\n\nIt reached this run's spending cap and stopped there. The cap is under AI & sharing in the session menu.");
+        answer.push_str(if solo {
+            "\n\nIt stopped at this run's cost limit. Raise it in the shield menu by the message box."
+        } else {
+            "\n\nIt stopped at this run's cost limit. Raise it under AI & sharing in the session menu."
+        });
     }
     if let Some(trouble) = outcome.trouble {
         answer.push_str(&format!("\n\n{trouble}"));

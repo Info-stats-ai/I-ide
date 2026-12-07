@@ -732,7 +732,7 @@ pub fn pack_project(root: &Path, keep_here: &dyn Fn(&str) -> bool) -> Result<Pac
         .arg("-T")
         .arg(&list_file)
         .output()
-        .context("couldn't run tar to pack the project")?;
+        .context("couldn't pack the project")?;
     if !packed.status.success() {
         bail!("packing the project failed: {}", String::from_utf8_lossy(&packed.stderr).trim());
     }
@@ -755,7 +755,7 @@ pub fn unpack_changes(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         .arg("-C")
         .arg(&folder)
         .output()
-        .context("couldn't run tar to unpack the changes")?;
+        .context("couldn't unpack the changes")?;
     if !unpacked.status.success() {
         bail!("unpacking the changes failed: {}", String::from_utf8_lossy(&unpacked.stderr).trim());
     }
@@ -1361,7 +1361,7 @@ impl Live {
                     return Ok(true);
                 }
                 self.outcome.stopped_at_cap = true;
-                self.progress.unbounded_send(Progress::Status("At the spending cap: bringing back what is done…".to_string())).ok();
+                self.progress.unbounded_send(Progress::Status("At the cost limit: bringing back what is done…".to_string())).ok();
                 let raised = (self.cap_cents + HAND_BACK_ALLOWANCE_CENTS).to_string();
                 let resumed = self
                     .api
