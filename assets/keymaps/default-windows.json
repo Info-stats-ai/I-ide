@@ -984,6 +984,12 @@
     },
   },
   {
+    "context": "BlueprintPanel > Editor && mode == auto_height",
+    "bindings": {
+      "ctrl-enter": "menu::SecondaryConfirm"
+    }
+  },
+  {
     "context": "TeamActivityPanel",
     "bindings": {
       "ctrl-c": "blueprint_panel::CopyActivity"

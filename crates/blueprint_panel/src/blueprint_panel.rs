@@ -1566,6 +1566,13 @@ pub async fn add_at_startup(workspace: WeakEntity<Workspace>, mut cx: AsyncWindo
 }
 
 pub fn init(cx: &mut App) {
+    // A cloud run that was asked to go on without the app is left alone
+    // when the app quits; Stop still ends it.
+    cx.on_app_quit(|_| {
+        cloud_run::APP_QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+        async {}
+    })
+    .detach();
     // A PDF, a Word file, slides or a spreadsheet opens as the text in it.
     workspace::register_project_item::<DocumentView>(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
@@ -1581,8 +1588,10 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         // Someone who turned I-mode on expects the panel back after a
         // restart; solo setups keep the stock layout until it's asked for.
+        // In Solo too when a cloud run was left going at the last quit: the
+        // Cloud box opens to pick it up.
         if let Some(window) = window
-            && CollabModeSetting::is_multi_user(cx)
+            && (CollabModeSetting::is_multi_user(cx) || !cloud_run::kept_runs(&cloud_runs_folder()).is_empty())
         {
             cx.spawn_in(window, async move |this, cx| {
                 let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
@@ -2976,6 +2985,25 @@ fn load_ai_permissions(cx: &App) -> SavedAiPermissions {
         .unwrap_or_default()
 }
 
+/// A message held back until this person's AI has finished in its chat.
+#[derive(Clone, Debug, PartialEq)]
+struct QueuedMessage {
+    chat: String,
+    text: String,
+    /// Who it was written for: the team (`None`) or the AI in a mode.
+    mode: Option<ChatMode>,
+}
+
+/// A message's first line, for where there is room for one.
+fn first_line_of(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_string()
+}
+
+/// The keys that queue a message, as they read on this computer.
+fn queue_keys() -> &'static str {
+    if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl+Enter" }
+}
+
 /// An image or file that the user has staged to attach to their next message.
 #[derive(Clone)]
 enum PendingAttachment {
@@ -3273,6 +3301,16 @@ pub struct BlueprintPanel {
     // one on its way, and the branch each sent run went out as.
     // How much one cloud run may spend: the person's own choice.
     cloud_cap_cents: u32,
+    // Whether a cloud run goes on when the app quits (it is picked up at
+    // the next launch), and the run now being picked up, if one is.
+    cloud_keep_going: bool,
+    cloud_resume: Option<cloud_run::KeptRun>,
+    // Packages the person has been told their tests need and this computer
+    // doesn't have: said once each, not after every change.
+    missing_packages_told: HashSet<String>,
+    // Messages written while this person's AI was working, held until it
+    // is done: each goes out, in order, when its chat's run ends.
+    queued_messages: Vec<QueuedMessage>,
     pr_asked: Option<u64>,
     pr_sending: Option<u64>,
     pr_sent: HashMap<u64, String>,
@@ -3864,6 +3902,7 @@ impl BlueprintPanel {
         workspace.update_in(&mut cx, |workspace, window, cx| {
             let panel = Self::new(workspace, window, cx);
             panel.update(cx, |panel, cx| panel.check_disk_encryption(cx));
+            panel.update(cx, |panel, cx| panel.pick_up_kept_cloud_run(window, cx));
             // Track compares each person's copy with main: this person's
             // side of it is told whenever it changes.
             cx.observe(&panel, |_, panel, cx| panel.update(cx, |panel, cx| panel.report_track(cx))).detach();
@@ -4069,6 +4108,10 @@ impl BlueprintPanel {
                 removed_files: HashSet::default(),
                 ended_sessions: HashSet::default(),
                 run_changes: Vec::new(),
+                missing_packages_told: HashSet::default(),
+                queued_messages: Vec::new(),
+                cloud_keep_going: db::kvp::KeyValueStore::global(cx).read_kvp(CLOUD_KEEP_GOING_KEY).log_err().flatten().as_deref() == Some("true"),
+                cloud_resume: None,
                 cloud_cap_cents: db::kvp::KeyValueStore::global(cx)
                     .read_kvp(CLOUD_CAP_KEY)
                     .log_err()
@@ -6457,6 +6500,65 @@ impl BlueprintPanel {
         cx.notify();
     }
 
+    fn set_cloud_keep_going(&mut self, keep_going: bool, cx: &mut Context<Self>) {
+        if self.cloud_keep_going == keep_going {
+            return;
+        }
+        self.cloud_keep_going = keep_going;
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        db::write_and_log(cx, move || async move { kvp.write_kvp(CLOUD_KEEP_GOING_KEY.to_string(), keep_going.to_string()).await });
+        cx.notify();
+    }
+
+    /// A cloud run that was left going when the app last closed, for this
+    /// project: picked up again, so that its steps show and its changes
+    /// come in. Called once, at launch.
+    fn pick_up_kept_cloud_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cloud_run::kept_runs(&cloud_runs_folder()).is_empty() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            // The project's folder and the AI's key are there a moment
+            // after launch, not at once.
+            for _ in 0..40 {
+                cx.background_executor().timer(std::time::Duration::from_millis(750)).await;
+                let ready = this.update(cx, |panel, cx| {
+                    panel.project_root(cx).is_some()
+                        && (panel.selected_model.is_some() || LanguageModelRegistry::read_global(cx).default_model().is_some())
+                })?;
+                if ready {
+                    break;
+                }
+            }
+            this.update_in(cx, |panel, window, cx| {
+                let Some((_, root)) = panel.project_root(cx) else {
+                    return;
+                };
+                let root = root.to_string_lossy().to_string();
+                let Some(kept) = cloud_run::kept_runs(&cloud_runs_folder()).into_iter().find(|run| run.root == root) else {
+                    return;
+                };
+                if CollabModeSetting::is_multi_user(cx) {
+                    panel.set_compose_mode(Some(ChatMode::Cloud), window, cx);
+                }
+                // The panel comes up, so the person sees it happen. (Once
+                // this update is over: opening it reads the panel.)
+                if let Some(workspace) = panel.workspace.upgrade() {
+                    window.defer(cx, move |window, cx| {
+                        workspace.update(cx, |workspace, cx| workspace.open_panel::<BlueprintPanel>(window, cx));
+                    });
+                }
+                panel.push_notice(NoticeTone::Info, "A cloud run went on while I was closed. Picking it up:".into(), cx);
+                let sender = panel.local_sender_id();
+                panel.push_local_only(LocalOnlyEntry::Chat { sender, text: kept.task.clone().into() }, cx);
+                let task = kept.task.clone();
+                panel.cloud_resume = Some(kept);
+                panel.ask_ai(task, window, cx);
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn set_ais_together(&mut self, together: bool, cx: &mut Context<Self>) {
         if self.ais_together == together {
             return;
@@ -8798,6 +8900,81 @@ impl BlueprintPanel {
         self.ask_ai(prompt, window, cx);
     }
 
+    /// Cmd/Ctrl+Enter in the message box: while this person's AI is working
+    /// in this chat, the message waits its turn; otherwise it just goes.
+    fn secondary_confirm(&mut self, _: &menu::SecondaryConfirm, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_input_editor.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if self.ai_running_in(&self.active_chat) {
+            self.queue_chat(window, cx);
+        } else {
+            self.send_chat(window, cx);
+        }
+    }
+
+    fn queue_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat_input_editor.read(cx).text(cx).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.chat_input_editor.update(cx, |editor, cx| editor.clear(window, cx));
+        if self.composer_expanded {
+            self.set_composer_expanded(false, window, cx);
+        }
+        let mode = self.current_compose_mode();
+        self.queued_messages.push(QueuedMessage { chat: self.active_chat.clone(), text, mode });
+        cx.notify();
+    }
+
+    /// The first message waiting in the chat on screen goes out, if this
+    /// person's AI is no longer working there.
+    fn send_next_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_running_in(&self.active_chat) {
+            return;
+        }
+        let Some(at) = self.queued_messages.iter().position(|queued| queued.chat == self.active_chat) else {
+            return;
+        };
+        let queued = self.queued_messages.remove(at);
+        // What the person is typing now stays theirs: it is put back after.
+        let typing = self.chat_input_editor.read(cx).text(cx);
+        let mode_now = self.current_compose_mode();
+        self.set_compose_mode(queued.mode, window, cx);
+        self.chat_input_editor.update(cx, |editor, cx| editor.set_text(queued.text, window, cx));
+        self.send_chat(window, cx);
+        self.set_compose_mode(mode_now, window, cx);
+        if !typing.is_empty() {
+            self.chat_input_editor.update(cx, |editor, cx| editor.set_text(typing, window, cx));
+        }
+        self.refresh_composer_hint(window, cx);
+    }
+
+    /// The message box says what it will do: while this person's AI works
+    /// in this chat, that a message can wait its turn.
+    fn refresh_composer_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_running_in(&self.active_chat) {
+            let hint = format!("{} to queue for when your AI is done…", queue_keys());
+            self.chat_input_editor.update(cx, |editor, cx| editor.set_placeholder_text(&hint, window, cx));
+        } else if CollabModeSetting::is_multi_user(cx) {
+            self.set_compose_mode(self.current_compose_mode(), window, cx);
+        } else {
+            self.set_solo_placeholder(window, cx);
+        }
+    }
+
+    /// The same, from where there is no window at hand (Stop).
+    fn refresh_composer_hint_soon(&self, cx: &mut Context<Self>) {
+        let (handle, this) = (self.window_handle, cx.entity().downgrade());
+        cx.defer(move |cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |panel, cx| panel.refresh_composer_hint(window, cx)).ok();
+                })
+                .ok();
+        });
+    }
+
     fn set_solo_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_input_editor.update(cx, |editor, cx| {
             editor.set_placeholder_text("Give your AI a task for its own machine in the cloud…", window, cx)
@@ -9156,6 +9333,9 @@ impl BlueprintPanel {
             return;
         }
         self.ai_replies_pending = self.ai_replies_pending.saturating_sub(stopped.len());
+        // Stopped by hand: what was waiting for this run doesn't go out by
+        // itself. It stays in view, to send or to take off.
+        self.refresh_composer_hint_soon(cx);
         for (live_id, _) in &stopped {
             self.finish_live_reply(*live_id, cx);
             self.offer_run_undo(*live_id, cx);
@@ -9764,13 +9944,27 @@ impl BlueprintPanel {
                     let Some(api_key) = claude_key else {
                         anyhow::bail!("Cloud runs work with your own Claude key. Pick a Claude model that uses your key, then send this again.");
                     };
-                    let (root, private_paths, saved, left_behind) = this.update(cx, |panel, cx| {
+                    let (root, private_paths, saved, left_behind, keep_going, resume) = this.update(cx, |panel, cx| {
                         // Machines of this window's own runs that are still
                         // going aren't left behind: only ones nobody follows.
+                        // Nor are runs that were asked to go on without the
+                        // app: those wait to be picked up.
                         let following = panel.cloud_machines_followed.clone();
-                        let left_behind: Vec<(String, String)> =
-                            cloud_machines(&api_key, cx).into_iter().filter(|(session, _)| !following.contains(session)).collect();
-                        (panel.project_root(cx).map(|(_, root)| root), panel.private_paths.clone(), cloud_saved_ids(&api_key, cx), left_behind)
+                        let kept: HashSet<String> = cloud_run::kept_runs(&cloud_runs_folder()).into_iter().map(|run| run.session).collect();
+                        let left_behind: Vec<(String, String)> = cloud_machines(&api_key, cx)
+                            .into_iter()
+                            .filter(|(session, _)| !following.contains(session) && !kept.contains(session))
+                            .collect();
+                        // Picking up a run from before, when this is its task.
+                        let resume = panel.cloud_resume.take_if(|kept| kept.task == prompt);
+                        (
+                            panel.project_root(cx).map(|(_, root)| root),
+                            panel.private_paths.clone(),
+                            cloud_saved_ids(&api_key, cx),
+                            left_behind,
+                            panel.cloud_keep_going,
+                            resume,
+                        )
                     })?;
                     let Some(root) = root else {
                         anyhow::bail!("Open a project folder first: a cloud run works on a copy of it.");
@@ -9827,26 +10021,54 @@ impl BlueprintPanel {
                         panel.cloud_trails.insert(live_id, CloudTrail { task: cloud_task.clone(), steps: replay.clone() });
                         // What is open and unsaved goes up too.
                         panel.save_pending_agent_edits(cx);
-                        panel.set_live_status(live_id, "Packing the project…", cx)
+                        panel.set_live_status(live_id, if resume.is_some() { "Picking up the cloud run from before…" } else { "Packing the project…" }, cx)
                     })?;
                     let cloud_started = std::time::Instant::now();
-                    let packed = cx
-                        .background_executor()
-                        .spawn({
-                            let root = root.clone();
-                            async move {
-                                cloud_run::pack_project(&root, &|path| is_sensitive_path(path) || path_is_private(path, &private_paths))
-                            }
-                        })
-                        .await?;
-                    let cloud_run::Packed { archive, hashes: sent, left_out, kept: archive_kept } = packed;
-                    let archive_file = archive_kept.path().join("project.tgz");
-                    log::info!(
-                        "I cloud run: packed {} files into {} KB in {} ms",
-                        sent.len(),
-                        archive.len() / 1024,
-                        cloud_started.elapsed().as_millis()
-                    );
+                    // What went up, what each file held then, and where
+                    // that copy is kept on this computer. A run picked up
+                    // from before reads all three from what was kept.
+                    let (archive, sent, left_out, archive_file, archive_kept) = match &resume {
+                        Some(kept) => {
+                            let archive_file = cloud_run::KeptRun::archive(&cloud_runs_folder(), &kept.session);
+                            let sent = cx
+                                .background_executor()
+                                .spawn({
+                                    let archive_file = archive_file.clone();
+                                    async move {
+                                        let files = cloud_run::unpack_changes(&std::fs::read(&archive_file)?)?;
+                                        anyhow::Ok(
+                                            files
+                                                .into_iter()
+                                                .map(|(path, bytes)| (path, cloud_run::content_hash(&bytes)))
+                                                .collect::<HashMap<String, String>>(),
+                                        )
+                                    }
+                                })
+                                .await
+                                .context("the project's copy from before couldn't be read")?;
+                            (Vec::new(), sent, Vec::new(), archive_file, None)
+                        }
+                        None => {
+                            let packed = cx
+                                .background_executor()
+                                .spawn({
+                                    let root = root.clone();
+                                    async move {
+                                        cloud_run::pack_project(&root, &|path| is_sensitive_path(path) || path_is_private(path, &private_paths))
+                                    }
+                                })
+                                .await?;
+                            let cloud_run::Packed { archive, hashes: sent, left_out, kept: archive_kept } = packed;
+                            let archive_file = archive_kept.path().join("project.tgz");
+                            log::info!(
+                                "I cloud run: packed {} files into {} KB in {} ms",
+                                sent.len(),
+                                archive.len() / 1024,
+                                cloud_started.elapsed().as_millis()
+                            );
+                            (archive, sent, left_out, archive_file, Some(archive_kept))
+                        }
+                    };
                     let (progress, mut shown) = futures::channel::mpsc::unbounded();
                     let (answer, answers) = futures::channel::mpsc::unbounded();
                     let request = cloud_run::RunRequest {
@@ -9859,6 +10081,8 @@ impl BlueprintPanel {
                         saved,
                         left_behind,
                         attached: std::mem::take(&mut cloud_attached),
+                        keep: (keep_going || resume.is_some()).then(|| (cloud_runs_folder(), root.to_string_lossy().to_string())),
+                        resume,
                     };
                     let mut machine: Option<String> = None;
                     let running = Tokio::spawn_result(cx, cloud_run::run(request, progress, answers));
@@ -10724,8 +10948,16 @@ impl BlueprintPanel {
                 panel.offer_run_undo(live_id, cx);
             })
             .log_err();
+            // The run is over: the message box says so, and a message that
+            // was waiting for it goes out.
+            this.update_in(cx, |panel, window, cx| {
+                panel.refresh_composer_hint(window, cx);
+                panel.send_next_queued(window, cx);
+            })
+            .log_err();
         });
         self.ask_ai_tasks.push(AiRun { chat: asked_in, live_id, run_id: kept_run_id, done: false, _task: task });
+        self.refresh_composer_hint(window, cx);
     }
 
     /// A project file's text right now: the open editor's, else the disk's.
@@ -14531,6 +14763,36 @@ impl BlueprintPanel {
             self.test_runs.retain(|run| run.id != id);
             cx.notify();
             return;
+        }
+        // Test files that couldn't even start because a package isn't
+        // installed on this computer: that is not the change's doing. The
+        // person is told once what is missing; nothing is shown as failed.
+        if !passed {
+            let root = self.project_root(cx).map(|(_, root)| root);
+            let missing = team_code::only_missing_packages(output, |module| {
+                root.as_ref().is_some_and(|root| {
+                    [root.join(module), root.join(format!("{module}.py")), root.join("src").join(module), root.join("src").join(format!("{module}.py"))]
+                        .iter()
+                        .any(|path| path.exists())
+                })
+            });
+            if !missing.is_empty() {
+                self.test_runs.retain(|run| run.id != id);
+                let new_to_them: Vec<String> = missing.into_iter().filter(|package| self.missing_packages_told.insert(package.clone())).collect();
+                if !new_to_them.is_empty() {
+                    self.show_toast(
+                        NoticeTone::Info,
+                        format!(
+                            "Some tests need {}, which isn't installed on this computer, so they weren't run here.",
+                            new_to_them.join(", ")
+                        )
+                        .into(),
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
         }
         let Some(run) = self.test_runs.iter_mut().find(|run| run.id == id) else {
             return;
@@ -18801,10 +19063,35 @@ impl BlueprintPanel {
                                         this.child(Label::new(intro).size(LabelSize::Small))
                                     })
                                 } else {
-                                    this.child(div().text_sm().child(MarkdownElement::new(
+                                    // Part of a message is selected by dragging
+                                    // over it (or a double click on a word); a
+                                    // right click offers to copy that part, or
+                                    // the whole message.
+                                    let body = div().text_sm().child(MarkdownElement::new(
                                         markdown.clone(),
                                         MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                    )))
+                                    ));
+                                    let (menu_markdown, whole) = (markdown.clone(), text.clone());
+                                    this.child(
+                                        ui::right_click_menu::<ContextMenu>(SharedString::from(format!("blueprint_message_menu_{index}")))
+                                            .trigger(move |_, _, _| body)
+                                            .menu(move |window, cx| {
+                                                let selected = menu_markdown.read(cx).context_menu_selected_text().cloned();
+                                                let whole = whole.clone();
+                                                ContextMenu::build(window, cx, move |menu, _, _| {
+                                                    let menu = match selected.clone() {
+                                                        Some(selected) => menu.entry("Copy selection", None, move |_, cx| {
+                                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.to_string()))
+                                                        }),
+                                                        None => menu,
+                                                    };
+                                                    let whole = whole.clone();
+                                                    menu.entry("Copy message", None, move |_, cx| {
+                                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(whole.to_string()))
+                                                    })
+                                                })
+                                            }),
+                                    )
                                 }
                             })
                             .when(sender == "AI (Plan)", |this| {
@@ -19314,8 +19601,18 @@ impl BlueprintPanel {
                                 cx.listener(|panel, _, _, cx| panel.set_cloud_cap(100, cx)),
                             )),
                     )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(choice("blueprint_cloud_quit_stops", "Stop when I quit", !self.cloud_keep_going).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_cloud_keep_going(false, cx)),
+                            ))
+                            .child(choice("blueprint_cloud_quit_keeps", "Keep going", self.cloud_keep_going).on_click(
+                                cx.listener(|panel, _, _, cx| panel.set_cloud_keep_going(true, cx)),
+                            )),
+                    )
                     .child(muted_text(
-                        "A cloud run uses the model your chat is set to. It stops at its cap and hands back what it has.",
+                        "A cloud run uses the model your chat is set to. It stops at its cap and hands back what it has. Kept going, the machine finishes while I is closed: its copy of your project stays there until you open I again, and the changes come in then.",
                         cx,
                     ))
                     .child(heading("What your agents share with the team"))
@@ -23700,6 +23997,9 @@ impl BlueprintPanel {
                 let mut sites: Vec<String> = self.allowed_sites.iter().cloned().collect();
                 sites.sort();
                 let any = run_mode == RunMode::Everything || !always_run.is_empty() || !sites.is_empty();
+                // In Solo there is no session menu to reach "AI & sharing"
+                // from: the cloud machine's two choices sit here.
+                let (solo, cloud_cap, keep_going) = (!CollabModeSetting::is_multi_user(cx), self.cloud_cap_cents, self.cloud_keep_going);
                 PopoverMenu::new("blueprint_permissions")
                     .trigger_with_tooltip(
                         IconButton::new("blueprint_permissions_trigger", IconName::ShieldCheck)
@@ -23754,6 +24054,26 @@ impl BlueprintPanel {
                                         })
                                         .ok();
                                 });
+                            }
+                            if solo {
+                                menu = menu.separator().header("A cloud run stops at");
+                                for cents in CLOUD_RUN_CAPS {
+                                    let weak_panel = weak_panel.clone();
+                                    let label = if cents >= 100 { format!("${}", cents / 100) } else { format!("{cents}¢") };
+                                    menu = menu.toggleable_entry(label, cloud_cap == cents, ui::IconPosition::Start, None, move |_, cx| {
+                                        weak_panel.update(cx, |panel, cx| panel.set_cloud_cap(cents, cx)).ok();
+                                    });
+                                }
+                                let weak_panel = weak_panel.clone();
+                                menu = menu.separator().toggleable_entry(
+                                    "Keep a cloud run going when I quit",
+                                    keep_going,
+                                    ui::IconPosition::Start,
+                                    None,
+                                    move |_, cx| {
+                                        weak_panel.update(cx, |panel, cx| panel.set_cloud_keep_going(!keep_going, cx)).ok();
+                                    },
+                                );
                             }
                             menu
                         }))
@@ -23826,11 +24146,55 @@ impl BlueprintPanel {
                         })),
                 )
         });
+        // Messages waiting for this person's AI to finish here: one line
+        // each, with a way to send it now or take it off.
+        let ai_running = self.ai_running_in(&self.active_chat);
+        let waiting: Vec<AnyElement> = self
+            .queued_messages
+            .iter()
+            .enumerate()
+            .filter(|(_, queued)| queued.chat == self.active_chat)
+            .map(|(index, queued)| {
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Icon::new(IconName::Clock).size(IconSize::XSmall).color(Color::Muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(gpui::px(0.))
+                            .child(Label::new(first_line_of(&queued.text)).size(LabelSize::XSmall).color(Color::Muted).truncate()),
+                    )
+                    .when(!ai_running, |this| {
+                        this.child(
+                            IconButton::new(SharedString::from(format!("blueprint_send_queued_{index}")), IconName::Send)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Accent)
+                                .tooltip(Tooltip::text("Send it now"))
+                                .on_click(cx.listener(|panel, _, window, cx| panel.send_next_queued(window, cx))),
+                        )
+                    })
+                    .child(
+                        IconButton::new(SharedString::from(format!("blueprint_remove_queued_{index}")), IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .icon_color(Color::Muted)
+                            .tooltip(Tooltip::text("Take it off the queue"))
+                            .on_click(cx.listener(move |panel, _, _window, cx| {
+                                if index < panel.queued_messages.len() {
+                                    panel.queued_messages.remove(index);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
         v_flex()
             .child(row)
             .when(attachment_count > 0, |this| {
                 this.child(h_flex().flex_wrap().gap_1().px_2().pt_1().children(chips))
             })
+            .when(!waiting.is_empty(), |this| this.child(v_flex().px_2().pt_1().gap_0p5().children(waiting)))
     }
 
     /// The finer sharing choices behind the gear in Files: when files are
@@ -26538,6 +26902,13 @@ const CLOUD_RUN_CAP_CENTS: u32 = 100;
 /// The caps a person can pick for one cloud run, in cents.
 const CLOUD_RUN_CAPS: [u32; 3] = [10, 25, 100];
 const CLOUD_CAP_KEY: &str = "blueprint_cloud_cap_cents";
+const CLOUD_KEEP_GOING_KEY: &str = "blueprint_cloud_keep_going";
+
+/// Where cloud runs that go on without the app are written down, for the
+/// next launch to pick up.
+fn cloud_runs_folder() -> std::path::PathBuf {
+    paths::data_dir().join("cloud-runs")
+}
 
 /// A run's cost in plain words. The service counts in whole cents, so a
 /// small run comes back as nothing: that is "under 1 cent", not free.
@@ -28527,6 +28898,7 @@ impl Render for BlueprintPanel {
             .key_context("BlueprintPanel")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::secondary_confirm))
             .capture_action(cx.listener(|panel, _: &editor::actions::Tab, window, cx| {
                 panel.cycle_form_field(true, window, cx);
             }))

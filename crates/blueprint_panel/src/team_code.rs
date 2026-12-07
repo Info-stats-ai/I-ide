@@ -209,6 +209,56 @@ pub fn ran_no_tests(output: &str) -> bool {
         || lowered.contains("no test files found")
 }
 
+/// The packages a failed test run was missing, when that is the whole of why
+/// it failed: test files that could not even start because something they
+/// import isn't installed on this computer (a heavy project's torch, say).
+/// That says nothing about the change that set the run off. Empty when a
+/// test really failed, when something else went wrong too, or when what is
+/// missing is a module of the project itself (`is_project_module`): then the
+/// change may well have broken it.
+pub fn only_missing_packages(output: &str, is_project_module: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    let (mut errors, mut could_not_start) = (0usize, 0usize);
+    for line in output.lines() {
+        let line = line.trim();
+        // A test that ran and failed (unittest, then pytest, then both of
+        // their last lines).
+        if line.starts_with("FAIL:")
+            || (line.starts_with("FAILED ") && !line.starts_with("FAILED ("))
+            || (line.starts_with("FAILED (") && line.contains("failures="))
+            || (line.contains(" failed") && (line.contains(" passed") || line.contains(" in ")))
+        {
+            return Vec::new();
+        }
+        if line.starts_with("ERROR:") {
+            errors += 1;
+        }
+        if line.starts_with("ImportError: Failed to import test module") {
+            could_not_start += 1;
+        }
+        let named = line
+            .strip_prefix("ModuleNotFoundError: No module named ")
+            .or_else(|| line.strip_prefix("E   ModuleNotFoundError: No module named "));
+        if let Some(named) = named {
+            // 'torch.nn'. Did you mean ...  ->  torch
+            let name: String = named.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if name.is_empty() || is_project_module(&name) {
+                return Vec::new();
+            }
+            if !missing.contains(&name) {
+                missing.push(name);
+            }
+        }
+    }
+    // unittest names each test file that could not start as an error: any
+    // error beyond those is something else.
+    if errors > could_not_start {
+        return Vec::new();
+    }
+    missing.sort();
+    missing
+}
+
 /// Functions whose signature or body differ between `old` and `new`, or that
 /// `new` removed: what a test might now see behave differently.
 pub fn changed_functions(old: &str, new: &str) -> Vec<String> {
@@ -521,5 +571,30 @@ FAILED (failures=1, errors=1)
         let excerpt = failure_excerpt(output, 4);
         assert!(excerpt.contains("FAIL: test_total"));
         assert!(excerpt.contains("AssertionError: 3 != 6"));
+    }
+
+    #[test]
+    fn tests_that_could_not_start_for_a_missing_package_are_not_a_failure() {
+        let no_torch = "......E\n======================================================================\n\
+            ERROR: test_inference (unittest.loader._FailedTest.test_inference)\n\
+            ----------------------------------------------------------------------\n\
+            ImportError: Failed to import test module: test_inference\nTraceback (most recent call last):\n\
+            \x20 File \"test/test_inference.py\", line 9, in <module>\n    import torch\n\
+            ModuleNotFoundError: No module named 'torch'\n\n\nRan 7 tests in 0.000s\n\nFAILED (errors=1)\n";
+        assert_eq!(only_missing_packages(no_torch, |_| false), vec!["torch".to_string()]);
+        // The project's own module is missing: the change may have broken it.
+        assert!(only_missing_packages(&no_torch.replace("'torch'", "'shop.giftwrap'"), |module| module == "shop").is_empty());
+        // A test really failed as well: that is a failure.
+        let and_a_failure = format!("FAIL: test_total (tests.test_cart.CartTests)\n{no_torch}").replace("FAILED (errors=1)", "FAILED (failures=1, errors=1)");
+        assert!(only_missing_packages(&and_a_failure, |_| false).is_empty());
+        // Another kind of error beside the missing package.
+        let and_an_error = format!("ERROR: test_x (tests.test_cart.CartTests)\nTypeError: bad\n{no_torch}");
+        assert!(only_missing_packages(&and_an_error, |_| false).is_empty());
+        // pytest stopping at a file it could not collect.
+        let pytest = "ERROR collecting test/test_inference.py\nE   ModuleNotFoundError: No module named 'torch.nn'\n\
+            !!!!!!! Interrupted: 1 error during collection !!!!!!!\n1 error in 0.05s\n";
+        assert_eq!(only_missing_packages(pytest, |_| false), vec!["torch".to_string()]);
+        assert!(only_missing_packages("1 failed, 3 passed in 0.10s\n", |_| false).is_empty());
+        assert!(only_missing_packages("Ran 3 tests in 0.001s\n\nOK\n", |_| false).is_empty());
     }
 }
