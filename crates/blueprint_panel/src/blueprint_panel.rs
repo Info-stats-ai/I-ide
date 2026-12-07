@@ -3116,6 +3116,53 @@ impl ChatMode {
     }
 }
 
+/// An Ask or Agent answer may end with one line, `<next>…</next>`: the
+/// message this person is most likely to send next. It goes in the message
+/// box as a suggestion and never shows in the chat. The AI writes it with
+/// its own answer, so no second request is made for it.
+const NEXT_OPEN: &str = "<next>";
+const NEXT_MESSAGE_RULE: &str = "\n\nAfter your final answer (never in a step that calls a tool), add one last line of the \
+     form <next>...</next> holding the message this person is most likely to send you next, written as they would \
+     type it: one short request or question, at most 12 words, about this work and not already done. Leave the \
+     line out if you asked them a question or no next step is clear. They see it as a suggestion in their message \
+     box, not as part of your answer, so never mention it.";
+
+/// Where an answer's closing suggestion line starts, if its last line is
+/// one (or, while it is still being written, may become one).
+fn next_line_start(text: &str, still_writing: bool) -> Option<usize> {
+    let body = text.trim_end();
+    let start = body.rfind('\n').map_or(0, |at| at + 1);
+    let line = body[start..].trim_start();
+    let is_one = line.starts_with(NEXT_OPEN) || (still_writing && !line.is_empty() && NEXT_OPEN.starts_with(line));
+    is_one.then_some(start)
+}
+
+/// How much of an answer still being written can be shown: all but a last
+/// line that is, or may turn into, the closing suggestion.
+fn shown_while_writing(text: &str) -> &str {
+    match next_line_start(text, true) {
+        Some(start) => &text[..start],
+        None => text,
+    }
+}
+
+/// A finished answer without its closing suggestion, and the suggestion.
+fn split_next_message(text: &str) -> (&str, Option<String>) {
+    let Some(start) = next_line_start(text, false) else {
+        return (text, None);
+    };
+    let line = text[start..].trim();
+    let said = line.strip_prefix(NEXT_OPEN).unwrap_or(line);
+    let said = said.split("</next>").next().unwrap_or(said).trim().trim_matches(|c| c == '"' || c == '`').trim();
+    let fits = !said.is_empty() && said.chars().count() <= 120;
+    (text[..start].trim_end(), fits.then(|| said.to_string()))
+}
+
+/// The key that takes the suggestion, as the message box shows it.
+fn take_suggestion_key() -> &'static str {
+    if cfg!(target_os = "macos") { "⇥" } else { "Tab" }
+}
+
 /// What a Plan mode reply asks for: clarifying questions with likely answers,
 /// and whether it is a finished plan.
 #[derive(Debug, Default, PartialEq)]
@@ -3311,6 +3358,9 @@ pub struct BlueprintPanel {
     // Messages written while this person's AI was working, held until it
     // is done: each goes out, in order, when its chat's run ends.
     queued_messages: Vec<QueuedMessage>,
+    // What this person is likely to send next, per chat, as their AI's last
+    // answer there put it: shown in the empty message box, taken with Tab.
+    next_messages: HashMap<String, String>,
     pr_asked: Option<u64>,
     pr_sending: Option<u64>,
     pr_sent: HashMap<u64, String>,
@@ -4110,6 +4160,7 @@ impl BlueprintPanel {
                 run_changes: Vec::new(),
                 missing_packages_told: HashSet::default(),
                 queued_messages: Vec::new(),
+                next_messages: HashMap::default(),
                 cloud_keep_going: db::kvp::KeyValueStore::global(cx).read_kvp(CLOUD_KEEP_GOING_KEY).log_err().flatten().as_deref() == Some("true"),
                 cloud_resume: None,
                 cloud_cap_cents: db::kvp::KeyValueStore::global(cx)
@@ -5189,6 +5240,7 @@ impl BlueprintPanel {
             );
         }
         self.swap_in_chat(&id);
+        self.refresh_composer_hint_soon(cx);
         self.chat_unread.remove(&id);
         self.loading_history = false;
         if first_time && !self.new_chats.contains(&id) {
@@ -9003,9 +9055,40 @@ impl BlueprintPanel {
             Some(ChatMode::Agent) => "Tell your AI what to build or change…",
             Some(ChatMode::Cloud) => "Give your AI a task for its own machine in the cloud…",
         };
+        // After an answer, the box offers what this person is likely to
+        // send next instead.
+        let placeholder = match self.next_message_here() {
+            Some(next) => format!("{next}   {}", take_suggestion_key()),
+            None => placeholder.to_string(),
+        };
         self.chat_input_editor
-            .update(cx, |editor, cx| editor.set_placeholder_text(placeholder, window, cx));
+            .update(cx, |editor, cx| editor.set_placeholder_text(&placeholder, window, cx));
         cx.notify();
+    }
+
+    /// The suggested next message for the chat on screen, when the box is
+    /// talking to this person's AI and that AI is not working here.
+    fn next_message_here(&self) -> Option<&String> {
+        if !self.send_to_ai || self.ai_running_in(&self.active_chat) {
+            return None;
+        }
+        self.next_messages.get(&self.active_chat)
+    }
+
+    /// Tab in the empty message box takes the suggestion, to send as it is
+    /// or to change first. Says whether it did.
+    fn take_next_message(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.chat_input_editor.focus_handle(cx).is_focused(window) || !self.chat_input_editor.read(cx).text(cx).is_empty() {
+            return false;
+        }
+        let Some(next) = self.next_message_here().cloned() else {
+            return false;
+        };
+        self.chat_input_editor.update(cx, |editor, cx| {
+            editor.set_text(next, window, cx);
+            editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+        });
+        true
     }
 
     /// The modes in order, as Shift+Tab moves through them.
@@ -9775,6 +9858,12 @@ impl BlueprintPanel {
             ),
             None => system_prompt,
         };
+        // Said last and never changing, so it stays in what the provider caches.
+        let system_prompt = if matches!(mode, ChatMode::Ask | ChatMode::Agent) {
+            format!("{system_prompt}{NEXT_MESSAGE_RULE}")
+        } else {
+            system_prompt
+        };
         // What this person and their AI in the Agent panel said, so switching
         // panels (or Solo to I-mode) doesn't lose the thread.
         let partner_conversation = if self.ais_together { self.agent_panel_conversation(cx) } else { String::new() };
@@ -9844,6 +9933,7 @@ impl BlueprintPanel {
         // screen while it works.
         let run_chat = self.active_chat.clone();
         let asked_in = run_chat.clone();
+        self.next_messages.remove(&run_chat);
         let kept_run_id = run_id.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let this = RunPanel { panel: this, live_id, chat: run_chat };
@@ -10306,6 +10396,10 @@ impl BlueprintPanel {
                     let mut turn_text = String::new();
                     let mut tool_uses: Vec<LanguageModelToolUse> = Vec::new();
                     let mut turn_usage = TokenUsage::default();
+                    // How much of this step's text is in the chat, and the
+                    // suggestion its last line held (see NEXT_MESSAGE_RULE).
+                    let mut shown_len = 0;
+                    let mut next_message: Option<String> = None;
                     if mode == ChatMode::Cloud {
                         // No model is asked here: the cloud machine's
                         // changes are this step, then its summary.
@@ -10331,8 +10425,13 @@ impl BlueprintPanel {
                         }
                         match event {
                             LanguageModelCompletionEvent::Text(chunk) => {
-                                this.update(cx, |panel, cx| panel.append_live_text(live_id, &chunk, cx))?;
                                 turn_text.push_str(&chunk);
+                                let shown = shown_while_writing(&turn_text);
+                                if shown.len() > shown_len {
+                                    let more = shown[shown_len..].to_string();
+                                    shown_len = shown.len();
+                                    this.update(cx, |panel, cx| panel.append_live_text(live_id, &more, cx))?;
+                                }
                             }
                             LanguageModelCompletionEvent::ToolUse(tool_use) if tool_use.is_input_complete => {
                                 tool_uses.push(tool_use);
@@ -10355,6 +10454,16 @@ impl BlueprintPanel {
                             _ => {}
                         }
                     }
+                    // The closing suggestion is taken off the answer; a last
+                    // line held back that was not one is shown after all.
+                    let (said, next) = split_next_message(&turn_text);
+                    let said_len = said.len();
+                    if said_len > shown_len {
+                        let more = said[shown_len..].to_string();
+                        this.update(cx, |panel, cx| panel.append_live_text(live_id, &more, cx))?;
+                    }
+                    next_message = next;
+                    turn_text.truncate(said_len);
                     }
                     log::info!(
                         "I-mode AI step {}: {} input tokens new, {} read from cache, {} written to cache, {} output; first word after {} ms, done in {} ms",
@@ -10388,6 +10497,11 @@ impl BlueprintPanel {
                     }
                     if tool_uses.is_empty() {
                         final_answer = turn_text.trim().to_string();
+                        if let Some(next) = next_message.take() {
+                            this.update(cx, |panel, _| {
+                                panel.next_messages.insert(panel.active_chat.clone(), next);
+                            })?;
+                        }
                         break;
                     }
                     if turn + 1 == AGENT_MAX_TURNS {
@@ -28906,6 +29020,10 @@ impl Render for BlueprintPanel {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::secondary_confirm))
             .capture_action(cx.listener(|panel, _: &editor::actions::Tab, window, cx| {
+                if panel.take_next_message(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 panel.cycle_form_field(true, window, cx);
             }))
             .capture_action(cx.listener(|panel, _: &editor::actions::Backtab, window, cx| {
@@ -31674,6 +31792,35 @@ mod tests {
             assert!(said_free(panel), "the person is told once it's free");
             assert!(panel.blocked_on_files.is_empty(), "and only once");
         });
+    }
+
+    #[test]
+    fn an_answers_closing_line_is_the_next_message_and_never_shows() {
+        // A finished answer: the line comes off, the rest is the answer.
+        let (said, next) = split_next_message("Added the docstrings.\n\n<next>run the tests</next>\n");
+        assert_eq!(said, "Added the docstrings.");
+        assert_eq!(next.as_deref(), Some("run the tests"));
+        // The closing tag left off, quotes around it: still read.
+        assert_eq!(split_next_message("Done.\n<next> \"now add a test for it\"").1.as_deref(), Some("now add a test for it"));
+        // No such line, or the line is not the last: the answer is as written.
+        assert_eq!(split_next_message("Done.\nNothing else."), ("Done.\nNothing else.", None));
+        assert_eq!(split_next_message("<next>a</next>\nand more"), ("<next>a</next>\nand more", None));
+        // An empty or overlong one is dropped, and still never shown.
+        assert_eq!(split_next_message("Done.\n<next></next>"), ("Done.", None));
+        assert_eq!(split_next_message(&format!("Done.\n<next>{}</next>", "word ".repeat(40))).1, None);
+
+        // While it is being written, the line is held back from its first
+        // character, and anything else that starts alike is let through.
+        let whole = "It is fixed.\n<next>commit it</next>";
+        let mut shown = 0;
+        for end in 1..=whole.len() {
+            let now = shown_while_writing(&whole[..end]);
+            assert!(now.len() >= shown, "what is shown never shrinks");
+            assert!(!now.contains('<'), "no part of the line shows: {now:?}");
+            shown = now.len();
+        }
+        assert_eq!(shown_while_writing("Use a\n<nav> element"), "Use a\n<nav> element");
+        assert_eq!(shown_while_writing("Use a\n<n"), "Use a\n");
     }
 
     #[test]
