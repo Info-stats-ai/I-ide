@@ -27131,9 +27131,18 @@ fn cloud_command_words(command: &str) -> String {
     let Some((_, helper)) = command.split_once("i-cloud.sh ") else {
         return format!("running {command}");
     };
-    let (what, rest) = helper.trim().split_once(' ').unwrap_or((helper.trim(), ""));
-    let rest = rest.trim().trim_matches(|c| c == '\'' || c == '"');
-    match what {
+    // The helper's word is its letters only: the machine's AI often goes
+    // straight on with `;` or `&&` and another command.
+    let helper = helper.trim_start_matches(|c: char| c.is_whitespace() || c == '\'' || c == '"');
+    let what: String = helper.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let rest = helper[what.len()..].trim();
+    // What it was asked to run: the words in quotes, or up to what follows.
+    let rest = match rest.chars().next() {
+        Some(quote @ ('\'' | '"')) => rest[1..].split(quote).next().unwrap_or_default(),
+        _ => rest.split([';', '&', '|']).next().unwrap_or_default(),
+    }
+    .trim();
+    match what.as_str() {
         "start" => "opening the project".to_string(),
         "check" if !rest.is_empty() => format!("checking with {rest}"),
         "quiet" if !rest.is_empty() => format!("running {rest}"),
@@ -31888,6 +31897,17 @@ mod tests {
         assert_eq!(cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh finish"), "Cloud: handing the work back");
         assert_eq!(cloud_step_status("run_command", "cd /workspace/project && grep -n weight shop/cart.py"), "Cloud: running grep -n weight shop/cart.py");
         assert_eq!(cloud_step_status("run_command", "ls shop"), "Cloud: running ls shop");
+        // Going straight on with another command, as the machine's AI does.
+        assert_eq!(
+            cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh start; cat /mnt/session/uploads/attached-1-note.pdf.txt"),
+            "Cloud: opening the project"
+        );
+        assert_eq!(cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh start && ls"), "Cloud: opening the project");
+        assert_eq!(
+            cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh check \"python3 -m unittest\" && echo done"),
+            "Cloud: checking with python3 -m unittest"
+        );
+        assert_eq!(cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh finish; echo ok"), "Cloud: handing the work back");
     }
 
     #[test]
