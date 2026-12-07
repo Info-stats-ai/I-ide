@@ -1014,10 +1014,113 @@ struct RunChanges {
     /// What the AI said when it finished: a pull request for these files
     /// takes its title and description from it.
     said: String,
+    /// What the person asked for: a second AI checking the changes judges
+    /// them against it.
+    asked: String,
 }
 
 /// How many runs' changes are kept for undoing.
 const RUN_CHANGES_KEPT: usize = 40;
+
+/// What a second AI made of one run's changes, when the person asked for
+/// a second look before keeping them or sending them on.
+#[derive(Clone, Debug, PartialEq)]
+enum RunCheck {
+    Checking,
+    /// It found nothing that matters.
+    Clean,
+    /// What it found, most serious first.
+    Found(Vec<String>),
+    /// It couldn't be asked, and why.
+    Failed(String),
+}
+
+/// What the second AI is told. It sees the first AI's own account and the
+/// exact changes, nothing else, and has no tools: it can only read.
+const RUN_CHECK_INSTRUCTIONS: &str = "You are a second reviewer inside I, a code editor. Another AI just changed a \
+person's project. You are shown what the person asked for, what the AI said it did, and the exact changes it made. \
+Find what is wrong in the changes you can see: they don't do what was asked, they don't do what the AI's own account \
+says, a bug, a caller or a test they break, something risky left behind. Report only what the changes themselves \
+show: don't guess about code you were not shown, and don't ask for more than the person asked for. Don't praise, \
+don't restate the changes, don't comment on style or naming. When you are not sure something is wrong, leave it \
+out.\n\n\
+Reply with exactly OK when you find nothing that matters. Otherwise reply with at most five lines, the most serious \
+first, each in this form:\n- <file>: <what is wrong, in one sentence>";
+
+/// The most of one run's changes that is put in front of the second AI.
+const RUN_CHECK_MAX_CHARS: usize = 60_000;
+
+/// One run's changes as the second AI reads them: each file's diff (a new
+/// file whole), cut where the run was very large.
+fn run_check_material(asked: &str, said: &str, files: &[RunFileChange]) -> String {
+    let mut material = format!(
+        "What the person asked for:\n{}\n\nWhat the first AI said it did:\n{}\n\nThe changes:\n",
+        asked.trim(),
+        said.trim()
+    );
+    for file in files {
+        let shown = match &file.before {
+            Some(before) => similar::TextDiff::from_lines(before.as_str(), file.after.as_str())
+                .unified_diff()
+                .context_radius(3)
+                .to_string(),
+            None => file.after.lines().map(|line| format!("+{line}\n")).collect(),
+        };
+        let heading = if file.before.is_some() { "changed" } else { "new file" };
+        material.push_str(&format!("\n=== {} ({heading}) ===\n{shown}", file.path));
+        if material.len() > RUN_CHECK_MAX_CHARS {
+            let cut = (0..=RUN_CHECK_MAX_CHARS).rev().find(|at| material.is_char_boundary(*at)).unwrap_or(0);
+            material.truncate(cut);
+            material.push_str("\n… (the rest of the changes is left out: there is too much to show)");
+            break;
+        }
+    }
+    material
+}
+
+/// What the second AI's reply means: nothing found, or its findings.
+fn read_run_check(reply: &str) -> RunCheck {
+    let reply = reply.trim();
+    let mut found: Vec<String> = Vec::new();
+    // A line that is only a file's name belongs to the finding after it.
+    let mut file_alone: Option<String> = None;
+    for line in reply.lines().filter_map(|line| line.trim().strip_prefix("- ").or_else(|| line.trim().strip_prefix("* "))) {
+        let line = line.trim().trim_end_matches(':');
+        if line.is_empty() {
+            continue;
+        }
+        if !line.contains(' ') && (line.contains('.') || line.contains('/')) {
+            file_alone = Some(line.to_string());
+            continue;
+        }
+        found.push(match file_alone.take() {
+            Some(file) if !line.contains(&file) => format!("{file}: {line}"),
+            _ => line.to_string(),
+        });
+    }
+    found.truncate(5);
+    if !found.is_empty() {
+        return RunCheck::Found(found);
+    }
+    let plain = reply.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_uppercase();
+    if plain == "OK" || plain.is_empty() {
+        return RunCheck::Clean;
+    }
+    // Not in the form asked for: its first line is what it had to say.
+    RunCheck::Found(vec![reply.lines().next().unwrap_or_default().chars().take(300).collect()])
+}
+
+/// The second check's verdict as it reads in a pull request's description.
+fn run_check_for_pull_request(check: Option<&RunCheck>) -> String {
+    match check {
+        Some(RunCheck::Clean) => "\n\nChecked by a second AI in I before sending: nothing found.".to_string(),
+        Some(RunCheck::Found(found)) => format!(
+            "\n\nChecked by a second AI in I before sending. It noted:\n{}",
+            found.iter().map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n")
+        ),
+        _ => String::new(),
+    }
+}
 
 /// One file of an AI run, for telling whether the run's change still stands:
 /// what it held before the run (`None`: it wasn't there) and what the run
@@ -3311,6 +3414,8 @@ pub struct BlueprintPanel {
     // Messages written while this person's AI was working, held until it
     // is done: each goes out, in order, when its chat's run ends.
     queued_messages: Vec<QueuedMessage>,
+    // A second AI's look at a run's changes, by run.
+    run_checks: HashMap<u64, RunCheck>,
     pr_asked: Option<u64>,
     pr_sending: Option<u64>,
     pr_sent: HashMap<u64, String>,
@@ -4110,6 +4215,7 @@ impl BlueprintPanel {
                 run_changes: Vec::new(),
                 missing_packages_told: HashSet::default(),
                 queued_messages: Vec::new(),
+                run_checks: HashMap::default(),
                 cloud_keep_going: db::kvp::KeyValueStore::global(cx).read_kvp(CLOUD_KEEP_GOING_KEY).log_err().flatten().as_deref() == Some("true"),
                 cloud_resume: None,
                 cloud_cap_cents: db::kvp::KeyValueStore::global(cx)
@@ -9629,6 +9735,8 @@ impl BlueprintPanel {
     /// Agent mode gets file and shell tools and loops until the model stops
     /// calling them.
     fn ask_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Kept with the run's changes, for a second AI to judge them against.
+        let asked_for = prompt.clone();
         let registry = LanguageModelRegistry::read_global(cx);
         let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
             let message = if copilot_offered() {
@@ -10849,6 +10957,9 @@ impl BlueprintPanel {
                 {
                     changes.said = answer.to_string();
                 }
+                if let Some(changes) = panel.run_changes.iter_mut().find(|changes| changes.id == live_id) {
+                    changes.asked = asked_for.clone();
+                }
                 if let Some(ask_id) = outside_ask.as_deref() {
                     if panel.outside_run_ask.as_deref() == Some(ask_id) {
                         panel.outside_run_ask = None;
@@ -11011,6 +11122,7 @@ impl BlueprintPanel {
             .filter(|path| !is_sensitive_path(path) && !path_is_private(path, &self.private_paths))
             .collect();
         let (title, body) = pull_request::title_and_body(&redact_secrets(&changes.said), &files);
+        let body = format!("{body}{}", run_check_for_pull_request(self.run_checks.get(&run)));
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| format!("{:04x}", since.as_secs() & 0xffff))
@@ -11064,7 +11176,7 @@ impl BlueprintPanel {
                 if self.run_changes.len() >= RUN_CHANGES_KEPT {
                     self.run_changes.remove(0);
                 }
-                self.run_changes.push(RunChanges { id: run, files: Vec::new(), undone: false, offered: false, said: String::new() });
+                self.run_changes.push(RunChanges { id: run, files: Vec::new(), undone: false, offered: false, said: String::new(), asked: String::new() });
                 self.run_changes.len() - 1
             }
         };
@@ -11073,6 +11185,97 @@ impl BlueprintPanel {
             Some(file) => file.after = after.to_string(),
             None => files.push(RunFileChange { path: path.to_string(), before, after: after.to_string() }),
         }
+    }
+
+    /// A second AI reads one run's changes and says what is wrong with
+    /// them, or that nothing is. It has no tools and changes nothing.
+    fn check_run_changes(&mut self, run: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run_checks.get(&run) == Some(&RunCheck::Checking) {
+            return;
+        }
+        let Some(changes) = self.run_changes.iter().find(|changes| changes.id == run && !changes.undone) else {
+            return;
+        };
+        let registry = LanguageModelRegistry::read_global(cx);
+        let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
+            self.run_checks.insert(run, RunCheck::Failed("there is no AI model set up to ask".to_string()));
+            cx.notify();
+            return;
+        };
+        let provider = match registry.provider_for_model(&model) {
+            Ok(provider) => provider,
+            Err(error) => {
+                self.run_checks.insert(run, RunCheck::Failed(format!("{error}")));
+                cx.notify();
+                return;
+            }
+        };
+        // Secrets and private files are never put in front of a model.
+        let files: Vec<RunFileChange> = changes
+            .files
+            .iter()
+            .filter(|file| !is_sensitive_path(&file.path) && !path_is_private(&file.path, &self.private_paths))
+            .map(|file| RunFileChange { path: file.path.clone(), before: file.before.clone(), after: file.after.clone() })
+            .collect();
+        let material = redact_secrets(&run_check_material(&changes.asked, &changes.said, &files));
+        self.run_checks.insert(run, RunCheck::Checking);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let request = LanguageModelRequest {
+                thread_id: None,
+                prompt_cache_key: None,
+                prompt_id: None,
+                intent: None,
+                messages: vec![
+                    LanguageModelRequestMessage {
+                        role: Role::System,
+                        content: vec![RUN_CHECK_INSTRUCTIONS.to_string().into()],
+                        cache: false,
+                        reasoning_details: None,
+                    },
+                    LanguageModelRequestMessage {
+                        role: Role::User,
+                        content: vec![material.into()],
+                        cache: false,
+                        reasoning_details: None,
+                    },
+                ],
+                tools: Vec::new(),
+                tool_choice: None,
+                stop: Vec::new(),
+                temperature: None,
+                thinking_allowed: false,
+                thinking_effort: None,
+                speed: None,
+                compact_at_tokens: None,
+                max_output_tokens: None,
+            };
+            let verdict = match provider.stream_completion_text(&model, request, cx).await {
+                Ok(mut stream) => {
+                    let mut text = String::new();
+                    let mut failed = None;
+                    while let Some(chunk) = stream.stream.next().await {
+                        match chunk {
+                            Ok(chunk) => text.push_str(&chunk),
+                            Err(error) => {
+                                failed = Some(format!("{error}"));
+                                break;
+                            }
+                        }
+                    }
+                    match failed {
+                        Some(why) => RunCheck::Failed(why),
+                        None => read_run_check(&text),
+                    }
+                }
+                Err(error) => RunCheck::Failed(format!("{error}")),
+            };
+            this.update(cx, |panel, cx| {
+                panel.run_checks.insert(run, verdict);
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     /// The run is over (finished, failed or stopped): if it changed files,
@@ -18386,8 +18589,29 @@ impl BlueprintPanel {
                 } else {
                     format!("{count} files")
                 };
-                h_flex()
-                    .id(id.clone())
+                let check = self.run_checks.get(&run).cloned();
+                // What the second AI said, under the line: one short line
+                // each, as a branch off it.
+                let verdict: Vec<AnyElement> = match &check {
+                    Some(RunCheck::Checking) => vec![status_line(IconName::CheckDouble, Color::Muted, "A second AI is reading the changes…".into())],
+                    Some(RunCheck::Clean) => vec![status_line(IconName::CheckDouble, Color::Success, "A second AI found nothing wrong.".into())],
+                    Some(RunCheck::Failed(why)) => vec![status_line(IconName::CheckDouble, Color::Muted, format!("The second check couldn't run: {why}").into())],
+                    Some(RunCheck::Found(found)) => std::iter::once(status_line(IconName::CheckDouble, Color::Warning, "A second AI noted:".into()))
+                        .chain(found.iter().map(|line| {
+                            h_flex()
+                                .w_full()
+                                .pl(gpui::px(26.))
+                                .pr_2()
+                                .gap_1p5()
+                                .items_start()
+                                .child(div().pt(gpui::px(7.)).child(div().size(gpui::px(4.)).rounded_full().bg(cx.theme().colors().text_muted)))
+                                .child(div().flex_1().min_w(gpui::px(0.)).child(Label::new(line.clone()).size(LabelSize::Small)))
+                                .into_any_element()
+                        }))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let line = h_flex()
                     .w_full()
                     .px_2()
                     .gap_1p5()
@@ -18405,6 +18629,26 @@ impl BlueprintPanel {
                         .truncate(),
                     )
                     .child(div().flex_1())
+                    // A second look by another AI, before keeping the
+                    // changes or sending them on.
+                    .when(!undone && !asking, |this| {
+                        this.child(
+                            IconButton::new(SharedString::from(format!("blueprint_run_check_{run}")), IconName::CheckDouble)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(match &check {
+                                    Some(RunCheck::Clean) => Color::Success,
+                                    Some(RunCheck::Found(_)) => Color::Warning,
+                                    _ => Color::Muted,
+                                })
+                                .disabled(check == Some(RunCheck::Checking))
+                                .tooltip(Tooltip::text(match &check {
+                                    None => "Have a second AI check these changes",
+                                    Some(RunCheck::Checking) => "A second AI is reading the changes",
+                                    Some(_) => "Check again",
+                                }))
+                                .on_click(cx.listener(move |panel, _, window, cx| panel.check_run_changes(run, window, cx))),
+                        )
+                    })
                     // A pull request with these files, from this computer's
                     // own git: asked once more before anything is pushed.
                     .when(!undone && in_git, |this| {
@@ -18455,8 +18699,8 @@ impl BlueprintPanel {
                             "Undo this run's changes"
                         }))
                         .on_click(cx.listener(move |panel, _, _, cx| panel.undo_run_changes(run, cx))),
-                    )
-                    .into_any_element()
+                    );
+                v_flex().id(id.clone()).w_full().gap_0p5().child(line).children(verdict).into_any_element()
             }
             ConversationEntry::System(text) => status_line(IconName::Info, Color::Muted, text.clone()),
             ConversationEntry::Notice { tone, text } => {
@@ -30738,6 +30982,48 @@ mod tests {
         assert_eq!(committed_content(&root, "shop/new_file.py", &mut async_cx).await, None, "not committed");
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(committed_content(outside.path(), "a.py", &mut async_cx).await, None, "no git here");
+    }
+
+    #[test]
+    fn a_second_ais_reply_is_read_as_nothing_found_or_as_its_findings() {
+        assert_eq!(read_run_check("OK"), RunCheck::Clean);
+        assert_eq!(read_run_check("  ok.\n"), RunCheck::Clean);
+        assert_eq!(
+            read_run_check("- shop/cart.py: the fee is 3 for weights over 2 kg too.\n- tests/test_cart.py has no test for 10 kg.\n"),
+            RunCheck::Found(vec![
+                "shop/cart.py: the fee is 3 for weights over 2 kg too.".to_string(),
+                "tests/test_cart.py has no test for 10 kg.".to_string()
+            ])
+        );
+        // A file named on a line of its own goes with the finding under it.
+        assert_eq!(
+            read_run_check("- shop/cart.py\n- The fee is always 3.\n"),
+            RunCheck::Found(vec!["shop/cart.py: The fee is always 3.".to_string()])
+        );
+        // At most five, and a reply not in the form asked for still says something.
+        let many = (1..=8).map(|n| format!("- finding {n}")).collect::<Vec<_>>().join("\n");
+        assert!(matches!(read_run_check(&many), RunCheck::Found(found) if found.len() == 5));
+        assert_eq!(read_run_check("The change looks wrong in cart.py.\nMore words."), RunCheck::Found(vec!["The change looks wrong in cart.py.".to_string()]));
+
+        // What it is shown: the first AI's account, a diff for a changed file, a new file whole.
+        let files = vec![
+            RunFileChange { path: "shop/cart.py".into(), before: Some("a = 1\nb = 2\n".into()), after: "a = 1\nb = 3\n".into() },
+            RunFileChange { path: "shop/new.py".into(), before: None, after: "x = 1\n".into() },
+        ];
+        let material = run_check_material("Make b three.", "Changed b.", &files);
+        assert!(material.starts_with("What the person asked for:\nMake b three.\n\nWhat the first AI said it did:\nChanged b."), "{material}");
+        assert!(material.contains("=== shop/cart.py (changed) ===") && material.contains("-b = 2") && material.contains("+b = 3"), "{material}");
+        assert!(material.contains("=== shop/new.py (new file) ===\n+x = 1"), "{material}");
+        // A very large run is cut, and says so.
+        let big = vec![RunFileChange { path: "big.py".into(), before: None, after: "line\n".repeat(30_000) }];
+        let cut = run_check_material("Make it big.", "Big.", &big);
+        assert!(cut.len() < RUN_CHECK_MAX_CHARS + 200 && cut.ends_with("there is too much to show)"));
+
+        // And how it reads in a pull request.
+        assert_eq!(run_check_for_pull_request(None), "");
+        assert!(run_check_for_pull_request(Some(&RunCheck::Clean)).contains("nothing found"));
+        assert!(run_check_for_pull_request(Some(&RunCheck::Found(vec!["x".into()]))).ends_with("It noted:\n- x"));
+        assert_eq!(run_check_for_pull_request(Some(&RunCheck::Checking)), "");
     }
 
     #[test]
