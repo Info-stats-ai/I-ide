@@ -3160,7 +3160,7 @@ fn split_next_message(text: &str) -> (&str, Option<String>) {
 
 /// The key that takes the suggestion, as the message box shows it.
 fn take_suggestion_key() -> &'static str {
-    if cfg!(target_os = "macos") { "⇥" } else { "Tab" }
+    if cfg!(target_os = "macos") { "⇥" } else { "Tab:" }
 }
 
 /// What a Plan mode reply asks for: clarifying questions with likely answers,
@@ -9058,7 +9058,9 @@ impl BlueprintPanel {
         // After an answer, the box offers what this person is likely to
         // send next instead.
         let placeholder = match self.next_message_here() {
-            Some(next) => format!("{next}   {}", take_suggestion_key()),
+            // The key comes first, as in the hint for a waiting message: at
+            // the end it wraps onto a line of its own under a long one.
+            Some(next) => format!("{}  {next}", take_suggestion_key()),
             None => placeholder.to_string(),
         };
         self.chat_input_editor
@@ -9956,6 +9958,7 @@ impl BlueprintPanel {
                 // machine's AI yet; the person is told.)
                 let mut cloud_attached: Vec<(String, String)> = Vec::new();
                 let mut cloud_pictures = 0usize;
+                let mut attached_names: Vec<String> = Vec::new();
                 for attachment in attachments {
                     match attachment {
                         PendingAttachment::Image { name, image } => {
@@ -9967,7 +9970,14 @@ impl BlueprintPanel {
                             if mode == ChatMode::Cloud {
                                 cloud_attached.push((name.to_string(), content.clone()));
                             }
-                            file_context.push_str(&format!("[Attached file: {name}]\n```\n{content}\n```\n\n"));
+                            // Said plainly: an AI otherwise goes looking for
+                            // the file in the project before it answers (a
+                            // dozen wasted steps, seen on a weak model).
+                            file_context.push_str(&format!(
+                                "[Attached to the latest message: {name}. Its full text is between the lines below. It is not a \
+                                 file in the project: use this text, don't look for the file.]\n```\n{content}\n```\n\n"
+                            ));
+                            attached_names.push(name.to_string());
                         }
                     }
                 }
@@ -9983,8 +9993,13 @@ impl BlueprintPanel {
                             .join("\n")
                     )
                 };
+                let attached_note = if attached_names.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n(Attached with it: {}. The text is at the top of this message.)", attached_names.join(", "))
+                };
                 user_content.push(MessageContent::Text(format!(
-                    "{file_context}{partner_conversation}{chat_note}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}\n\n\
+                    "{file_context}{partner_conversation}{chat_note}Recent conversation:\n{context}\n\nLatest message to respond to:\n{prompt}{attached_note}\n\n\
                      Project:\n{project_overview}{session_section}{memory_section}{code_section}"
                 )));
 
@@ -19511,6 +19526,14 @@ impl BlueprintPanel {
                                 .item(line(IconName::ListTodo, "Team activity").handler(|window, cx| {
                                     window.dispatch_action(Box::new(ToggleTeamActivity), cx);
                                 }))
+                                // Track by name too: its icon in Team activity's
+                                // header is easy to miss.
+                                .item(line(IconName::Track, "Track").handler({
+                                    let weak_panel = weak_panel.clone();
+                                    move |window, cx| {
+                                        weak_panel.update(cx, |panel, cx| panel.open_track(window, cx)).ok();
+                                    }
+                                }))
                                 .separator()
                                 .item(line(IconName::Envelope, "Invite").handler(action(SessionForm::Invite)))
                                 .item(line(IconName::Screen, "Open on phone").handler({
@@ -21737,6 +21760,17 @@ impl BlueprintPanel {
             })
             .ok();
         cx.notify();
+    }
+
+    /// Track from the session menu: Team activity opens if it is closed,
+    /// with Track beside it.
+    fn open_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.open_panel::<TeamActivityPanel>(window, cx);
+            })
+            .ok();
+        self.show_track(window, cx);
     }
 
     /// Opens Track beside Team activity if it isn't open.
@@ -27082,10 +27116,30 @@ fn save_cloud_machines(api_key: &str, machines: &[(String, String)], cx: &App) {
 /// The "working" line for one step of the cloud machine.
 fn cloud_step_status(tool: &str, detail: &str) -> String {
     match tool {
-        "run_command" => format!("Cloud: running {detail}"),
+        "run_command" => format!("Cloud: {}", cloud_command_words(detail)),
         "create_file" | "edit_file" => format!("Cloud: writing {detail}"),
         "read_file" => format!("Cloud: reading {detail}"),
         _ => "Cloud: looking through the code".to_string(),
+    }
+}
+
+/// A command the cloud machine runs, as a person would say it: without the
+/// folder it works in, and with the machine's own helper named by what it does.
+fn cloud_command_words(command: &str) -> String {
+    let command = command.trim();
+    let command = command.strip_prefix("cd /workspace/project && ").unwrap_or(command);
+    let Some((_, helper)) = command.split_once("i-cloud.sh ") else {
+        return format!("running {command}");
+    };
+    let (what, rest) = helper.trim().split_once(' ').unwrap_or((helper.trim(), ""));
+    let rest = rest.trim().trim_matches(|c| c == '\'' || c == '"');
+    match what {
+        "start" => "opening the project".to_string(),
+        "check" if !rest.is_empty() => format!("checking with {rest}"),
+        "quiet" if !rest.is_empty() => format!("running {rest}"),
+        "showing" => "getting ready to record it working".to_string(),
+        "finish" => "handing the work back".to_string(),
+        _ => "working".to_string(),
     }
 }
 
@@ -31821,6 +31875,19 @@ mod tests {
         }
         assert_eq!(shown_while_writing("Use a\n<nav> element"), "Use a\n<nav> element");
         assert_eq!(shown_while_writing("Use a\n<n"), "Use a\n");
+    }
+
+    #[test]
+    fn a_cloud_machines_command_is_said_in_plain_words() {
+        assert_eq!(cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh start"), "Cloud: opening the project");
+        assert_eq!(
+            cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh check 'python3 -m unittest'"),
+            "Cloud: checking with python3 -m unittest"
+        );
+        assert_eq!(cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh quiet 'pip install pytest'"), "Cloud: running pip install pytest");
+        assert_eq!(cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh finish"), "Cloud: handing the work back");
+        assert_eq!(cloud_step_status("run_command", "cd /workspace/project && grep -n weight shop/cart.py"), "Cloud: running grep -n weight shop/cart.py");
+        assert_eq!(cloud_step_status("run_command", "ls shop"), "Cloud: running ls shop");
     }
 
     #[test]
