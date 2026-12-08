@@ -89,6 +89,30 @@ pub fn title_and_body(said: &str, files: &[String]) -> (String, String) {
     (title, body)
 }
 
+/// What teammates said about the run in I, for the end of a pull request's
+/// text: who accepted it, and who asked for changes, with their note.
+/// `None` when nobody has said anything.
+pub fn reviewed_words(accepted: &[String], asked: &[(String, Option<String>)]) -> Option<String> {
+    if accepted.is_empty() && asked.is_empty() {
+        return None;
+    }
+    let mut words = String::from("\nReviewed in I:\n");
+    match accepted {
+        [] => {}
+        [only] => words.push_str(&format!("- Accepted by {only}\n")),
+        [first @ .., last] => words.push_str(&format!("- Accepted by {} and {last}\n", first.join(", "))),
+    }
+    for (who, note) in asked {
+        let note: String = note.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+        if note.is_empty() {
+            words.push_str(&format!("- {who} asked for changes\n"));
+        } else {
+            words.push_str(&format!("- {who} asked for changes: {note}\n"));
+        }
+    }
+    Some(words)
+}
+
 fn encoded(text: &str, keep_slash: bool) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -170,6 +194,22 @@ pub fn send_as_branch(root: &Path, files: &[String], branch: &str, title: &str, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_request_says_what_teammates_said_about_the_run() {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(reviewed_words(&[], &[]), None);
+        assert_eq!(reviewed_words(&names(&["Bob"]), &[]).as_deref(), Some("\nReviewed in I:\n- Accepted by Bob\n"));
+        assert_eq!(
+            reviewed_words(&names(&["Bob", "Carol", "Dan"]), &[]).as_deref(),
+            Some("\nReviewed in I:\n- Accepted by Bob, Carol and Dan\n")
+        );
+        // Someone who asked for changes is named too, with their note on one line.
+        assert_eq!(
+            reviewed_words(&names(&["Bob"]), &[("Carol".to_string(), Some("the empty cart\n  isn't tested".to_string())), ("Dan".to_string(), None)]).as_deref(),
+            Some("\nReviewed in I:\n- Accepted by Bob\n- Carol asked for changes: the empty cart isn't tested\n- Dan asked for changes\n")
+        );
+    }
 
     #[test]
     fn the_page_is_built_for_each_host_and_form_of_remote() {
