@@ -1925,29 +1925,7 @@ pub fn init(cx: &mut App) {
             },
         );
         workspace.register_action(|workspace, action: &zed_actions::JoinCollabSession, window, cx| {
-            let session_id = action.session_id.clone();
-            let here = action.here;
-            // An invite is a request to collaborate, so I-mode comes on.
-            if !CollabModeSetting::is_multi_user(cx) {
-                let fs = workspace.app_state().fs.clone();
-                settings::update_settings_file(fs, cx, |settings, _| {
-                    settings.collab_mode = Some(settings::CollabMode::Multi);
-                });
-            }
-            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
-                workspace.open_panel::<BlueprintPanel>(window, cx);
-                panel.update(cx, |panel, cx| panel.join_invited_session(session_id, here, window, cx));
-                return;
-            }
-            cx.spawn_in(window, async move |this, cx| {
-                let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
-                this.update_in(cx, |workspace, window, cx| {
-                    workspace.add_panel(panel.clone(), window, cx);
-                    workspace.open_panel::<BlueprintPanel>(window, cx);
-                    panel.update(cx, |panel, cx| panel.join_invited_session(session_id, here, window, cx));
-                })
-            })
-            .detach_and_log_err(cx);
+            join_invited(workspace, action.session_id.clone(), action.here, window, cx);
         });
         workspace.register_action(|workspace, _: &ToggleCollabMode, window, cx| {
             switch_work_mode(workspace, window, cx);
@@ -1968,6 +1946,44 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &LogOut, window, cx| log_out_from_window(workspace, window, cx));
     })
     .detach();
+}
+
+/// An invite was opened in this window: I-mode comes on, the panel is loaded
+/// if the window doesn't have it yet, and it joins (after sign-in, if that
+/// is still to come).
+///
+/// Called directly when a link opens the app, not sent as an action: an
+/// action goes to whatever the window has drawn, and a window that is still
+/// starting has drawn nothing, so on a slow start the invite was lost.
+pub fn join_invited(workspace: &mut Workspace, session_id: String, here: bool, window: &mut Window, cx: &mut Context<Workspace>) {
+    // An invite is a request to collaborate, so I-mode comes on.
+    if !CollabModeSetting::is_multi_user(cx) {
+        let fs = workspace.app_state().fs.clone();
+        settings::update_settings_file(fs, cx, |settings, _| {
+            settings.collab_mode = Some(settings::CollabMode::Multi);
+        });
+    }
+    if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+        workspace.open_panel::<BlueprintPanel>(window, cx);
+        panel.update(cx, |panel, cx| panel.join_invited_session(session_id, here, window, cx));
+        return;
+    }
+    cx.spawn_in(window, async move |this, cx| {
+        let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
+        this.update_in(cx, |workspace, window, cx| {
+            // Loaded by someone else while this one was loading: use theirs.
+            let panel = match workspace.panel::<BlueprintPanel>(cx) {
+                Some(panel) => panel,
+                None => {
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                }
+            };
+            workspace.open_panel::<BlueprintPanel>(window, cx);
+            panel.update(cx, |panel, cx| panel.join_invited_session(session_id, here, window, cx));
+        })
+    })
+    .detach_and_log_err(cx);
 }
 
 /// "Sign Out" as the window carries it out. Signing out looks at the
@@ -3848,6 +3864,11 @@ pub struct BlueprintPanel {
     // didn't check out is asked for once more, whole.
     catch_up_asked: HashMap<String, Option<String>>,
     catch_up_retried: HashSet<String>,
+    /// A long catch-up (a newcomer getting a whole project): how many files
+    /// were asked for and how many have been written, so the chat gets one
+    /// line when it starts and one when it is done, not one per batch.
+    catch_up_total: usize,
+    catch_up_got: usize,
     // Files this person clicked that aren't in their copy: asked for from
     // the team, each opens when it lands.
     open_on_arrival: HashSet<String>,
@@ -4538,6 +4559,8 @@ impl BlueprintPanel {
                 saved_while_offline: HashSet::default(),
                 catch_up_skip: HashSet::default(),
                 catch_up_retried: HashSet::default(),
+                catch_up_total: 0,
+                catch_up_got: 0,
                 patch_origins: HashMap::default(),
                 unconfirmed_saves: HashMap::default(),
                 breaking_changes: Vec::new(),
@@ -8818,6 +8841,18 @@ impl BlueprintPanel {
             self.push_system_message(format!("No files found under \"{scope}\".").into(), cx);
             return;
         }
+        if paths.len() > SHARE_FILE_LIMIT {
+            self.push_system_message(
+                format!(
+                    "That's {} files; a session shares up to {}. Name a folder, or have each teammate clone the repository and join from their own copy: I then sends only what changes.",
+                    grouped(paths.len()),
+                    grouped(SHARE_FILE_LIMIT)
+                )
+                .into(),
+                cx,
+            );
+            return;
+        }
 
         let already_tracked: HashSet<String> = self.tracked_files.keys().cloned().collect();
 
@@ -12621,6 +12656,8 @@ impl BlueprintPanel {
     fn start_catch_up(&mut self, cx: &mut Context<Self>) {
         self.catch_up_asked.clear();
         self.catch_up_retried.clear();
+        self.catch_up_total = 0;
+        self.catch_up_got = 0;
         let known: Vec<(String, String)> = self
             .team_versions
             .iter()
@@ -12676,6 +12713,13 @@ impl BlueprintPanel {
                 for (path, content) in matching {
                     panel.team_versions.insert(path.clone(), content.into());
                     panel.set_file_sync(&path, FileSyncState::InSync, None, cx);
+                }
+                // More than one batch is a wait: say so once, and once more
+                // when it's done (see `catch_up_on_team_files`).
+                if wants.len() > Self::CATCH_UP_BATCH_FILES {
+                    panel.catch_up_total = wants.len();
+                    panel.catch_up_got = 0;
+                    panel.push_system_message(format!("Getting {} files from the team\u{2026}", grouped(wants.len())).into(), cx);
                 }
                 let mut batch = Vec::new();
                 let mut batch_bytes = 0;
@@ -12782,12 +12826,20 @@ impl BlueprintPanel {
                     panel.open_arrived_file(&path, cx);
                 }
                 let mut lines = Vec::new();
-                if !received.is_empty() {
+                if panel.catch_up_total > 0 {
+                    // Part of a long catch-up: one line at the end.
+                    panel.catch_up_got += received.len();
+                    if panel.catch_up_asked.is_empty() {
+                        lines.push(format!("Got {} files from the team.", grouped(panel.catch_up_got)));
+                        panel.catch_up_total = 0;
+                        panel.catch_up_got = 0;
+                    }
+                } else if !received.is_empty() {
                     lines.push(format!(
                         "Caught up on {} file{} from the team: {}",
                         received.len(),
                         if received.len() == 1 { "" } else { "s" },
-                        received.join(", ")
+                        few_then_more(&received, 3)
                     ));
                 }
                 if truncated {
@@ -25714,6 +25766,33 @@ const LEFTOVER_FOLDERS: &[&str] = &[
     ".idea",
 ];
 
+/// A few names, then how many more: a line about files stays one line long
+/// however many files it is about.
+fn few_then_more(paths: &[String], most: usize) -> String {
+    if paths.len() <= most {
+        return paths.join(", ");
+    }
+    format!("{} and {} more", paths[..most].join(", "), paths.len() - most)
+}
+
+/// A count as people write it: 46204 is "46,204".
+fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The most files one "Share files" sends: what a session's shared copy
+/// holds on the server (its `MAX_SESSION_FILES`). A bigger project is
+/// shared by folder, or each teammate clones it and joins from their copy.
+const SHARE_FILE_LIMIT: usize = 15_000;
+
 /// A file an install or a build left behind. These never go to the team
 /// and are never taken from it, whether or not the project lists them as
 /// ignored: one such folder is thousands of files, enough to crowd the real
@@ -32272,6 +32351,15 @@ mod tests {
             "Cloud: checking with python3 -m unittest"
         );
         assert_eq!(cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh finish; echo ok"), "Cloud: handing the work back");
+    }
+
+    #[test]
+    fn a_long_list_of_files_stays_one_line() {
+        let paths: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"].iter().map(|path| path.to_string()).collect();
+        assert_eq!(few_then_more(&paths[..2], 3), "a.rs, b.rs");
+        assert_eq!(few_then_more(&paths[..3], 3), "a.rs, b.rs, c.rs");
+        assert_eq!(few_then_more(&paths, 3), "a.rs, b.rs, c.rs and 2 more");
+        assert_eq!([7, 999, 1_000, 15_000, 46_204, 1_234_567].map(grouped), ["7", "999", "1,000", "15,000", "46,204", "1,234,567"]);
     }
 
     #[test]

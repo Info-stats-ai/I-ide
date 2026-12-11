@@ -1175,11 +1175,13 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                     }
                     let workspace =
                         workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?;
-                    workspace.update(cx, |_, window, cx| {
-                        window.dispatch_action(
-                            Box::new(zed_actions::JoinCollabSession { session_id, here }),
-                            cx,
-                        )
+                    // Handed straight to the window's workspace: an action
+                    // would be lost in a window that hasn't drawn yet.
+                    workspace.update(cx, |multi_workspace, window, cx| {
+                        let workspace = multi_workspace.workspace().clone();
+                        workspace.update(cx, |workspace, cx| {
+                            blueprint_panel::join_invited(workspace, session_id, here, window, cx)
+                        })
                     })
                 })
                 .detach_and_log_err(cx);
