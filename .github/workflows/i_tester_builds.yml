@@ -64,6 +64,20 @@ jobs:
           name: I-linux-x86_64
           path: target/tester/*.tar.gz
           if-no-files-found: error
+      # The one-line install from i-ide.dev, run for real against the package
+      # just built (served from this machine in place of the website).
+      - name: Try the one-line install
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/site/download
+          cp target/tester/*.tar.gz /tmp/site/download/linux
+          (cd /tmp/site && python3 -m http.server 8765 >/dev/null 2>&1 &)
+          sleep 2
+          curl -fsSL https://raw.githubusercontent.com/Info-stats-ai/i-ide-releases/main/install.sh | I_SITE=http://127.0.0.1:8765 I_NO_OPEN=1 sh -s -- K7QF3M
+          test -x "$HOME/.local/share/i-ide/i-ide"
+          grep -q 'x-scheme-handler/i-ide' "$HOME/.local/share/applications/i-ide.desktop"
+          if ldd "$HOME/.local/share/i-ide/i-ide" | grep "not found"; then echo "a library I needs is missing on a plain Ubuntu"; exit 1; fi
+          echo "Installed, and invite links are registered."
 
   windows:
     name: Windows (x64)
@@ -93,3 +107,20 @@ jobs:
             target/tester/*-setup.exe
             target/tester/*.zip
           if-no-files-found: error
+      # The one-line install from i-ide.dev, run for real against the setup
+      # just built (served from this machine in place of the website).
+      - name: Try the one-line install
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force site\download | Out-Null
+          Copy-Item (Get-ChildItem target\tester\*-setup.exe | Select-Object -First 1).FullName site\download\windows
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--directory", "site" -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          $env:I_SITE = "http://127.0.0.1:8765"; $env:I_NO_OPEN = "1"; $env:I_JOIN = "K7QF3M"
+          Invoke-RestMethod https://raw.githubusercontent.com/Info-stats-ai/i-ide-releases/main/install.ps1 | Invoke-Expression
+          Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\I\I.exe")) { throw "I.exe wasn't installed" }
+          $command = (Get-ItemProperty "HKCU:\Software\Classes\i-ide\shell\open\command").'(default)'
+          if ($command -notlike '*I.exe*') { throw "i-ide:// links don't open I" }
+          Write-Host "Installed, and invite links open it: $command"
