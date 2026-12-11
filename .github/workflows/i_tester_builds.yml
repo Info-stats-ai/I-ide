@@ -13,6 +13,10 @@ concurrency:
   group: i-tester-builds-${{ github.ref }}
   cancel-in-progress: true
 
+# To attach the packages to the tag's release (see "Keep the package").
+permissions:
+  contents: write
+
 env:
   ZED_RELEASE_CHANNEL: stable
   RELEASE_CHANNEL: stable
@@ -59,7 +63,19 @@ jobs:
         run: cargo build --release -p i-ide
       - name: Package
         run: ./script/package-tester-linux
+      # Kept as a file of the tag's release: those don't count against the
+      # account's small allowance for run artifacts, which filled up and
+      # cost a whole run its packages.
+      - name: Keep the package with the tag
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "Tester build $tag" --notes "Packages from the I tester builds workflow." --prerelease || true
+          gh release upload "$tag" target/tester/*.tar.gz --clobber
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: I-linux-x86_64
           path: target/tester/*.tar.gz
@@ -100,7 +116,20 @@ jobs:
       - name: Package
         shell: pwsh
         run: ./script/package-tester-windows.ps1
+      - name: Keep the packages with the tag
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create $tag --title "Tester build $tag" --notes "Packages from the I tester builds workflow." --prerelease }
+          $files = @(Get-ChildItem target\tester\*-setup.exe, target\tester\*.zip | ForEach-Object { $_.FullName })
+          gh release upload $tag @files --clobber
+          if ($LASTEXITCODE -ne 0) { throw "the packages weren't kept" }
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: I-windows-x64
           path: |
