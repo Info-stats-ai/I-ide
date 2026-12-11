@@ -313,7 +313,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("View Dependency Licenses", zed_actions::OpenLicenses),
                 MenuItem::action("Show Welcome", onboarding::ShowWelcome),
                 MenuItem::separator(),
-                MenuItem::action("Report a Problem…", zed_actions::feedback::FileBugReport),
+                MenuItem::action("Send Feedback…", zed_actions::feedback::FileBugReport),
                 MenuItem::separator(),
                 MenuItem::action(
                     "Documentation",

@@ -16,9 +16,11 @@ actions!(
     ]
 );
 
-/// Where problems and ideas go while I-IDE is in testing: a docs section that
-/// says how to send them. There's no public tracker or mailbox yet.
-const REPORT_PROBLEM_URL: &str = "https://i-ide.dev/docs/troubleshooting#report-a-problem";
+/// Where problems and ideas go: the website's feedback page, told which
+/// version and operating system the person is on.
+fn report_problem_url(cx: &App) -> String {
+    format!("https://i-ide.dev/feedback?v={}&os={}", release_channel::AppVersion::global(cx), std::env::consts::OS)
+}
 
 const DOCS_URL: &str = "https://i-ide.dev/docs";
 
@@ -59,7 +61,7 @@ pub fn init(cx: &mut App) {
                 ));
             })
             .register_action(|_, _: &RequestFeature, _, cx| {
-                cx.open_url(REPORT_PROBLEM_URL);
+                cx.open_url(&report_problem_url(cx));
             })
             .register_action(move |_, _: &FileBugReport, window, cx| {
                 let specs =
@@ -70,7 +72,7 @@ pub fn init(cx: &mut App) {
                         // Copied so the report can include them, and nothing is sent
                         // anywhere without the person choosing to.
                         cx.write_to_clipboard(ClipboardItem::new_string(specs.to_string()));
-                        cx.open_url(REPORT_PROBLEM_URL);
+                        cx.open_url(&report_problem_url(cx));
                     })
                     .log_err();
                 })
@@ -85,7 +87,7 @@ pub fn init(cx: &mut App) {
                         // Copied so the report can include them, and nothing is sent
                         // anywhere without the person choosing to.
                         cx.write_to_clipboard(ClipboardItem::new_string(specs.to_string()));
-                        cx.open_url(REPORT_PROBLEM_URL);
+                        cx.open_url(&report_problem_url(cx));
                     })
                     .log_err();
                 })

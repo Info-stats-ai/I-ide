@@ -283,10 +283,10 @@ impl WelcomePage {
         cx.notify();
     }
 
-    /// Signed out: one way in (sign in, once) and one way around it (Solo).
+    /// Signed out: one way in. Everyone signs in once; working alone or with
+    /// a team is chosen after that.
     fn render_sign_in(&self, tab_index: usize, palette: Palette) -> impl IntoElement {
         let sign_in_focus = self.focus_handle.clone();
-        let solo_focus = self.focus_handle.clone();
         v_flex()
             .w_full()
             .max_w(rems(22.))
@@ -301,16 +301,7 @@ impl WelcomePage {
                 h_flex()
                     .w_full()
                     .justify_center()
-                    .child(Label::new("Opens your browser once. You stay signed in.").size(LabelSize::Small).color(Color::Muted)),
-            )
-            .child(
-                div().mt_3().child(
-                    call_to_action("welcome-skip-solo", "Skip, work Solo", tab_index + 1, palette.page, palette.text, palette.line, palette.accent)
-                        .on_click(move |_, window, cx| {
-                            open_next_project_solo(cx);
-                            solo_focus.dispatch_action(&Open::DEFAULT, window, cx);
-                        }),
-                ),
+                    .child(Label::new("Free. Opens your browser once, and you stay signed in.").size(LabelSize::Small).color(Color::Muted)),
             )
     }
 
@@ -519,7 +510,8 @@ impl Render for WelcomePage {
                             .when(account.is_none(), |this| this.child(self.render_sign_in(0, palette)))
                             .when(account.is_some(), |this| this.child(self.render_work_switch(0, palette, cx))),
                     )
-                    .when(!recent_projects.is_empty(), |this| this.child(self.render_recent_projects(recent_projects))),
+                    // Projects open once someone is signed in.
+                    .when(account.is_some() && !recent_projects.is_empty(), |this| this.child(self.render_recent_projects(recent_projects))),
             )
     }
 }

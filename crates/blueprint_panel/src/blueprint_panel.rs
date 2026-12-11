@@ -1258,6 +1258,291 @@ fn account_name_key(user_id: &str) -> String {
     format!("blueprint_account_name:{user_id}")
 }
 
+/// Who is signed in on this computer, kept beside the saved sign-in itself
+/// so the home screen and the sign-in requirement know at once: in Solo
+/// the panel, which reads the saved sign-in, isn't loaded.
+const SIGNED_IN_ACCOUNT_KEY: &str = "i_signed_in_account";
+
+fn signed_in_account(cx: &App) -> Option<String> {
+    db::kvp::KeyValueStore::global(cx).read_kvp(SIGNED_IN_ACCOUNT_KEY).log_err().flatten()
+}
+
+/// Whether someone is signed in to I on this computer.
+fn someone_is_signed_in(cx: &App) -> bool {
+    dev_auth_from_env().is_some()
+        || cx.try_global::<BlueprintAuthGlobal>().is_some_and(|auth| auth.user_id.is_some())
+        || signed_in_account(cx).is_some()
+}
+
+/// The home screen says who is signed in from the first frame, in Solo too.
+fn show_signed_in_account(cx: &mut App) {
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let user_id = match dev_auth_from_env() {
+        Some(AuthState::LoggedIn { user_id, .. }) => Some(user_id),
+        _ => signed_in_account(cx),
+    };
+    if let Some(user_id) = user_id {
+        let saved = db::kvp::KeyValueStore::global(cx).read_kvp(&account_name_key(&user_id)).log_err().flatten();
+        let label = saved.map(|name| account_label(&name)).unwrap_or_else(|| account_label(&user_id));
+        workspace::welcome::set_i_account(Some(label.into()), cx);
+    }
+}
+
+/// The Sign in button, wherever it is pressed: the panel is loaded first
+/// if this window doesn't have it (Solo), so the button always works.
+fn sign_in(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+        panel.update(cx, |panel, cx| panel.sign_in(window, cx));
+        return;
+    }
+    cx.spawn_in(window, async move |this, cx| {
+        let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
+        this.update_in(cx, |workspace, window, cx| {
+            let panel = match workspace.panel::<BlueprintPanel>(cx) {
+                Some(panel) => panel,
+                None => {
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                }
+            };
+            panel.update(cx, |panel, cx| panel.sign_in(window, cx));
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+/// Nobody works on a project signed out: the window asks for the one
+/// sign-in and offers nothing else but quitting. The home screen asks by
+/// itself, so a window without a project is left alone until it has one.
+fn require_sign_in(window: &mut Window, cx: &mut Context<Workspace>) {
+    if cfg!(any(test, feature = "test-support")) || dev_auth_from_env().is_some() {
+        return;
+    }
+    cx.spawn_in(window, async move |this, cx| {
+        // A saved sign-in is read first: that takes a moment.
+        cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+        loop {
+            let (has_project, signed_in) = this.update(cx, |workspace, cx| (window_has_project(workspace, cx), someone_is_signed_in(cx)))?;
+            if signed_in {
+                return anyhow::Ok(());
+            }
+            if !has_project {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+            let answer = cx.update(|window, cx| {
+                window.prompt(
+                    gpui::PromptLevel::Info,
+                    "Sign in to use I",
+                    Some("It's free. Your browser opens once, and you stay signed in on this computer."),
+                    &["Sign in", "Quit I"],
+                    cx,
+                )
+            })?;
+            match answer.await {
+                Ok(0) => {}
+                Ok(_) => {
+                    cx.update(|_, cx| cx.quit())?;
+                    return Ok(());
+                }
+                Err(_) => continue,
+            }
+            this.update_in(cx, |workspace, window, cx| sign_in(workspace, window, cx))?;
+            // Until the trip through the browser ends, one way or the other.
+            for waited in 0..900 {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let (signed_in, trying) = this.update(cx, |workspace, cx| {
+                    let trying = workspace.panel::<BlueprintPanel>(cx).is_some_and(|panel| matches!(panel.read(cx).auth, AuthState::LoggingIn));
+                    (someone_is_signed_in(cx), trying)
+                })?;
+                if signed_in {
+                    return Ok(());
+                }
+                if !trying && waited >= 5 {
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+/// When this account first used I on this computer, and when it was last
+/// asked how I is working: seconds since 1970, as text.
+const FIRST_USED_KEY: &str = "i_first_used_at";
+const LAST_ASKED_KEY: &str = "i_asked_how_it_goes_at";
+/// The question comes after three days of use, then every two weeks.
+const ASK_AFTER: u64 = 3 * 24 * 60 * 60;
+const ASK_EVERY: u64 = 14 * 24 * 60 * 60;
+
+struct HowIsItGoing;
+
+/// Whether it is time to ask, given when the account started and when it
+/// was last asked. Someone new is never asked on their first days.
+fn time_to_ask(now: u64, first_used: Option<u64>, last_asked: Option<u64>) -> bool {
+    match (first_used, last_asked) {
+        (None, _) => false,
+        (Some(first), None) => now.saturating_sub(first) >= ASK_AFTER,
+        (Some(_), Some(last)) => now.saturating_sub(last) >= ASK_EVERY,
+    }
+}
+
+/// Sends one of the two answers ("good", "could be better") to the server,
+/// under the person's sign-in when this computer holds one.
+fn send_how_it_goes(answer: &'static str, cx: &mut App) {
+    let version = release_channel::AppVersion::global(cx).to_string();
+    cx.spawn(async move |cx| {
+        let bearer = match dev_auth_from_env() {
+            Some(AuthState::LoggedIn { token, .. }) => Some(token),
+            _ => {
+                let credentials = cx.update(|cx| zed_credentials_provider::global(cx));
+                credentials.read_credentials(&blueprint_http_base_url(), cx).await.ok().flatten().and_then(|(_, token)| String::from_utf8(token).ok())
+            }
+        };
+        let body = serde_json::json!({ "kind": "rating", "text": answer, "version": version, "os": std::env::consts::OS });
+        Tokio::spawn_result(cx, async move {
+            let mut request = http_client().post(format!("{}/feedback/send", blueprint_http_base_url())).json(&body);
+            if let Some(bearer) = bearer {
+                request = request.bearer_auth(bearer);
+            }
+            request.send().await?;
+            anyhow::Ok(())
+        })
+        .await
+        .log_err();
+    })
+    .detach();
+}
+
+/// Now and then a small note asks how I is working: two buttons, in the
+/// corner, a while after a project is opened. It never stops the work, and
+/// it is shown once per start of the app at most.
+fn ask_how_it_goes(window: &mut Window, cx: &mut Context<Workspace>) {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if cfg!(any(test, feature = "test-support")) || dev_auth_from_env().is_some() {
+        return;
+    }
+    cx.spawn_in(window, async move |this, cx| {
+        cx.background_executor().timer(std::time::Duration::from_secs(90)).await;
+        this.update(cx, |workspace, cx| {
+            if !someone_is_signed_in(cx) || !window_has_project(workspace, cx) {
+                return;
+            }
+            let kvp = db::kvp::KeyValueStore::global(cx);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
+            let read = |key: &str| kvp.read_kvp(key).log_err().flatten().and_then(|at| at.parse::<u64>().ok());
+            let (first_used, last_asked) = (read(FIRST_USED_KEY), read(LAST_ASKED_KEY));
+            let note = |key: &'static str, cx: &mut Context<Workspace>| {
+                let kvp = db::kvp::KeyValueStore::global(cx);
+                db::write_and_log(cx, move || async move { kvp.write_kvp(key.to_string(), now.to_string()).await });
+            };
+            if first_used.is_none() {
+                note(FIRST_USED_KEY, cx);
+            }
+            if !time_to_ask(now, first_used, last_asked) || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            note(LAST_ASKED_KEY, cx);
+            let version = release_channel::AppVersion::global(cx).to_string();
+            workspace.show_notification(workspace::notifications::NotificationId::unique::<HowIsItGoing>(), cx, |cx| {
+                cx.new(|cx| {
+                    workspace::notifications::simple_message_notification::MessageNotification::new("How is I working for you?", cx)
+                        .primary_message("Good")
+                        .primary_icon(IconName::ThumbsUp)
+                        .primary_on_click(|_, cx| {
+                            send_how_it_goes("good", cx);
+                            cx.emit(gpui::DismissEvent);
+                        })
+                        .secondary_message("Could be better")
+                        .secondary_on_click(move |_, cx| {
+                            send_how_it_goes("could be better", cx);
+                            // Where they can say what, in their own words.
+                            cx.open_url(&format!("https://i-ide.dev/feedback?v={version}&os={}", std::env::consts::OS));
+                            cx.emit(gpui::DismissEvent);
+                        })
+                })
+            });
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+/// How long between two "still here" notes to the server.
+const USAGE_BEAT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Tells the server that this account has the app open, and for how long,
+/// so the owner can say how many people use I. Nothing of the work goes
+/// with it: the app's version, the operating system, and whether the
+/// person is working alone or with a team.
+fn start_usage_notes(cx: &mut App) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if cfg!(any(test, feature = "test-support")) || STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let version = release_channel::AppVersion::global(cx).to_string();
+    cx.spawn(async move |cx| {
+        let mut token: Option<String> = None;
+        let mut opened = false;
+        let mut wait = std::time::Duration::from_secs(20);
+        loop {
+            cx.background_executor().timer(wait).await;
+            wait = USAGE_BEAT;
+            if token.is_none() {
+                token = match dev_auth_from_env() {
+                    Some(AuthState::LoggedIn { token, .. }) => Some(token),
+                    _ => {
+                        // Only someone who has signed in has anything saved to read.
+                        let signed_in = cx.update(|cx| signed_in_account(cx).is_some());
+                        match signed_in {
+                            true => {
+                                let credentials = cx.update(|cx| zed_credentials_provider::global(cx));
+                                credentials
+                                    .read_credentials(&blueprint_http_base_url(), cx)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|(_, token)| String::from_utf8(token).ok())
+                            }
+                            false => None,
+                        }
+                    }
+                };
+            }
+            let Some(bearer) = token.clone() else {
+                continue;
+            };
+            // A beat counts only while the app is in front: one left open
+            // overnight is not ten hours of use.
+            let (in_front, alone) = cx.update(|cx| (cx.active_window().is_some(), !CollabModeSetting::is_multi_user(cx)));
+            if opened && !in_front {
+                continue;
+            }
+            let body = serde_json::json!({
+                "event": if opened { "beat" } else { "open" },
+                "mode": if alone { "solo" } else { "session" },
+                "minutes": USAGE_BEAT.as_secs() / 60,
+                "version": version,
+                "os": std::env::consts::OS,
+            });
+            let sent = Tokio::spawn_result(cx, async move {
+                let response = http_client().post(format!("{}/usage/ping", blueprint_http_base_url())).bearer_auth(bearer).json(&body).send().await?;
+                anyhow::Ok(response.status())
+            })
+            .await;
+            match sent {
+                Ok(status) if status.is_success() => opened = true,
+                // The saved sign-in is no longer good: read it again next time.
+                Ok(status) if status == reqwest::StatusCode::UNAUTHORIZED => token = None,
+                Ok(_) | Err(_) => {}
+            }
+        }
+    })
+    .detach();
+}
+
 /// Team activity lists are one straight line with a dot per item: the line
 /// is the list's left border, and this is the dot, sitting on it.
 fn rail_dot(color: gpui::Hsla, filled: bool, background: gpui::Hsla) -> Div {
@@ -1588,7 +1873,13 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
-    cx.observe_new(|workspace: &mut Workspace, window, cx| {
+    cx.observe_new(|workspace: &mut Workspace, mut window, cx| {
+        show_signed_in_account(cx);
+        start_usage_notes(cx);
+        if let Some(window) = window.as_deref_mut() {
+            require_sign_in(window, cx);
+            ask_how_it_goes(window, cx);
+        }
         // Someone who turned I-mode on expects the panel back after a
         // restart; solo setups keep the stock layout until it's asked for.
         // In Solo too when a cloud run was left going at the last quit: the
@@ -1622,13 +1913,7 @@ pub fn init(cx: &mut App) {
             open_panel_at_form(workspace, SessionForm::Join, window, cx);
         });
         workspace.register_action(|workspace, _: &zed_actions::i_mode::SignIn, window, cx| {
-            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
-                panel.update(cx, |panel, cx| {
-                    if !matches!(panel.auth, AuthState::LoggedIn { .. }) {
-                        panel.login(window, cx);
-                    }
-                });
-            }
+            sign_in(workspace, window, cx);
         });
         // The generic "interactive mode" entry point — see
         // `workspace::ToggleCollabSession`'s doc comment. Any UI (the
@@ -5715,6 +6000,19 @@ impl BlueprintPanel {
             SharedString::from(saved.map(|name| account_label(&name)).unwrap_or_else(|| account_label(user_id)))
         });
         workspace::welcome::set_i_account(account, cx);
+        // Kept beside the saved sign-in, for the home screen and the
+        // sign-in requirement (see SIGNED_IN_ACCOUNT_KEY).
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        match (&user_id, &auth) {
+            (Some(user_id), _) => {
+                let user_id = user_id.to_string();
+                db::write_and_log(cx, move || async move { kvp.write_kvp(SIGNED_IN_ACCOUNT_KEY.to_string(), user_id).await });
+            }
+            (None, AuthState::LoggedOut) => {
+                db::write_and_log(cx, move || async move { kvp.delete_kvp(SIGNED_IN_ACCOUNT_KEY.to_string()).await });
+            }
+            (None, _) => {}
+        }
         self.auth = auth;
         if let Some(user_id) = user_id {
             self.load_sharing_preferences(&user_id, cx);
@@ -7435,6 +7733,37 @@ impl BlueprintPanel {
             sections.push(sourced(Source::People, reviewed));
         }
         sections.join("\n\n")
+    }
+
+    /// Signs in with what this computer already holds from an earlier
+    /// sign-in, and only otherwise through the browser.
+    fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.auth, AuthState::LoggedOut) {
+            return;
+        }
+        if let Some(auth) = dev_auth_from_env() {
+            self.set_auth(auth, cx);
+            cx.notify();
+            return;
+        }
+        let credentials_provider = zed_credentials_provider::global(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = credentials_provider.read_credentials(&blueprint_http_base_url(), cx).await.ok().flatten();
+            let saved = saved.and_then(|(user_id, token)| Some((user_id, String::from_utf8(token).ok()?)));
+            this.update_in(cx, |panel, window, cx| {
+                if !matches!(panel.auth, AuthState::LoggedOut) {
+                    return;
+                }
+                match saved {
+                    Some((user_id, token)) => {
+                        panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
+                        cx.notify();
+                    }
+                    None => panel.login(window, cx),
+                }
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     fn login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -31943,6 +32272,17 @@ mod tests {
             "Cloud: checking with python3 -m unittest"
         );
         assert_eq!(cloud_step_status("run_command", "sh /mnt/session/uploads/i-cloud.sh finish; echo ok"), "Cloud: handing the work back");
+    }
+
+    #[test]
+    fn the_question_how_i_is_working_comes_rarely() {
+        let day = 24 * 60 * 60;
+        let now = 1_000 * day;
+        assert!(!time_to_ask(now, None, None), "never on the first start");
+        assert!(!time_to_ask(now, Some(now - 2 * day), None), "not in the first three days");
+        assert!(time_to_ask(now, Some(now - 3 * day), None));
+        assert!(!time_to_ask(now, Some(now - 40 * day), Some(now - 13 * day)), "not again within two weeks");
+        assert!(time_to_ask(now, Some(now - 40 * day), Some(now - 14 * day)));
     }
 
     #[test]
