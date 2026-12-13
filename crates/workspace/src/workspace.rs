@@ -17238,6 +17238,60 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_the_file_list_stays_when_a_third_panel_opens(cx: &mut gpui::TestAppContext) {
+        use dock::PanelRole;
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = |priority, role, tall: bool, cx: &mut Context<Workspace>| {
+                cx.new(|cx| {
+                    let mut panel = TestPanel::new(DockPosition::Left, priority, cx);
+                    panel.role = role;
+                    panel.agent = tall;
+                    panel
+                })
+            };
+            workspace.add_panel(panel(100, PanelRole::Files, false, cx), window, cx);
+            workspace.add_panel(panel(101, PanelRole::SecondChat, true, cx), window, cx);
+            workspace.add_panel(panel(102, PanelRole::Overview, true, cx), window, cx);
+            let left = workspace.left_dock().clone();
+            let shows = |role, cx: &App| left.read(cx).role_is_visible(role, cx);
+            left.update(cx, |dock, cx| {
+                dock.activate_panel(0, window, cx);
+                dock.set_open(true, window, cx);
+                // Files and the team's activity, as after joining a session.
+                dock.activate_panel(2, window, cx);
+            });
+            assert!(shows(PanelRole::Files, cx) && shows(PanelRole::Overview, cx));
+
+            // Your own AI chat opens: it takes the activity's place, the
+            // files stay.
+            left.update(cx, |dock, cx| dock.activate_panel(1, window, cx));
+            assert!(shows(PanelRole::Files, cx) && shows(PanelRole::SecondChat, cx));
+            assert!(!shows(PanelRole::Overview, cx));
+
+            // The activity again (as a new session opens it): the chat makes
+            // room, the files still stay.
+            left.update(cx, |dock, cx| dock.activate_panel(2, window, cx));
+            assert!(shows(PanelRole::Files, cx) && shows(PanelRole::Overview, cx));
+            assert!(!shows(PanelRole::SecondChat, cx));
+
+            // With the files in front, the chat still takes the other column.
+            left.update(cx, |dock, cx| {
+                dock.activate_panel(0, window, cx);
+                dock.activate_panel(1, window, cx);
+            });
+            assert!(shows(PanelRole::Files, cx) && shows(PanelRole::SecondChat, cx));
+            assert!(!shows(PanelRole::Overview, cx));
+        });
+    }
+
+    #[gpui::test]
     async fn test_agent_panel_sits_beside_another_panel(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());

@@ -19949,7 +19949,7 @@ impl BlueprintPanel {
                                         panel.conversation.clear();
                                         panel.conversation_list.reset(0);
                                         panel.forget_chats();
-                                        panel.set_solo_placeholder(window, cx);
+                                        panel.refresh_composer_hint(window, cx);
                                     })
                                     .ok();
                             }));
@@ -19972,7 +19972,7 @@ impl BlueprintPanel {
                                             panel.cancel_join(cx);
                                             panel.remember_session(None, cx);
                                             panel.disconnect(cx);
-                                            panel.set_solo_placeholder(window, cx);
+                                            panel.refresh_composer_hint(window, cx);
                                         })
                                         .ok();
                                 }));

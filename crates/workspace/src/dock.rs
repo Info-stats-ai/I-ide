@@ -1076,15 +1076,12 @@ impl Dock {
                 && self.stacks_panels(cx)
                 && let Some(active) = self.active_panel_index
                 && let Some(stacked) = self.stacked_panel_index()
-                && self.panel_entries.get(active).is_some_and(|entry| entry.panel.wants_own_column(cx))
-                && self.panel_entries.get(stacked).is_some_and(|entry| !entry.panel.wants_own_column(cx))
+                && let Some(gives_way) = self.gives_way_to_a_third(active, stacked, cx)
             {
-                // Two panels show and a third opens: the narrow one (the file
-                // list) gives way, and the full-height one keeps its column.
-                if let Some(entry) = self.panel_entries.get(stacked) {
+                if let Some(entry) = self.panel_entries.get(gives_way) {
                     entry.panel.set_active(false, window, cx);
                 }
-                self.stacked_panel_index = Some(active);
+                self.stacked_panel_index = Some(if gives_way == active { stacked } else { active });
             } else if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(false, window, cx);
             }
@@ -1096,6 +1093,27 @@ impl Dock {
 
             cx.notify();
         }
+    }
+
+    /// Two panels show and a third opens: which of the two makes room for
+    /// it, when that isn't simply the one in front. The file list stays
+    /// (the owner of I, 2026-12-13: "files always stay"): your own AI chat
+    /// and the team's activity take turns beside it. The side-by-side
+    /// layout keeps its own rule, the file list or the second chat, never
+    /// both (`Workspace::keep_side_by_side`); there, as before, the narrow
+    /// panel gives way and the full-height one keeps its column.
+    fn gives_way_to_a_third(&self, active: usize, stacked: usize, cx: &App) -> Option<usize> {
+        let tall = |index: usize| self.panel_entries.get(index).is_some_and(|entry| entry.panel.wants_own_column(cx));
+        if !crate::SideBySideLayout::is_on(cx) {
+            let files = |index: usize| self.panel_role(index, cx) == PanelRole::Files;
+            if files(stacked) {
+                return Some(active);
+            }
+            if files(active) {
+                return Some(stacked);
+            }
+        }
+        (tall(active) && !tall(stacked)).then_some(stacked)
     }
 
     /// Side docks show up to two panels, one above the other; the bottom dock
