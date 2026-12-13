@@ -1525,19 +1525,21 @@ fn start_usage_notes(cx: &mut App) {
             let Some(bearer) = token.clone() else {
                 continue;
             };
-            // A beat counts only while the app is in front: one left open
-            // overnight is not ten hours of use.
-            let (in_front, alone) = cx.update(|cx| (cx.active_window().is_some(), !in_a_session(cx)));
-            if opened && !in_front {
-                continue;
-            }
             // Which parts of the app were used since the last beat, by name
             // and count (see `telemetry::did`): never what was typed or opened.
             let done = telemetry::take_done();
+            // A beat counts time only while the app is in front: one left
+            // open overnight is not ten hours of use. What was done goes
+            // either way, so it isn't lost if the app quits in the background.
+            let (in_front, alone) = cx.update(|cx| (cx.active_window().is_some(), !in_a_session(cx)));
+            if opened && !in_front && done.is_empty() {
+                continue;
+            }
+            let minutes = if opened && !in_front { 0 } else { usage_beat().as_secs() / 60 };
             let body = serde_json::json!({
                 "event": if opened { "beat" } else { "open" },
                 "mode": if alone { "solo" } else { "session" },
-                "minutes": usage_beat().as_secs() / 60,
+                "minutes": minutes,
                 "version": version,
                 "os": std::env::consts::OS,
                 "did": done,
@@ -1712,7 +1714,16 @@ fn open_panel_at_form(workspace: &mut Workspace, form: SessionForm, window: &mut
     cx.spawn_in(window, async move |this, cx| {
         let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
         this.update_in(cx, |workspace, window, cx| {
-            workspace.add_panel(panel.clone(), window, cx);
+            // The window's own panel may have finished loading meanwhile (a
+            // button pressed as the window opens): use that one, never a
+            // second panel beside it.
+            let panel = match workspace.panel::<BlueprintPanel>(cx) {
+                Some(existing) => existing,
+                None => {
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                }
+            };
             workspace.open_panel::<BlueprintPanel>(window, cx);
             panel.update(cx, |panel, cx| show(panel, window, cx));
         })
@@ -1868,24 +1879,15 @@ pub fn init(cx: &mut App) {
             require_sign_in(window, cx);
             ask_how_it_goes(window, cx);
         }
-        // Someone who turned I-mode on expects the panel back after a
-        // restart; solo setups keep the stock layout until it's asked for.
-        // In Solo too when a cloud run was left going at the last quit: the
-        // Cloud box opens to pick it up.
-        if let Some(window) = window
-            && (CollabModeSetting::is_multi_user(cx) || !cloud_run::kept_runs(&cloud_runs_folder()).is_empty())
-        {
+        // Every window has the team panel, added but not opened: someone
+        // working alone sees their code and their own AI, and the panel
+        // comes out by itself when a session starts or comes back.
+        if let Some(window) = window {
             cx.spawn_in(window, async move |this, cx| {
                 let panel = BlueprintPanel::load(this.clone(), cx.clone()).await?;
                 this.update_in(cx, |workspace, window, cx| {
                     if workspace.panel::<BlueprintPanel>(cx).is_none() {
                         workspace.add_panel(panel, window, cx);
-                        // I-mode lives in this panel, so with it on, the
-                        // panel is open from the start rather than hidden
-                        // behind a status-bar icon.
-                        if window_has_project(workspace, cx) {
-                            workspace.open_panel::<BlueprintPanel>(window, cx);
-                        }
                     }
                 })
             })
@@ -4331,7 +4333,8 @@ impl BlueprintPanel {
 
             let chat_input_editor = cx.new(|cx| {
                 let mut editor = Editor::auto_height(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES, window, cx);
-                editor.set_placeholder_text("Give your AI a task for its own machine in the cloud…", window, cx);
+                // What the mode menu starts on (Agent) says it too.
+                editor.set_placeholder_text("Tell your AI what to build or change…", window, cx);
                 editor
             });
 
@@ -9176,7 +9179,8 @@ impl BlueprintPanel {
                     return;
                 }
                 panel.reset_session_state(cx);
-                panel.set_solo_placeholder(window, cx);
+                // The message box says what the mode menu shows.
+                panel.refresh_composer_hint(window, cx);
                 // Reaching here means the connection ended on its own (a
                 // deliberate leave drops this task instead), so try to get
                 // back in rather than leaving the user stranded.
