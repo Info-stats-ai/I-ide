@@ -6465,6 +6465,7 @@ impl AcpThread {
         message: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Submission {
+        telemetry::did("asked_their_ai");
         self.submit(message, true, cx)
     }
 

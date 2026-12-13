@@ -89,7 +89,7 @@ jobs:
           cp target/tester/*.tar.gz /tmp/site/download/linux
           (cd /tmp/site && python3 -m http.server 8765 >/dev/null 2>&1 &)
           sleep 2
-          curl -fsSL https://raw.githubusercontent.com/Info-stats-ai/i-ide-releases/main/install.sh | I_SITE=http://127.0.0.1:8765 I_NO_OPEN=1 sh -s -- K7QF3M
+          curl -fsSL https://i-ide.dev/install.sh | I_SITE=http://127.0.0.1:8765 I_NO_OPEN=1 sh -s -- K7QF3M
           test -x "$HOME/.local/share/i-ide/i-ide"
           grep -q 'x-scheme-handler/i-ide' "$HOME/.local/share/applications/i-ide.desktop"
           if ldd "$HOME/.local/share/i-ide/i-ide" | grep "not found"; then echo "a library I needs is missing on a plain Ubuntu"; exit 1; fi
@@ -147,7 +147,7 @@ jobs:
           $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--directory", "site" -PassThru -WindowStyle Hidden
           Start-Sleep 3
           $env:I_SITE = "http://127.0.0.1:8765"; $env:I_NO_OPEN = "1"; $env:I_JOIN = "K7QF3M"
-          Invoke-RestMethod https://raw.githubusercontent.com/Info-stats-ai/i-ide-releases/main/install.ps1 | Invoke-Expression
+          Invoke-RestMethod https://i-ide.dev/install.ps1 | Invoke-Expression
           Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
           if (-not (Test-Path "$env:LOCALAPPDATA\Programs\I\I.exe")) { throw "I.exe wasn't installed" }
           $command = (Get-ItemProperty "HKCU:\Software\Classes\i-ide\shell\open\command").'(default)'

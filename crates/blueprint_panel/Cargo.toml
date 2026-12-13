@@ -53,6 +53,7 @@ blake3.workspace = true
 zstd.workspace = true
 settings.workspace = true
 similar.workspace = true
+telemetry.workspace = true
 text.workspace = true
 theme.workspace = true
 theme_settings.workspace = true

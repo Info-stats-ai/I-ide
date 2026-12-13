@@ -925,14 +925,14 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
 
         workspace_handle.update_in(cx, |workspace, window, cx| {
             workspace.finish_dock_restoration(cx);
-            // A window with no project is the home screen: just the choice of
-            // Solo or I-mode, with no side panels around it.
+            // A window with no project is the home screen, with no side panels
+            // around it.
             if workspace.project().read(cx).visible_worktrees(cx).next().is_none() {
                 workspace.close_all_docks(window, cx);
             } else {
                 TerminalPanel::keep_out_of_code(workspace, window, cx);
             }
-            blueprint_panel::hide_when_solo(workspace, window, cx);
+            blueprint_panel::hide_when_alone(workspace, window, cx);
         })?;
 
         anyhow::Ok(())

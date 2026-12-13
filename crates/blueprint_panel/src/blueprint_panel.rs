@@ -99,7 +99,7 @@ Ask for questions and explanations (changes nothing), Plan for designing or brea
 Be specific to this project; never pad. Under 900 words.\n\n\
 Participants (id — name): {participants}";
 
-actions!(blueprint_panel, [ToggleFocus, ToggleCollabMode, LogOut, ToggleTeamActivity, CopyActivity]);
+actions!(blueprint_panel, [ToggleFocus, LogOut, ToggleTeamActivity, CopyActivity]);
 
 /// Mirrors `self.auth`'s logged-in/out status outside the panel entity, so
 /// UI that exists independent of the panel (the title bar's sign-in slot)
@@ -520,7 +520,6 @@ fn new_run_id() -> String {
 
 const I_MODE_AGENT: &str = "I panel AI";
 /// The two answers to "How do you want to work on this project?", in order.
-const WORK_MODE_CHOICES: [&str; 2] = ["Solo", "I"];
 /// A decision the team pinned from its chat; every agent is given these.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct DecisionRecord {
@@ -1470,13 +1469,25 @@ fn ask_how_it_goes(window: &mut Window, cx: &mut Context<Workspace>) {
     .detach_and_log_err(cx);
 }
 
-/// How long between two "still here" notes to the server.
-const USAGE_BEAT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Whether any window of this app is in a session right now. Time outside
+/// one is time alone.
+fn in_a_session(cx: &App) -> bool {
+    cx.try_global::<OpenPanels>()
+        .is_some_and(|panels| panels.0.iter().filter_map(|panel| panel.upgrade()).any(|panel| panel.read(cx).connection == ConnectionState::Connected))
+}
+
+/// How long between two "still here" notes to the server: ten minutes.
+/// (`I_USAGE_BEAT_SECONDS` shortens it, to try the notes out.)
+fn usage_beat() -> std::time::Duration {
+    let tried = std::env::var("I_USAGE_BEAT_SECONDS").ok().and_then(|seconds| seconds.trim().parse::<u64>().ok()).filter(|seconds| *seconds >= 5);
+    std::time::Duration::from_secs(tried.unwrap_or(600))
+}
 
 /// Tells the server that this account has the app open, and for how long,
-/// so the owner can say how many people use I. Nothing of the work goes
-/// with it: the app's version, the operating system, and whether the
-/// person is working alone or with a team.
+/// so the owner can say how many people use I, and which parts of it.
+/// Nothing of the work goes with it: the app's version, the operating
+/// system, whether the person is working alone or with a team, and a name
+/// and a count for each kind of thing done (see `telemetry::did`).
 fn start_usage_notes(cx: &mut App) {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if cfg!(any(test, feature = "test-support")) || STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1489,7 +1500,7 @@ fn start_usage_notes(cx: &mut App) {
         let mut wait = std::time::Duration::from_secs(20);
         loop {
             cx.background_executor().timer(wait).await;
-            wait = USAGE_BEAT;
+            wait = usage_beat();
             if token.is_none() {
                 token = match dev_auth_from_env() {
                     Some(AuthState::LoggedIn { token, .. }) => Some(token),
@@ -1516,16 +1527,20 @@ fn start_usage_notes(cx: &mut App) {
             };
             // A beat counts only while the app is in front: one left open
             // overnight is not ten hours of use.
-            let (in_front, alone) = cx.update(|cx| (cx.active_window().is_some(), !CollabModeSetting::is_multi_user(cx)));
+            let (in_front, alone) = cx.update(|cx| (cx.active_window().is_some(), !in_a_session(cx)));
             if opened && !in_front {
                 continue;
             }
+            // Which parts of the app were used since the last beat, by name
+            // and count (see `telemetry::did`): never what was typed or opened.
+            let done = telemetry::take_done();
             let body = serde_json::json!({
                 "event": if opened { "beat" } else { "open" },
                 "mode": if alone { "solo" } else { "session" },
-                "minutes": USAGE_BEAT.as_secs() / 60,
+                "minutes": usage_beat().as_secs() / 60,
                 "version": version,
                 "os": std::env::consts::OS,
+                "did": done,
             });
             let sent = Tokio::spawn_result(cx, async move {
                 let response = http_client().post(format!("{}/usage/ping", blueprint_http_base_url())).bearer_auth(bearer).json(&body).send().await?;
@@ -1535,8 +1550,12 @@ fn start_usage_notes(cx: &mut App) {
             match sent {
                 Ok(status) if status.is_success() => opened = true,
                 // The saved sign-in is no longer good: read it again next time.
-                Ok(status) if status == reqwest::StatusCode::UNAUTHORIZED => token = None,
-                Ok(_) | Err(_) => {}
+                Ok(status) if status == reqwest::StatusCode::UNAUTHORIZED => {
+                    token = None;
+                    telemetry::put_back(done);
+                }
+                // Not heard: the counts go with the next beat.
+                Ok(_) | Err(_) => telemetry::put_back(done),
             }
         }
     })
@@ -1638,12 +1657,14 @@ impl settings::Settings for CollabModeSetting {
 }
 
 impl CollabModeSetting {
-    pub fn is_multi_user(cx: &App) -> bool {
-        matches!(Self::get_global(cx).0, settings::CollabMode::Multi)
+    /// Always. There is one way to work: a person is alone until they start
+    /// or join a session, and the team panel shows itself when they do.
+    /// (The setting once chose between "Solo" and "I"; what is saved there
+    /// is no longer read, so nobody is left in a mode they can't get out of.)
+    pub fn is_multi_user(_cx: &App) -> bool {
+        true
     }
 }
-
-struct CollabModeToggled;
 
 /// Focuses the panel if it already exists in some dock; otherwise loads
 /// and adds it first, then focuses it. This — not a setting read once at
@@ -1699,6 +1720,7 @@ fn open_panel_at_form(workspace: &mut Workspace, form: SessionForm, window: &mut
     .detach_and_log_err(cx);
 }
 
+#[cfg(test)]
 const FIRST_RUN_SHOWN_KEY: &str = "i_mode_panel_shown_once";
 const DISK_ENCRYPTION_NOTICE_KEY: &str = "i_disk_encryption_notice_shown";
 
@@ -1707,49 +1729,24 @@ fn filevault_is_off(status: &str) -> bool {
     status.contains("FileVault is Off")
 }
 
-/// Adds the I-mode panel when a window opens, so its button is always in the
-/// dock: in solo mode too, where the panel offers to turn I-mode back on.
-/// The very first time (with I-mode on) it also opens, so a new user sees
-/// I-mode instead of a plain editor; after that the window keeps whatever the
-/// user left open.
-/// The Solo / I-mode switch (the title bar's button). Runs while the
-/// workspace is being updated, so anything that reaches back into it waits
-/// until that's done.
-fn switch_work_mode(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    let currently_multi_user = CollabModeSetting::is_multi_user(cx);
-    // The panel also leaves or rejoins the session; flipping only the
-    // setting would leave "Solo" still connected to the team.
-    if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
-        let panel = panel.downgrade();
-        window.defer(cx, move |window, cx| {
-            panel.update(cx, |panel, cx| panel.toggle_i_mode(window, cx)).ok();
-        });
-    } else {
-        let fs = workspace.app_state().fs.clone();
-        settings::update_settings_file(fs, cx, move |settings, _| {
-            settings.collab_mode = Some(if currently_multi_user {
-                settings::CollabMode::Single
-            } else {
-                settings::CollabMode::Multi
-            });
-        });
-    }
-    let message = if currently_multi_user {
-        "Solo: nothing is shared. Turn I on any time from the title bar."
-    } else {
-        "I is on. The team panel is open."
-    };
-    workspace.show_toast(
-        // Goes away by itself: it sits over the panel's mode button.
-        workspace::Toast::new(workspace::notifications::NotificationId::unique::<CollabModeToggled>(), message).autohide(),
-        cx,
-    );
-}
-
-/// Solo has no team panel, so a layout saved with it open doesn't bring it
-/// back at startup. Called once the window's panels are restored.
-pub fn hide_when_solo(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    if !CollabModeSetting::is_multi_user(cx) {
+/// Someone working alone sees their code and their own AI: the team panels
+/// are put away when a window opens, whatever layout was saved, and come
+/// out by themselves when a session starts or comes back (see
+/// `join_session_by_id`). Called once the window's panels are restored.
+pub fn hide_when_alone(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    // Only the panel's own state is read: the window is being changed here,
+    // and reaching back into it (as the folder's remembered session does)
+    // stops the app. A session that comes back a moment later opens the
+    // panel itself.
+    let session_under_way = workspace.panel::<BlueprintPanel>(cx).is_some_and(|panel| {
+        let panel = panel.read(cx);
+        panel.connection != ConnectionState::Disconnected
+            || panel.session_form.is_some()
+            || panel.joining.is_some()
+            || panel.session_task.is_some()
+            || panel.pending_invite.is_some()
+    });
+    if !session_under_way {
         put_panel_away::<BlueprintPanel>(workspace, window, cx);
         put_panel_away::<TeamActivityPanel>(workspace, window, cx);
     }
@@ -1838,17 +1835,8 @@ pub async fn add_at_startup(workspace: WeakEntity<Workspace>, mut cx: AsyncWindo
         if workspace.panel::<BlueprintPanel>(cx).is_some() {
             return;
         }
+        // Added, not opened: it shows itself when a session starts.
         workspace.add_panel(panel, window, cx);
-        let kvp = db::kvp::KeyValueStore::global(cx);
-        if CollabModeSetting::is_multi_user(cx)
-            && window_has_project(workspace, cx)
-            && kvp.read_kvp(FIRST_RUN_SHOWN_KEY).log_err().flatten().is_none()
-        {
-            workspace.open_panel::<BlueprintPanel>(window, cx);
-            db::write_and_log(cx, move || async move {
-                kvp.write_kvp(FIRST_RUN_SHOWN_KEY.to_string(), "true".to_string()).await
-            });
-        }
     })?;
     Ok(())
 }
@@ -1926,9 +1914,6 @@ pub fn init(cx: &mut App) {
         );
         workspace.register_action(|workspace, action: &zed_actions::JoinCollabSession, window, cx| {
             join_invited(workspace, action.session_id.clone(), action.here, window, cx);
-        });
-        workspace.register_action(|workspace, _: &ToggleCollabMode, window, cx| {
-            switch_work_mode(workspace, window, cx);
         });
         workspace.register_action(|workspace, _: &workspace::SyncFileToTeam, window, cx| {
             let Some(panel) = workspace.panel::<BlueprintPanel>(cx) else {
@@ -4788,19 +4773,11 @@ impl BlueprintPanel {
     fn watch_for_work_mode_question(&mut self, project: Entity<project::Project>, window: &mut Window, cx: &mut Context<Self>) {
         self.work_mode_project = Some(project.clone());
         // The folder is added to a window that's already open...
-        self._work_mode_watch = Some(cx.subscribe_in(&project, window, |panel, project, event: &project::Event, window, cx| {
-            if !matches!(event, project::Event::WorktreeAdded(_)) || panel.ask_how_to_work(window, cx) {
-                return;
-            }
-            // A first folder opened some other way, with I-mode already on:
-            // the home screen kept this panel closed, so open it now.
-            let is_first_folder = project.read(cx).visible_worktrees(cx).count() == 1;
-            if is_first_folder && CollabModeSetting::is_multi_user(cx) {
-                cx.spawn_in(window, async move |this, cx| {
-                    let workspace = this.read_with(cx, |panel, _| panel.workspace.clone())?;
-                    workspace.update_in(cx, |workspace, window, cx| workspace.open_panel::<BlueprintPanel>(window, cx))
-                })
-                .detach_and_log_err(cx);
+        self._work_mode_watch = Some(cx.subscribe_in(&project, window, |panel, _project, event: &project::Event, window, cx| {
+            // A folder opened any other way leaves the panel as it is: put
+            // away for someone alone, out when a session comes back.
+            if matches!(event, project::Event::WorktreeAdded(_)) {
+                panel.ask_how_to_work(window, cx);
             }
         }));
         // ...or the window opens with it, a moment before or after this panel.
@@ -4817,9 +4794,11 @@ impl BlueprintPanel {
         .detach_and_log_err(cx);
     }
 
-    /// Settles Solo or I-mode for a project opened from the home screen:
-    /// asks, unless the person already picked Solo there. Returns whether
-    /// the home screen had anything to say about this project.
+    /// What the home screen asked for with the project that just opened.
+    /// "Start a session" there opens this panel at the New session form.
+    /// Anything else opens the project as someone working alone expects it:
+    /// their code and their own AI, the team panel put away. Nothing is
+    /// asked. Returns whether the home screen had said anything about it.
     fn ask_how_to_work(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let has_project = self
             .work_mode_project
@@ -4831,32 +4810,10 @@ impl BlueprintPanel {
         let Some(how) = workspace::welcome::take_how_to_work_request(cx) else {
             return false;
         };
-        if matches!(how, workspace::welcome::HowToWork::Solo | workspace::welcome::HowToWork::Team) {
-            let with_team = how == workspace::welcome::HowToWork::Team;
-            cx.spawn_in(window, async move |this, cx| {
-                this.update_in(cx, |panel, window, cx| panel.set_work_mode(with_team, window, cx))
-            })
-            .detach_and_log_err(cx);
-            return true;
+        if how == workspace::welcome::HowToWork::Team {
+            cx.spawn_in(window, async move |this, cx| this.update_in(cx, |panel, window, cx| panel.open_for_a_session(window, cx)))
+                .detach_and_log_err(cx);
         }
-        let answer = window.prompt(
-            gpui::PromptLevel::Info,
-            "How do you want to work on this project?",
-            Some(
-                "Solo: just you and your AI, like a normal code editor. Nothing is shared.\n\n\
-                 I: you, your team and everyone's AI in one live session.",
-            ),
-            &[WORK_MODE_CHOICES[0], WORK_MODE_CHOICES[1]],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            // Closing the question changes nothing.
-            let Ok(choice) = answer.await else {
-                return anyhow::Ok(());
-            };
-            this.update_in(cx, |panel, window, cx| panel.set_work_mode(choice == 1, window, cx))
-        })
-        .detach_and_log_err(cx);
         true
     }
 
@@ -4887,22 +4844,14 @@ impl BlueprintPanel {
         });
     }
 
-    /// Solo: a normal editor, nothing shared, and no team panel. I-mode: a
-    /// live team session, so the panel opens ready to start or join one.
-    fn set_work_mode(&mut self, i_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if CollabModeSetting::is_multi_user(cx) != i_mode {
-            self.toggle_i_mode(window, cx);
-        }
-        if i_mode {
-            self.show_panel(window, cx);
-            // No form when a session is already on its way back: the
-            // folder's own session, a link, or a join under way.
-            if self.connection == ConnectionState::Disconnected && self.session_form.is_none() && !self.session_coming_back(cx) {
-                self.session_form = Some(SessionForm::Create);
-                self.session_form_offered = true;
-            }
-        } else {
-            self.hide_panel(window, cx);
+    /// Opens this panel ready to start or join a session.
+    fn open_for_a_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_panel(window, cx);
+        // No form when a session is already on its way back: the folder's
+        // own session, a link, or a join under way.
+        if self.connection == ConnectionState::Disconnected && self.session_form.is_none() && !self.session_coming_back(cx) {
+            self.session_form = Some(SessionForm::Create);
+            self.session_form_offered = true;
         }
         cx.notify();
     }
@@ -7317,6 +7266,7 @@ impl BlueprintPanel {
     /// Plan: an agent takes on a goal. The run is kept locally either way, and
     /// shared at any level but Off.
     fn start_agent_run(&mut self, agent: &str, goal: &str, cx: &mut Context<Self>) -> String {
+        telemetry::did("set_their_ai_on_a_task");
         let run_id = new_run_id();
         let goal = redact_secrets(&truncate_for_prompt(goal.trim(), 500));
         self.agent_runs.push_back(AgentRunRecord {
@@ -8493,6 +8443,8 @@ impl BlueprintPanel {
         if self.session_task.is_some() || self.connection == ConnectionState::Connecting {
             return;
         }
+        telemetry::did("started_a_session");
+        self.show_panel(window, cx);
         let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
             self.push_system_message("Sign in to start a session.".into(), cx);
             return;
@@ -8597,6 +8549,9 @@ impl BlueprintPanel {
         if self.session_task.is_some() || (here && self.connection != ConnectionState::Disconnected) {
             return;
         }
+        telemetry::did("joined_a_session");
+        // Alone, the team panel is put away; a session brings it out.
+        self.show_panel(window, cx);
         let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
             return;
         };
@@ -8798,6 +8753,7 @@ impl BlueprintPanel {
             self.push_system_message("Join a team session to send files.".into(), cx);
             return;
         }
+        telemetry::did("shared_the_project");
         if self.has_leader {
             let is_leader = matches!(&self.auth, AuthState::LoggedIn { user_id, .. } if self.leader_id.as_deref() == Some(user_id.as_str()));
             if !is_leader {
@@ -8923,6 +8879,7 @@ impl BlueprintPanel {
     /// they follow the team's work, talk to the team, and can hand their AI
     /// here a task (Ask, Plan, Agent or Cloud). The link goes to the clipboard.
     fn open_on_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        telemetry::did("opened_on_a_phone");
         let (AuthState::LoggedIn { token, .. }, Some(session_id)) =
             (self.auth.clone(), self.current_session_id.clone().map(|id| id.to_string()))
         else {
@@ -9311,8 +9268,15 @@ impl BlueprintPanel {
             );
         }
         if self.connection == ConnectionState::Connected && !wants_ai {
+            telemetry::did("wrote_to_the_team");
             return;
         }
+        telemetry::did(match self.chat_mode {
+            ChatMode::Ask => "asked_my_ai_a_question",
+            ChatMode::Plan => "asked_my_ai_for_a_plan",
+            ChatMode::Agent => "asked_my_ai_to_do_it",
+            ChatMode::Cloud => "sent_my_ai_to_the_cloud",
+        });
         if let Some(tip) = suggest_mode(&prompt, self.chat_mode) {
             self.push_system_message(tip.into(), cx);
         }
@@ -11914,6 +11878,7 @@ impl BlueprintPanel {
     /// Puts back what run `run` changed, or applies it again after an undo.
     /// A file that isn't as the run left it is somebody's newer work: it stays.
     fn undo_run_changes(&mut self, run: u64, cx: &mut Context<Self>) {
+        telemetry::did("undid_what_their_ai_changed");
         self.toggle_run_changes(run, cx).detach_and_log_err(cx);
     }
 
@@ -31543,24 +31508,6 @@ mod tests {
         })
     }
 
-    /// What the settings file on disk says about Solo or I-mode, if anything.
-    /// (The file has comments, so it's read as text.)
-    async fn saved_work_mode(fs: &Arc<fs::FakeFs>) -> Option<String> {
-        use fs::Fs as _;
-        let settings = fs.load(paths::settings_file()).await.ok()?;
-        let after_key = settings.split("\"collab_mode\"").nth(1)?;
-        let value = after_key.split('"').nth(1)?;
-        Some(value.to_string())
-    }
-
-    async fn open_folder(project: &Entity<project::Project>, path: &str, cx: &mut gpui::VisualTestContext) {
-        project
-            .update(cx, |project, cx| project.find_or_create_worktree(path, true, cx))
-            .await
-            .expect("the folder opens");
-        cx.run_until_parked();
-    }
-
     /// "Sign Out" in the title bar is an action the window carries out, and
     /// signing out looks at the window's project: it has to do that after
     /// the action, not in the middle of it, or the app goes down.
@@ -31815,102 +31762,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn a_window_opened_on_a_project_in_i_mode_shows_the_panel(cx: &mut gpui::TestAppContext) {
-        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
-        assert!(cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "I-mode is the default");
-        assert!(panel_is_open(&workspace, cx));
-        assert!(!cx.has_pending_prompt(), "a project opened directly never asks");
-    }
-
-    #[gpui::test]
-    async fn solo_picked_on_the_home_screen_opens_the_project_solo_without_asking(cx: &mut gpui::TestAppContext) {
-        let (workspace, project, fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
-        cx.update(|_, cx| workspace::welcome::open_next_project_solo(cx));
-        open_folder(&project, "/shopfront", cx).await;
-
-        assert!(!cx.has_pending_prompt(), "Solo was already chosen on the home screen");
-        assert_eq!(saved_work_mode(&fs).await.as_deref(), Some("single"), "saved, so it holds after a restart");
-        assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "and it applies straight away");
-        assert!(!panel_is_open(&workspace, cx), "Solo is a normal editor: the team panel is put away");
-        assert_eq!(cx.update(|_, cx| workspace::welcome::take_how_to_work_request(cx)), None, "the choice is used once");
-    }
-
-    #[gpui::test]
-    async fn a_recent_project_asks_and_i_mode_opens_the_panel(cx: &mut gpui::TestAppContext) {
-        let (workspace, project, fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
-        cx.update(|_, cx| workspace::welcome::ask_how_to_work_on_next_project(cx));
-        open_folder(&project, "/shopfront", cx).await;
-
-        assert!(cx.has_pending_prompt(), "asked Solo or I-mode");
-        assert!(!panel_is_open(&workspace, cx), "nothing changes until the person answers");
-        cx.simulate_prompt_answer(WORK_MODE_CHOICES[1]);
-        cx.run_until_parked();
-
-        assert!(panel_is_open(&workspace, cx));
-        assert_ne!(saved_work_mode(&fs).await.as_deref(), Some("single"), "I-mode stays on");
-        let ready_to_start = workspace.update(cx, |workspace, cx| {
-            let panel = workspace.panel::<BlueprintPanel>(cx).expect("panel");
-            matches!(panel.read(cx).session_form, Some(SessionForm::Create))
-        });
-        assert!(ready_to_start, "the panel opens ready to start a session");
-    }
-
-    #[gpui::test]
-    async fn a_recent_project_asks_and_solo_turns_i_mode_off(cx: &mut gpui::TestAppContext) {
-        let (workspace, project, fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
-        cx.update(|_, cx| workspace::welcome::ask_how_to_work_on_next_project(cx));
-        open_folder(&project, "/shopfront", cx).await;
-
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer(WORK_MODE_CHOICES[0]);
-        cx.run_until_parked();
-
-        assert_eq!(saved_work_mode(&fs).await.as_deref(), Some("single"));
-        assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)));
-        assert!(!panel_is_open(&workspace, cx), "Solo is a normal editor: the team panel is put away");
-    }
-
-    #[gpui::test]
-    async fn the_title_bar_switch_action_changes_the_mode_without_crashing(cx: &mut gpui::TestAppContext) {
-        // The title bar's Solo / I-mode button dispatches this action, which
-        // the workspace handles while it is being updated.
-        let (workspace, _project, fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
-        assert!(cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)));
-
-        // As when the title bar's button is pressed: inside a workspace update.
-        workspace.update_in(cx, |workspace, window, cx| switch_work_mode(workspace, window, cx));
-        cx.run_until_parked();
-        assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "Solo now");
-        assert_eq!(saved_work_mode(&fs).await.as_deref(), Some("single"));
-        assert!(!panel_is_open(&workspace, cx), "Solo has no team panel");
-        let team_activity_open = workspace.update(cx, |workspace, cx| {
-            let Some(activity) = workspace.panel::<TeamActivityPanel>(cx) else { return false };
-            workspace.all_docks().iter().any(|dock| {
-                let dock = dock.read(cx);
-                dock.is_open() && dock.active_panel().is_some_and(|active| active.panel_id() == activity.entity_id())
-            })
-        });
-        assert!(!team_activity_open, "nor Team activity");
-
-        // And nothing from the team reaches the Agent panel in Solo.
-        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
-        panel.update(cx, |panel, _| {
-            panel.decisions = vec![DecisionRecord { id: 1, text: "Returns within 30 days".into(), pinned_by: "u-alice".into() }];
-        });
-        let brief = panel.read_with(cx, |panel, _| panel.live_brief(AGENT_PANEL_AGENT, None, None, false));
-        assert!(
-            brief.as_deref().is_none_or(|brief| !brief.contains("Returns within 30 days")),
-            "a decision left over from a session isn't sent in Solo: {brief:?}"
-        );
-
-        // As when the title bar's button is pressed: inside a workspace update.
-        workspace.update_in(cx, |workspace, window, cx| switch_work_mode(workspace, window, cx));
-        cx.run_until_parked();
-        assert!(cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "I-mode again");
-        assert!(panel_is_open(&workspace, cx), "with the team panel");
-    }
-
-    #[gpui::test]
     async fn an_agent_panel_thread_isnt_told_about_its_own_work_as_another_ai(cx: &mut gpui::TestAppContext) {
         // In Solo, Bob's Agent panel thread read its own task back as "the
         // other AI (thread 1) is working on the same task".
@@ -32051,49 +31902,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn solo_keeps_the_file_tree_and_the_agent_panel_open(cx: &mut gpui::TestAppContext) {
-        // In the three-person test, switching Carol to Solo also closed her
-        // file tree: it shares the left dock with Team activity.
-        use workspace::dock::{DockPosition, test::TestPanel};
-        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
-        let (files, beside_chat) = workspace.update_in(cx, |workspace, window, cx| {
-            let files = cx.new(|cx| TestPanel::new(DockPosition::Left, 1, cx));
-            let beside_chat = cx.new(|cx| TestPanel::new(DockPosition::Right, 1, cx));
-            workspace.add_panel(files.clone(), window, cx);
-            workspace.add_panel(beside_chat.clone(), window, cx);
-            for dock in [workspace.left_dock().clone(), workspace.right_dock().clone()] {
-                dock.update(cx, |dock, cx| {
-                    let first_ix = dock.panel_index_for_type::<TestPanel>().expect("added");
-                    dock.activate_panel(first_ix, window, cx);
-                    dock.set_open(true, window, cx);
-                });
-            }
-            (files, beside_chat)
-        });
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.open_panel::<TeamActivityPanel>(window, cx);
-            workspace.open_panel::<BlueprintPanel>(window, cx);
-        });
-        cx.run_until_parked();
-        let visible = |workspace: &Entity<Workspace>, id: gpui::EntityId, cx: &mut gpui::VisualTestContext| {
-            workspace.update(cx, |workspace, cx| workspace.all_docks().iter().any(|dock| dock.read(cx).is_panel_visible(id)))
-        };
-        let activity = workspace.update(cx, |workspace, cx| workspace.panel::<TeamActivityPanel>(cx).expect("activity").entity_id());
-        let chat = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel").entity_id());
-        for (id, what) in [(files.entity_id(), "file tree"), (activity, "Team activity"), (beside_chat.entity_id(), "Agent panel"), (chat, "team chat")] {
-            assert!(visible(&workspace, id, cx), "{what} is open in I-mode");
-        }
-
-        workspace.update_in(cx, |workspace, window, cx| switch_work_mode(workspace, window, cx));
-        cx.run_until_parked();
-        assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "Solo now");
-        assert!(!visible(&workspace, activity, cx), "Team activity is put away");
-        assert!(!visible(&workspace, chat, cx), "and the team chat");
-        assert!(visible(&workspace, files.entity_id(), cx), "the file tree stays");
-        assert!(visible(&workspace, beside_chat.entity_id(), cx), "the Agent panel stays");
-    }
-
-    #[gpui::test]
     async fn a_shared_file_you_already_have_is_left_alone_quietly(cx: &mut gpui::TestAppContext) {
         // A teammate's first share now sends the committed version first. In
         // the three-person test that showed "Bob shared 0 new files · kept
@@ -32143,33 +31951,6 @@ mod tests {
             (panel.conflicts.len(), panel.files_in_state(FileSyncState::ToReview), panel.files_in_state(FileSyncState::NotSent))
         });
         assert_eq!(counts, (1, 1, 1));
-    }
-
-    #[gpui::test]
-    async fn the_switch_puts_the_team_panel_away_in_solo_and_brings_it_back(cx: &mut gpui::TestAppContext) {
-        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
-        assert!(panel_is_open(&workspace, cx), "I-mode starts with the panel open");
-        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
-
-        panel.update_in(cx, |panel, window, cx| panel.toggle_i_mode(window, cx));
-        cx.run_until_parked();
-        assert!(!cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "now Solo");
-        assert!(!panel_is_open(&workspace, cx), "Solo has no team panel");
-
-        panel.update_in(cx, |panel, window, cx| panel.toggle_i_mode(window, cx));
-        cx.run_until_parked();
-        assert!(cx.update(|_, cx| CollabModeSetting::is_multi_user(cx)), "I-mode again");
-        assert!(panel_is_open(&workspace, cx), "and the panel is back");
-    }
-
-    #[gpui::test]
-    async fn a_first_folder_opened_some_other_way_in_i_mode_opens_the_panel_without_asking(cx: &mut gpui::TestAppContext) {
-        let (workspace, project, fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
-        open_folder(&project, "/shopfront", cx).await;
-
-        assert!(!cx.has_pending_prompt(), "only the home screen asks");
-        assert!(panel_is_open(&workspace, cx));
-        assert_eq!(saved_work_mode(&fs).await, None, "the setting is left alone");
     }
 
     #[test]

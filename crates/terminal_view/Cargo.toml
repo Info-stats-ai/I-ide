@@ -39,6 +39,7 @@ serde_json.workspace = true
 settings.workspace = true
 shellexpand.workspace = true
 shlex.workspace = true
+telemetry.workspace = true
 terminal.workspace = true
 theme.workspace = true
 theme_settings.workspace = true

@@ -990,6 +990,7 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
+        telemetry::did("opened_a_terminal");
         let workspace = self.workspace.clone();
         // The panel was just opened and this is its first terminal: if the
         // person has clicked somewhere else by the time the shell is up,

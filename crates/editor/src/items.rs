@@ -978,6 +978,7 @@ impl Item for Editor {
         if options.autosave {
             self.report_editor_event(ReportEditorEvent::Saved { auto_saved: true }, None, cx);
         } else {
+            telemetry::did("saved_a_file");
             self.report_editor_event(ReportEditorEvent::Saved { auto_saved: false }, None, cx);
         }
 

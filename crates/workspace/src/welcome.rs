@@ -84,18 +84,6 @@ pub fn set_i_account(name: Option<SharedString>, cx: &mut App) {
     }
 }
 
-const WORK_WITH_TEAM_KEY: &str = "welcome_work_with_team";
-
-/// The mode saved in the settings (Solo or with the team), if one ever was.
-#[derive(Copy, Clone, settings::RegisterSetting)]
-struct SavedWorkMode(Option<settings::CollabMode>);
-
-impl settings::Settings for SavedWorkMode {
-    fn from_settings(content: &settings::SettingsContent) -> Self {
-        Self(content.collab_mode)
-    }
-}
-
 /// What the home screen said about the project that just opened, if it said
 /// anything recently. Reading it uses the request up.
 pub fn take_how_to_work_request(cx: &mut App) -> Option<HowToWork> {
@@ -168,8 +156,6 @@ pub struct WelcomePage {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     recent_workspaces: Option<Vec<RecentWorkspace>>,
-    /// Solo or Team, remembered from last time.
-    with_team: bool,
     _account_watch: gpui::Subscription,
 }
 
@@ -205,24 +191,12 @@ impl WelcomePage {
         })
         .detach();
 
-        // Starts on the mode the app is in, so opening a recent project
-        // never switches it by accident. Before a mode was ever saved, the
-        // last choice made here is used.
-        let with_team = match SavedWorkMode::get_global(cx).0 {
-            Some(mode) => matches!(mode, settings::CollabMode::Multi),
-            None => db::kvp::KeyValueStore::global(cx)
-                .read_kvp(WORK_WITH_TEAM_KEY)
-                .log_err()
-                .flatten()
-                .is_some_and(|value| value == "true"),
-        };
         let account_watch = cx.observe_global::<IAccount>(|_, cx| cx.notify());
 
         WelcomePage {
             workspace,
             focus_handle,
             recent_workspaces: None,
-            with_team,
             _account_watch: account_watch,
         }
     }
@@ -245,12 +219,8 @@ impl WelcomePage {
     ) {
         if let Some(recent_workspaces) = &self.recent_workspaces {
             if let Some(workspace) = recent_workspaces.get(action.index) {
-                // Opens the way the switch above says, without asking again.
-                if self.with_team {
-                    open_next_project_with_team(cx);
-                } else {
-                    open_next_project_solo(cx);
-                }
+                // Opens as it was left: nothing is asked.
+                open_next_project_solo(cx);
                 let is_local = matches!(workspace.location, SerializedWorkspaceLocation::Local);
 
                 if is_local {
@@ -272,15 +242,6 @@ impl WelcomePage {
                 }
             }
         }
-    }
-
-    fn set_with_team(&mut self, with_team: bool, cx: &mut Context<Self>) {
-        self.with_team = with_team;
-        let kvp = db::kvp::KeyValueStore::global(cx);
-        db::write_and_log(cx, move || async move {
-            kvp.write_kvp(WORK_WITH_TEAM_KEY.to_string(), with_team.to_string()).await
-        });
-        cx.notify();
     }
 
     /// Signed out: one way in. Everyone signs in once; working alone or with
@@ -305,27 +266,9 @@ impl WelcomePage {
             )
     }
 
-    /// Signed in: Solo or Team (remembered), and what to do next in each.
-    fn render_work_switch(&self, tab_index: usize, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let with_team = self.with_team;
-        let segment = |id: &'static str, icon: IconName, label: &'static str, selected: bool, index: usize| {
-            h_flex()
-                .id(id)
-                .flex_1()
-                .h(rems(2.))
-                .gap_1p5()
-                .justify_center()
-                .rounded_md()
-                .border_1()
-                .cursor_pointer()
-                .tab_index(index as isize)
-                .tab_stop(true)
-                .when(selected, |this| this.bg(palette.accent.opacity(0.12)).border_color(palette.accent.opacity(0.5)))
-                .when(!selected, |this| this.border_color(gpui::transparent_black()).hover(move |style| style.bg(palette.card)))
-                .focus_visible(move |style| style.border_color(palette.accent))
-                .child(Icon::new(icon).size(IconSize::Small).color(if selected { Color::Accent } else { Color::Muted }))
-                .child(Label::new(label).color(if selected { Color::Accent } else { Color::Muted }))
-        };
+    /// Signed in: open a project, or start or join a session. No mode to
+    /// pick: a person is alone until they start or join one.
+    fn render_work_switch(&self, tab_index: usize, palette: Palette, _cx: &Context<Self>) -> impl IntoElement {
         let open_focus = self.focus_handle.clone();
         let start_focus = self.focus_handle.clone();
         let join_focus = self.focus_handle.clone();
@@ -334,65 +277,44 @@ impl WelcomePage {
             .max_w(rems(26.))
             .gap_3()
             .child(
-                h_flex()
-                    .w_full()
-                    .p_1()
-                    .gap_1()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(palette.line)
-                    .bg(palette.card)
-                    .child(segment("welcome-mode-solo", IconName::Person, "Solo", !with_team, tab_index).on_click(cx.listener(
-                        |page, _, _window, cx| page.set_with_team(false, cx),
-                    )))
-                    .child(segment("welcome-mode-team", IconName::UserGroup, "Team", with_team, tab_index + 1).on_click(cx.listener(
-                        |page, _, _window, cx| page.set_with_team(true, cx),
-                    ))),
+                call_to_action("welcome-solo-open", "Open a project", tab_index, palette.text, palette.page, palette.text, palette.accent)
+                    .on_click(move |_, window, cx| {
+                        open_next_project_solo(cx);
+                        open_focus.dispatch_action(&Open::DEFAULT, window, cx);
+                    }),
             )
-            .when(!with_team, |this| {
-                this.child(
-                    call_to_action("welcome-solo-open", "Open a project", tab_index + 2, palette.text, palette.page, palette.text, palette.accent)
-                        .on_click(move |_, window, cx| {
-                            open_next_project_solo(cx);
-                            open_focus.dispatch_action(&Open::DEFAULT, window, cx);
-                        }),
-                )
-            })
-            .when(with_team, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .gap_2()
-                        .child(
-                            div().flex_1().child(
-                                call_to_action("welcome-start-session", "Start a session", tab_index + 2, palette.text, palette.page, palette.text, palette.accent)
-                                    .on_click(move |_, window, cx| {
-                                        start_focus.dispatch_action(&zed_actions::i_mode::NewSession, window, cx);
-                                    }),
-                            ),
-                        )
-                        .child(
-                            div().flex_1().child(
-                                call_to_action("welcome-join-session", "Join with a link", tab_index + 3, palette.page, palette.text, palette.line, palette.accent)
-                                    .on_click(move |_, window, cx| {
-                                        join_focus.dispatch_action(&zed_actions::i_mode::JoinSession, window, cx);
-                                    }),
-                            ),
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div().flex_1().child(
+                            call_to_action("welcome-start-session", "Start a session", tab_index + 1, palette.page, palette.text, palette.line, palette.accent)
+                                .on_click(move |_, window, cx| {
+                                    start_focus.dispatch_action(&zed_actions::i_mode::NewSession, window, cx);
+                                }),
                         ),
-                )
-            })
+                    )
+                    .child(
+                        div().flex_1().child(
+                            call_to_action("welcome-join-session", "Join with a link", tab_index + 2, palette.page, palette.text, palette.line, palette.accent)
+                                .on_click(move |_, window, cx| {
+                                    join_focus.dispatch_action(&zed_actions::i_mode::JoinSession, window, cx);
+                                }),
+                        ),
+                    ),
+            )
     }
 
-    /// Recent projects, one click each. They open Solo or with the team,
-    /// as the switch above says.
+    /// Recent projects, one click each.
     fn render_recent_projects(&self, recent_projects: Vec<impl IntoElement>) -> impl IntoElement {
         v_flex()
             .w_full()
             .items_center()
             .gap_3()
             .child(
-                Label::new(if self.with_team { "Recent · opens with your team" } else { "Recent · opens Solo" })
+                Label::new("Recent")
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
