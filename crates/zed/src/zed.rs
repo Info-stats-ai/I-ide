@@ -931,6 +931,13 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
                 workspace.close_all_docks(window, cx);
             } else {
                 TerminalPanel::keep_out_of_code(workspace, window, cx);
+                // A project opened here for the first time shows the
+                // person's own AI beside the files. A saved layout is theirs,
+                // with the AI open or put away.
+                let saved = workspace.all_docks().iter().any(|dock| dock.read(cx).had_saved_layout());
+                if !saved && workspace.panel::<agent_ui::AgentPanel>(cx).is_some() {
+                    workspace.open_panel::<agent_ui::AgentPanel>(window, cx);
+                }
             }
             blueprint_panel::hide_when_alone(workspace, window, cx);
         })?;

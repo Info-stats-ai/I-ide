@@ -359,6 +359,9 @@ pub struct Dock {
     focus_handle: FocusHandle,
     focus_follows_mouse: FocusFollowsMouse,
     restoration: DockRestoreState,
+    /// Whether a saved layout was put back here. A window opened on a
+    /// project for the first time has none.
+    had_saved_layout: bool,
     zoom_layer_open: bool,
     modal_layer: Entity<ModalLayer>,
     _subscriptions: [Subscription; 2],
@@ -530,6 +533,7 @@ impl Dock {
                 focus_follows_mouse: WorkspaceSettings::get_global(cx).focus_follows_mouse,
                 _subscriptions: [focus_subscription, zoom_subscription],
                 restoration: DockRestoreState::Restoring { pending: None },
+                had_saved_layout: false,
                 zoom_layer_open: false,
                 modal_layer,
             }
@@ -907,6 +911,7 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.had_saved_layout = true;
         match &mut self.restoration {
             DockRestoreState::Restoring { pending } => {
                 *pending = Some(serialized);
@@ -966,6 +971,11 @@ impl Dock {
 
     pub(crate) fn finish_restoration(&mut self) {
         self.restoration = DockRestoreState::Finished;
+    }
+
+    /// Whether this dock's layout came from a save rather than starting new.
+    pub fn had_saved_layout(&self) -> bool {
+        self.had_saved_layout
     }
 
     pub fn remove_panel<T: Panel>(

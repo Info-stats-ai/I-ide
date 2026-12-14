@@ -977,6 +977,12 @@ fn path_is_private(path: &str, private_paths: &[String]) -> bool {
 /// How long a join keeps waiting for the owner before giving up.
 const JOIN_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// Said while a join waits for the owner; taken away once it is answered.
+const WAITING_FOR_APPROVAL: &str = "Asked the session owner to let you in. You'll join as soon as they approve.";
+
+/// How a join that didn't work begins; such lines go once a join works.
+const COULD_NOT_JOIN: &str = "Couldn't join: ";
+
 /// What sync means for someone's code, shown before they create or join.
 const SYNC_DATA_NOTICE: &str = "Chat and synced files are kept on I-IDE's server. Shared AI features send text to the AI provider.";
 
@@ -3194,6 +3200,8 @@ enum ApprovalAsk {
     Command(SharedString),
     /// Opening a site that isn't on this machine in the page check.
     Site(SharedString),
+    /// A web search: the search engine's site, and the words it sends.
+    Search { site: SharedString, query: SharedString },
     /// Changing a file in a teammate's open task: path, whose task.
     TeammateFile(SharedString, SharedString),
 }
@@ -3393,6 +3401,10 @@ impl ChatMode {
                  - Use edit_file for targeted changes to existing files.\n\
                  - Use list_files and read_file to explore before editing.\n\
                  - Use run_command for build, test, install, or shell operations.\n\
+                 - The web (web_search, browse) is only for what neither the project nor what you \
+                   already know can answer, such as a library's current API or an error you don't \
+                   recognise. Never search the web to make an ordinary change to this project's own \
+                   code: read the code and make the change.\n\
                  - Work in as few steps as you can: every step is a round trip your user waits \
                    for. Call several tools in one step whenever one doesn't need another's result: \
                    read all the files you need at once, write all the files of a change at once, \
@@ -4942,6 +4954,21 @@ impl BlueprintPanel {
                 index -= 1;
             }
         }
+        // The same file again in one Sync: its line there takes the newer
+        // copy, so each file is listed once, its counts from before the
+        // first copy to the last.
+        if let ConversationEntry::FileSync { sender, origin, path, applied: true, content, .. } = &entry
+            && let Some(at) = same_sync_line(&self.conversation[..index], sender, origin, path)
+        {
+            if let Some(ConversationEntry::FileSync { content: kept, previous, added, removed, .. }) = self.conversation.get_mut(at) {
+                let (now_added, now_removed) = line_change_counts(previous.as_deref().unwrap_or_default(), content);
+                *kept = content.clone();
+                *added = now_added;
+                *removed = now_removed;
+            }
+            self.conversation_list.splice(at..at + 1, 1);
+            return;
+        }
         // An older card about the same file loses its buttons once this
         // one lands, so it is measured again.
         let older = match &entry {
@@ -5327,6 +5354,8 @@ impl BlueprintPanel {
         self.parked_chats.clear();
         self.chat_unread.clear();
         self.new_chats.clear();
+        // A suggested next message belongs to a chat that is gone now.
+        self.next_messages.clear();
     }
 
     fn chat_title(&self, id: &str) -> SharedString {
@@ -7850,7 +7879,25 @@ impl BlueprintPanel {
         self.pending_invite = None;
         self.joining = None;
         if self.session_task.take().is_some() {
+            self.remove_notice(WAITING_FOR_APPROVAL, cx);
             self.push_system_message("Stopped joining.".into(), cx);
+        }
+        cx.notify();
+    }
+
+    /// Takes a notice out of the chat once what it said is over.
+    fn remove_notice(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.remove_notices_where(|said| said == text, cx);
+    }
+
+    fn remove_notices_where(&mut self, over: impl Fn(&str) -> bool, cx: &mut Context<Self>) {
+        while let Some(index) = self
+            .conversation
+            .iter()
+            .rposition(|entry| matches!(entry, ConversationEntry::Notice { text: said, .. } if over(said.as_ref())))
+        {
+            self.conversation.remove(index);
+            self.conversation_list.splice(index..index + 1, 0);
         }
         cx.notify();
     }
@@ -8135,7 +8182,10 @@ impl BlueprintPanel {
         self.conversation.clear();
         self.conversation_list.reset(0);
         self.forget_chats();
+        self.last_joined_session = None;
         self.push_notice(NoticeTone::Info, session_ended_note(&who).into(), cx);
+        // The box stops offering what the ended chat suggested.
+        self.refresh_composer_hint_soon(cx);
     }
 
     /// The person opened this session in another window: stop here without
@@ -8177,6 +8227,9 @@ impl BlueprintPanel {
         // dropped connection keeps them so the rejoin can put them back.
         self.newest_chat_id = None;
         self.local_only_entries.clear();
+        // Coming back after leaving is a fresh start: it opens on Team, as
+        // the first join did. Only a dropped connection keeps the mode.
+        self.last_joined_session = None;
         self.push_system_message("Disconnected.".into(), cx);
     }
 
@@ -8529,7 +8582,7 @@ impl BlueprintPanel {
                     panel.session_task = None;
                     match checked {
                         Ok(invite) => panel.join_checked(invite, window, cx),
-                        Err(error) => panel.push_system_message(format!("Couldn't join: {error}").into(), cx),
+                        Err(error) => panel.push_system_message(format!("{COULD_NOT_JOIN}{error}").into(), cx),
                     }
                 })
                 .log_err();
@@ -8552,7 +8605,6 @@ impl BlueprintPanel {
         if self.session_task.is_some() || (here && self.connection != ConnectionState::Disconnected) {
             return;
         }
-        telemetry::did("joined_a_session");
         // Alone, the team panel is put away; a session brings it out.
         self.show_panel(window, cx);
         let AuthState::LoggedIn { token, .. } = self.auth.clone() else {
@@ -8568,7 +8620,7 @@ impl BlueprintPanel {
                         this.update_in(cx, |panel, _window, cx| {
                             panel.session_task = None;
                             panel.joining = None;
-                            panel.push_system_message(format!("Couldn't join: {error}").into(), cx);
+                            panel.push_system_message(format!("{COULD_NOT_JOIN}{error}").into(), cx);
                         })
                         .log_err();
                         return;
@@ -8621,10 +8673,7 @@ impl BlueprintPanel {
                         if !told_waiting {
                             told_waiting = true;
                             this.update(cx, |panel, cx| {
-                                panel.push_system_message(
-                                    "Asked the session owner to let you in. You'll join as soon as they approve.".into(),
-                                    cx,
-                                );
+                                panel.push_system_message(WAITING_FOR_APPROVAL.into(), cx);
                             })
                             .log_err();
                         }
@@ -8634,6 +8683,10 @@ impl BlueprintPanel {
                     Err(error) => break Err(error),
                 }
             };
+            // Answered either way: the waiting line has said its piece.
+            if told_waiting {
+                this.update(cx, |panel, cx| panel.remove_notice(WAITING_FOR_APPROVAL, cx)).log_err();
+            }
             match result {
                 Ok(name) => {
                     // The session's own folder, unless this window is where
@@ -8701,6 +8754,11 @@ impl BlueprintPanel {
                     this.update_in(cx, |panel, window, cx| {
                         panel.session_task = None;
                         panel.joining = None;
+                        // Counted once it worked: a declined or mistyped try
+                        // isn't a join.
+                        telemetry::did("joined_a_session");
+                        // In now: earlier tries that didn't work are over.
+                        panel.remove_notices_where(|text| text.starts_with(COULD_NOT_JOIN), cx);
                         // This window's folder is the session's: whatever
                         // session was here gives way to it.
                         if panel.connection != ConnectionState::Disconnected {
@@ -8729,7 +8787,7 @@ impl BlueprintPanel {
                     this.update_in(cx, |panel, _window, cx| {
                         panel.session_task = None;
                         panel.joining = None;
-                        panel.push_system_message(format!("Couldn't join: {error}").into(), cx);
+                        panel.push_system_message(format!("{COULD_NOT_JOIN}{error}").into(), cx);
                     })
                     .log_err();
                 }
@@ -9800,6 +9858,7 @@ impl BlueprintPanel {
                 ApprovalAsk::Command(command) => format!("Run: {command}"),
                 ApprovalAsk::Site(site) if site.as_ref() == BROWSE_SITE => "Browse the web".to_string(),
                 ApprovalAsk::Site(site) => format!("Open {site}"),
+                ApprovalAsk::Search { query, .. } => format!("Search the web for: {query}"),
                 ApprovalAsk::TeammateFile(path, owner) => format!("Change {path}, which {owner} is working on"),
             };
             let what = redact_secrets(&truncate_for_prompt(&what, 600));
@@ -10941,9 +11000,15 @@ impl BlueprintPanel {
                                 Some(site) => {
                                     let waiting = if searching { "Needs your OK to search the web" } else { "Needs your OK to open a site" };
                                     this.update(cx, |panel, cx| panel.set_live_status(live_id, waiting, cx))?;
-                                    let approval = this.update(cx, |panel, cx| {
-                                        panel.request_command_approval(ApprovalAsk::Site(site.into()), cx)
-                                    })?;
+                                    // A search says what it would look for, so the
+                                    // person can tell whether it's needed.
+                                    let ask = if searching {
+                                        let query = input["query"].as_str().unwrap_or_default().trim().to_string();
+                                        ApprovalAsk::Search { site: site.into(), query: truncate_for_prompt(&query, 200).into() }
+                                    } else {
+                                        ApprovalAsk::Site(site.into())
+                                    };
+                                    let approval = this.update(cx, |panel, cx| panel.request_command_approval(ask, cx))?;
                                     let allowed = approval.await.unwrap_or(false);
                                     if allowed {
                                         let now = if searching { "Searching the web…" } else { "Opening the page…" };
@@ -14336,7 +14401,9 @@ impl BlueprintPanel {
             });
         }
 
-        if symbol.is_empty() {
+        // A file's problems need no symbol; the other tools here do.
+        let diagnostics = name == "get_diagnostics";
+        if symbol.is_empty() && !diagnostics {
             return failure("Give the symbol's name.".into());
         }
         let new_name = input["new_name"].as_str().unwrap_or_default().trim().to_string();
@@ -14351,11 +14418,16 @@ impl BlueprintPanel {
                 // Keeps the language server attached to this file while asked.
                 let _attached = project.update(cx, |project, cx| project.register_buffer_with_language_servers(&buffer, cx));
                 let content = buffer.read_with(cx, |buffer, _| buffer.text());
-                let Some(point) = symbol_position(&content, &symbol, line) else {
-                    return Ok(AgentToolResult::failure(
-                        format!("`{symbol}` isn't in {path}."),
-                        format!("`{symbol}` not in {path}"),
-                    ));
+                let point = if diagnostics {
+                    text::Point::zero()
+                } else {
+                    let Some(point) = symbol_position(&content, &symbol, line) else {
+                        return Ok(AgentToolResult::failure(
+                            format!("`{symbol}` isn't in {path}."),
+                            format!("`{symbol}` not in {path}"),
+                        ));
+                    };
+                    point
                 };
                 // A language server that's just starting answers nothing at
                 // first: ask again a few times before falling back.
@@ -14522,10 +14594,10 @@ impl BlueprintPanel {
                                 .collect::<Vec<_>>()
                         });
                         Ok(if lines.is_empty() {
-                            AgentToolResult::success(format!("No errors or warnings in {path}."), format!("{path}: no problems"))
+                            AgentToolResult::success(format!("No errors or warnings in {path}."), format!("No problems in {path}"))
                         } else {
                             let count = lines.len();
-                            AgentToolResult::success(format!("Problems in {path}:\n{}", lines.join("\n")), format!("{path}: {count} problems"))
+                            AgentToolResult::success(format!("Problems in {path}:\n{}", lines.join("\n")), format!("{count} problems in {path}"))
                         })
                     }
                 }
@@ -17885,7 +17957,13 @@ impl BlueprintPanel {
                     self.catch_up_on_team_files(files, truncated, cx);
                 }
                 ServerNotice::CatchUpManifest { up_to_date, files } => {
-                    if !up_to_date {
+                    if up_to_date {
+                        // Nothing to fetch, after a rejoin too: the team's
+                        // files this machine already has are marked again, in
+                        // sync or not sent, as they were before leaving.
+                        let known: Vec<String> = self.team_versions.keys().cloned().collect();
+                        self.mark_saved_files(known, cx);
+                    } else {
                         self.ask_for_differing_files(files, cx);
                     }
                 }
@@ -19312,12 +19390,16 @@ impl BlueprintPanel {
             }
             ConversationEntry::CommandApproval {
                 id: approval_id,
-                ask: ApprovalAsk::Site(site),
+                ask: ask @ (ApprovalAsk::Site(_) | ApprovalAsk::Search { .. }),
                 decision,
             } => {
                 let approval_id = *approval_id;
                 let colors = cx.theme().colors();
-                let site = site.clone();
+                let (site, query) = match ask {
+                    ApprovalAsk::Search { site, query } => (site.clone(), Some(query.clone()).filter(|query| !query.is_empty())),
+                    ApprovalAsk::Site(site) => (site.clone(), None),
+                    _ => return div().into_any_element(),
+                };
                 // A search sends words and reads results; a page check opens
                 // a browser; browsing opens a window for the whole task.
                 let searching = site.as_ref() == SEARCH_HOST;
@@ -19346,6 +19428,10 @@ impl BlueprintPanel {
                                 .size(LabelSize::Small),
                             ),
                     )
+                    // What it would search for, in its own words.
+                    .when_some(query, |this, query| {
+                        this.child(Label::new(format!("“{query}”")).size(LabelSize::Small))
+                    })
                     .child(
                         Label::new(if browsing {
                             "It opens a browser window of its own, with none of your logins. You can watch; it may click and type there.".to_string()
@@ -25484,7 +25570,9 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
         ),
         LanguageModelRequestTool::function(
             "web_search".into(),
-            "Searches the web and returns the top results: title, address and a line of text for each. Use it to find \
+            "Searches the web and returns the top results: title, address and a line of text for each. Only for what \
+             the project and what you already know can't answer; never for an ordinary change to the project's own \
+             code. Your user may have to say yes first, so an unneeded search keeps them waiting. Use it to find \
              pages when you don't already know the address; then read a result with browse. The query goes to a \
              public search engine: never put secrets, private code or anything about this person in it."
                 .into(),
@@ -26629,6 +26717,23 @@ fn merge_versions(base: Option<&str>, mine: &str, theirs: &str) -> Option<String
     }
     copy_base(&mut merged, at, base_lines.len());
     Some(merged)
+}
+
+/// Where `path` already has a line in the Sync that ends the chat: the run
+/// of files one person (or their AI) sent together and that landed here.
+fn same_sync_line(entries: &[ConversationEntry], sender: &str, origin: &Option<String>, path: &str) -> Option<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, entry)| {
+            matches!(
+                entry,
+                ConversationEntry::FileSync { sender: other_sender, origin: other_origin, applied: true, .. }
+                    if other_sender == sender && other_origin == origin
+            )
+        })
+        .find_map(|(at, entry)| matches!(entry, ConversationEntry::FileSync { path: other, .. } if other == path).then_some(at))
 }
 
 /// Lines added and removed going from `old` to `new`.
@@ -31277,6 +31382,40 @@ mod tests {
             card("shop/payments.py", false, true),
         ];
         assert_eq!(indices_waiting_for_review(&conversation), vec![0, 4]);
+    }
+
+    #[test]
+    fn a_file_sent_twice_in_one_sync_is_listed_once() {
+        let line = |sender: &str, path: &str, applied: bool| ConversationEntry::FileSync {
+            sender: sender.to_string(),
+            origin: Some(ORIGIN_AGENT.to_string()),
+            path: path.to_string(),
+            added: 1,
+            removed: 0,
+            created: false,
+            applied,
+            review: false,
+            previous: Some("before\n".into()),
+            content: "after\n".into(),
+        };
+        let origin = Some(ORIGIN_AGENT.to_string());
+        let chat = vec![
+            line("u-bob", "tasks/store.py", true),
+            ConversationEntry::Notice { tone: NoticeTone::Info, text: "hello".into() },
+            line("u-bob", "tasks/cli.py", true),
+            line("u-bob", "tasks/store.py", true),
+            line("u-bob", "tests/test_store.py", true),
+        ];
+        // In the Sync that ends the chat: found, wherever in it.
+        assert_eq!(same_sync_line(&chat, "u-bob", &origin, "tasks/cli.py"), Some(2));
+        assert_eq!(same_sync_line(&chat, "u-bob", &origin, "tasks/store.py"), Some(3));
+        // Only in an earlier Sync, or from someone else: a line of its own.
+        assert_eq!(same_sync_line(&chat[..3], "u-bob", &origin, "tasks/store.py"), None);
+        assert_eq!(same_sync_line(&chat, "u-alice", &origin, "tasks/cli.py"), None);
+        assert_eq!(same_sync_line(&chat, "u-bob", &None, "tasks/cli.py"), None);
+        // A copy that was kept back starts a card of its own.
+        let kept = vec![line("u-bob", "tasks/cli.py", false), line("u-bob", "tasks/store.py", true)];
+        assert_eq!(same_sync_line(&kept, "u-bob", &origin, "tasks/cli.py"), None);
     }
 
     #[test]
