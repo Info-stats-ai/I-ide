@@ -982,6 +982,10 @@ const WAITING_FOR_APPROVAL: &str = "Asked the session owner to let you in. You'l
 
 /// How a join that didn't work begins; such lines go once a join works.
 const COULD_NOT_JOIN: &str = "Couldn't join: ";
+/// The server's answer to a join the session owner turned away.
+const OWNER_DECLINED: &str = "the session owner declined this request";
+const DECLINED_STILL_WAITING: &str =
+    "The session owner declined your request. If they let you in after all, you'll join right away.";
 
 /// What sync means for someone's code, shown before they create or join.
 const SYNC_DATA_NOTICE: &str = "Chat and synced files are kept on I-IDE's server. Shared AI features send text to the AI provider.";
@@ -2661,6 +2665,8 @@ enum ServerNotice {
         #[serde(default)]
         join_requests: Vec<JoinRequest>,
         #[serde(default)]
+        declined_requests: Vec<JoinRequest>,
+        #[serde(default)]
         has_more_history: bool,
         #[serde(default)]
         digest: String,
@@ -2799,6 +2805,9 @@ enum ServerNotice {
     JoinRequests {
         #[serde(default)]
         requests: Vec<JoinRequest>,
+        // Who the owner turned away: they can still be let in.
+        #[serde(default)]
+        declined: Vec<JoinRequest>,
     },
     // The owner turned the listening team agent on or off.
     AgentListens {
@@ -3593,6 +3602,8 @@ pub struct BlueprintPanel {
     new_chats: HashSet<String>,
     chat_menu_handle: PopoverMenuHandle<ContextMenu>,
     join_requests: Vec<JoinRequest>,
+    // Who the owner turned away, each with a way to let them in after all.
+    declined_requests: Vec<JoinRequest>,
     // The localhost port this user is sharing as a live preview, if any.
     sharing_preview: Option<u16>,
     // While sharing: project file changes tell viewers' pages to reload.
@@ -4144,6 +4155,9 @@ pub struct BlueprintPanel {
     pending_invite: Option<(String, bool)>,
     // The invite being joined right now, so the same link twice is one join.
     joining: Option<String>,
+    // That join is only waiting for the owner's answer (or for them to
+    // change their mind): anything else this person starts comes first.
+    join_waits_on_owner: bool,
     // This panel's window, so another window can bring it forward.
     window_handle: gpui::AnyWindowHandle,
     last_sent_claims: Vec<(String, file_claims::LocalAgent, Vec<String>)>,
@@ -4438,6 +4452,7 @@ impl BlueprintPanel {
                 new_chats: HashSet::default(),
                 chat_menu_handle: PopoverMenuHandle::default(),
                 join_requests: Vec::new(),
+                declined_requests: Vec::new(),
                 sharing_preview: None,
                 _preview_watch: None,
                 preview_changed_task: None,
@@ -4706,6 +4721,7 @@ impl BlueprintPanel {
                 unsynced_agent_paths: Vec::new(),
                 pending_invite: None,
                 joining: None,
+                join_waits_on_owner: false,
                 window_handle: window.window_handle(),
                 last_sent_claims: Vec::new(),
                 team_claims: Vec::new(),
@@ -7863,6 +7879,8 @@ impl BlueprintPanel {
         // Another link while one is being joined: the newest wins.
         if self.session_task.take().is_some() {
             self.joining = None;
+            self.join_waits_on_owner = false;
+            self.forget_join_notices(cx);
         }
         if here && self.connection != ConnectionState::Disconnected {
             // This window was opened for the invite: it takes it.
@@ -7878,11 +7896,28 @@ impl BlueprintPanel {
     fn cancel_join(&mut self, cx: &mut Context<Self>) {
         self.pending_invite = None;
         self.joining = None;
+        self.join_waits_on_owner = false;
         if self.session_task.take().is_some() {
-            self.remove_notice(WAITING_FOR_APPROVAL, cx);
+            self.forget_join_notices(cx);
             self.push_system_message("Stopped joining.".into(), cx);
         }
         cx.notify();
+    }
+
+    /// A join that is only waiting on the owner gives way, without a word,
+    /// to the session this person starts or joins instead.
+    fn give_up_waiting_join(&mut self, cx: &mut Context<Self>) {
+        if self.join_waits_on_owner {
+            self.join_waits_on_owner = false;
+            self.session_task = None;
+            self.joining = None;
+            self.forget_join_notices(cx);
+        }
+    }
+
+    /// The lines about waiting for the owner, once that wait is over.
+    fn forget_join_notices(&mut self, cx: &mut Context<Self>) {
+        self.remove_notices_where(|text| text == WAITING_FOR_APPROVAL || text == DECLINED_STILL_WAITING, cx);
     }
 
     /// Takes a notice out of the chat once what it said is over.
@@ -8293,6 +8328,7 @@ impl BlueprintPanel {
         self.invite_token = None;
         self.join_code = None;
         self.join_requests.clear();
+        self.declined_requests.clear();
         self.team_previews.clear();
         self.pending_plan = None;
         self.peer_count = 0;
@@ -8496,6 +8532,7 @@ impl BlueprintPanel {
     }
 
     fn create_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.give_up_waiting_join(cx);
         if self.session_task.is_some() || self.connection == ConnectionState::Connecting {
             return;
         }
@@ -8533,6 +8570,11 @@ impl BlueprintPanel {
                         // own UI reflects their choice without waiting on
                         // the Snapshot that confirms it right after.
                         panel.has_leader = has_leader;
+                        // Made: the next new session starts from empty
+                        // boxes, not this one's name. (Kept on a failure,
+                        // so a retry needs no retyping.)
+                        panel.session_name_editor.update(cx, |editor, cx| editor.clear(window, cx));
+                        panel.session_goal_editor.update(cx, |editor, cx| editor.clear(window, cx));
                         panel.open_websocket(session_id, token, window, cx);
                     })
                     .log_err();
@@ -8553,6 +8595,7 @@ impl BlueprintPanel {
     }
 
     fn join_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.give_up_waiting_join(cx);
         if self.session_task.is_some() || self.connection == ConnectionState::Connecting {
             return;
         }
@@ -8594,6 +8637,7 @@ impl BlueprintPanel {
 
     /// Leaves the session this window is in, if any, and joins the other.
     fn join_checked(&mut self, invite: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.give_up_waiting_join(cx);
         self.leave_for_another_session(cx);
         // Typed in a window with a project: that project is where it joins.
         // A window with nothing open gets the session's own folder.
@@ -8661,10 +8705,14 @@ impl BlueprintPanel {
                 return;
             }
             let mut told_waiting = false;
+            let mut told_declined = false;
             let started = std::time::Instant::now();
             let result = loop {
-                match join_session_request(cx, token.clone(), &session_id, invite_token).await {
-                    Ok((true, _)) if started.elapsed() > JOIN_APPROVAL_WAIT => {
+                let answer = join_session_request(cx, token.clone(), &session_id, invite_token).await;
+                let waited_long = started.elapsed() > JOIN_APPROVAL_WAIT;
+                match answer {
+                    Ok((false, name)) => break Ok(name),
+                    Ok((true, _)) if waited_long => {
                         break Err(anyhow::anyhow!(
                             "the session owner hasn't approved you yet. Open the invite link again to keep waiting"
                         ));
@@ -8673,20 +8721,37 @@ impl BlueprintPanel {
                         if !told_waiting {
                             told_waiting = true;
                             this.update(cx, |panel, cx| {
+                                panel.join_waits_on_owner = true;
                                 panel.push_system_message(WAITING_FOR_APPROVAL.into(), cx);
                             })
                             .log_err();
                         }
-                        cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
                     }
-                    Ok((false, name)) => break Ok(name),
+                    // Turned away, but the owner can still let this person
+                    // in: the answer is checked a while longer.
+                    Err(error) if !waited_long && error.to_string() == OWNER_DECLINED => {
+                        if !told_declined {
+                            told_declined = true;
+                            this.update(cx, |panel, cx| {
+                                panel.join_waits_on_owner = true;
+                                panel.remove_notice(WAITING_FOR_APPROVAL, cx);
+                                panel.push_system_message(DECLINED_STILL_WAITING.into(), cx);
+                            })
+                            .log_err();
+                        }
+                    }
                     Err(error) => break Err(error),
                 }
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
             };
-            // Answered either way: the waiting line has said its piece.
-            if told_waiting {
-                this.update(cx, |panel, cx| panel.remove_notice(WAITING_FOR_APPROVAL, cx)).log_err();
-            }
+            // Answered either way: the waiting lines have said their piece.
+            this.update(cx, |panel, cx| {
+                panel.join_waits_on_owner = false;
+                if told_waiting || told_declined {
+                    panel.forget_join_notices(cx);
+                }
+            })
+            .log_err();
             match result {
                 Ok(name) => {
                     // The session's own folder, unless this window is where
@@ -17728,6 +17793,7 @@ impl BlueprintPanel {
                     chats,
                     closed_chats,
                     join_requests,
+                    declined_requests,
                 } => {
                     self.server_takes_patches = features.iter().any(|feature| feature == "file_patch");
                     self.server_catches_up = features.iter().any(|feature| feature == "catch_up");
@@ -17748,6 +17814,7 @@ impl BlueprintPanel {
                     self.chats = chats;
                     self.closed_chats = closed_chats;
                     self.join_requests = join_requests;
+                    self.declined_requests = declined_requests;
                     self.github_repo = github_repo;
                     self.agent_listens = agent_listens;
                     self.team_previews = previews
@@ -17998,8 +18065,9 @@ impl BlueprintPanel {
                         cx.notify();
                     }
                 }
-                ServerNotice::JoinRequests { requests } => {
+                ServerNotice::JoinRequests { requests, declined } => {
                     self.join_requests = requests;
+                    self.declined_requests = declined;
                     cx.notify();
                 }
                 ServerNotice::AgentListens { on } => {
@@ -20333,7 +20401,8 @@ impl BlueprintPanel {
     }
 
     fn render_session_form(&self, form: SessionForm, cx: &Context<Self>) -> gpui::AnyElement {
-        let pending = self.session_task.is_some();
+        // Waiting on an owner doesn't hold up starting or joining another.
+        let pending = self.session_task.is_some() && !self.join_waits_on_owner;
         let cancel = Button::new("blueprint_form_cancel", "Cancel")
             .label_size(LabelSize::Small)
             .on_click(cx.listener(|panel, _, _window, cx| {
@@ -20532,7 +20601,30 @@ impl BlueprintPanel {
                 })
                 .into_any_element()
         });
-        let join_requests = (self.connection == ConnectionState::Connected && !self.join_requests.is_empty()).then(|| {
+        let has_requests = !self.join_requests.is_empty() || !self.declined_requests.is_empty();
+        let join_requests = (self.connection == ConnectionState::Connected && has_requests).then(|| {
+            // Turned away a moment ago, or by mistake: one quiet line each,
+            // and a way to let them in after all.
+            let declined = self.declined_requests.iter().map(|request| {
+                let let_in_id = request.user_id.clone();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w(gpui::px(0.)).child(
+                            Label::new(format!("{} · declined", request.email))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("blueprint_let_in_{}", request.user_id)), "Let in")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.answer_join_request(let_in_id.clone(), true, window, cx);
+                            })),
+                    )
+            });
             v_flex().gap_1().children(self.join_requests.iter().map(|request| {
                 let approve_id = request.user_id.clone();
                 let decline_id = request.user_id.clone();
@@ -20559,6 +20651,7 @@ impl BlueprintPanel {
                             })),
                     )
             }))
+            .children(declined)
         });
         let previews = (self.connection == ConnectionState::Connected && !self.team_previews.is_empty()).then(|| {
             v_flex().gap_1().children(self.team_previews.iter().map(|preview| {
@@ -31416,6 +31509,24 @@ mod tests {
         // A copy that was kept back starts a card of its own.
         let kept = vec![line("u-bob", "tasks/cli.py", false), line("u-bob", "tasks/store.py", true)];
         assert_eq!(same_sync_line(&kept, "u-bob", &origin, "tasks/cli.py"), None);
+    }
+
+    #[test]
+    fn the_owner_sees_who_they_turned_away() {
+        let notice = r#"{"type":"join_requests","requests":[{"user_id":"u-a","email":"a@x"}],"declined":[{"user_id":"u-b","email":"b@x"}]}"#;
+        let Ok(ServerNotice::JoinRequests { requests, declined }) = serde_json::from_str::<ServerNotice>(notice) else {
+            panic!("join requests didn't parse");
+        };
+        assert_eq!(requests[0].email, "a@x");
+        assert_eq!(declined[0].user_id, "u-b");
+        // From a server that doesn't send the declined list: nobody to let in.
+        let older = r#"{"type":"join_requests","requests":[]}"#;
+        let Ok(ServerNotice::JoinRequests { declined, .. }) = serde_json::from_str::<ServerNotice>(older) else {
+            panic!("an older server's join requests didn't parse");
+        };
+        assert!(declined.is_empty());
+        // The words the server uses for a "no", which keep the wait going.
+        assert_eq!(OWNER_DECLINED, "the session owner declined this request");
     }
 
     #[test]
