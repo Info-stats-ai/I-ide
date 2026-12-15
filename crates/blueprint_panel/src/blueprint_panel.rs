@@ -11333,7 +11333,7 @@ impl BlueprintPanel {
                             None
                         };
                         let result = if tool_use.name.as_ref() == "find_code" {
-                            this.update(cx, |panel, cx| panel.find_code_tool(&input, cx))?
+                            this.update(cx, |panel, cx| panel.find_code_tool(&input, cx))?.await
                         } else if EDITOR_TOOLS.contains(&tool_use.name.as_ref()) {
                             let name = tool_use.name.to_string();
                             this.update_in(cx, |panel, window, cx| panel.editor_tool(&name, &input, window, cx))?.await
@@ -13798,7 +13798,7 @@ impl BlueprintPanel {
         let before = before.to_string();
         let excluded = path.clone();
         let Some(sources) =
-            self.load_project_sources(move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
+            self.load_sources_mentioning(&names, move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
         else {
             return;
         };
@@ -13946,6 +13946,53 @@ impl BlueprintPanel {
                 };
                 files.push((candidate, content));
             }
+            files
+        }))
+    }
+
+    /// The source files that may use one of `names`: all of them while the
+    /// project is small enough to read whole, else the ones git finds a name
+    /// in. Reading only the first few thousand files of a large project would
+    /// miss calls and pass that off as there being none.
+    fn load_sources_mentioning(
+        &self,
+        names: &[String],
+        keep: impl Fn(&str) -> bool + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Vec<(String, String)>>> {
+        let (fs, root) = self.project_root(cx)?;
+        let more_than_fit = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                let project = workspace.project().read(cx);
+                let worktree = project.visible_worktrees(cx).next()?;
+                let files = worktree.read(cx).snapshot();
+                Some(files.files(false, 0).filter(|entry| keep(entry.path.as_unix_str())).nth(RADAR_MAX_FILES).is_some())
+            })
+            .ok()??;
+        if !more_than_fit || names.is_empty() {
+            return self.load_project_sources(keep, cx);
+        }
+        // What is open may hold a call that isn't saved yet.
+        let open: Vec<String> = self.tracked_files.keys().filter(|path| keep(path)).cloned().collect();
+        let mut open_texts: HashMap<String, String> =
+            open.into_iter().filter_map(|path| Some((path.clone(), self.open_editor_for(&path, cx)?.read(cx).text(cx)))).collect();
+        let names = names.to_vec();
+        Some(cx.background_spawn(async move {
+            let mut files = Vec::new();
+            for path in files_mentioning(&root, &names, RADAR_MAX_FILES).unwrap_or_default() {
+                if !keep(&path) || open_texts.contains_key(&path) {
+                    continue;
+                }
+                let abs_path = root.join(&path);
+                if fs.metadata(&abs_path).await.ok().flatten().is_none_or(|about| about.len > RADAR_MAX_FILE_BYTES) {
+                    continue;
+                }
+                if let Ok(content) = load_shared(&fs, &abs_path).await {
+                    files.push((path, content));
+                }
+            }
+            files.extend(open_texts.drain());
             files
         }))
     }
@@ -14194,7 +14241,7 @@ impl BlueprintPanel {
         let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
         let excluded = path.clone();
         let Some(sources) =
-            self.load_project_sources(move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
+            self.load_sources_mentioning(&names, move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
         else {
             return;
         };
@@ -14516,7 +14563,7 @@ impl BlueprintPanel {
         cx: &mut Context<Self>,
     ) -> Task<AgentToolResult> {
         if name == "find_code" {
-            return Task::ready(self.find_code_tool(input, cx));
+            return self.find_code_tool(input, cx);
         }
         if EDITOR_TOOLS.contains(&name) {
             return self.editor_tool(name, input, window, cx);
@@ -14655,7 +14702,13 @@ impl BlueprintPanel {
                             Some(locations) => cx.update(|cx| {
                                 locations.iter().take(60).map(|location| describe_location(location, cx)).collect::<Vec<_>>()
                             }),
-                            None => {
+                            None => if let Some(lines) = this.update(cx, |panel, cx| panel.mentions_in_project(&symbol, 60, cx))?.await {
+                                let mut lines: Vec<String> = lines.iter().map(Mention::listed).collect();
+                                if !lines.is_empty() {
+                                    lines.insert(0, "(No language server answered for this file, so these are the lines that mention it, its definition included, found by searching the text of every file.)".into());
+                                }
+                                lines
+                            } else {
                                 let sources = this.update(cx, |panel, cx| panel.load_project_sources(team_code::is_source_path, cx))?;
                                 let files = match sources {
                                     Some(sources) => sources.await,
@@ -14900,28 +14953,69 @@ impl BlueprintPanel {
         )
     }
 
-    fn find_code_tool(&mut self, input: &serde_json::Value, cx: &mut Context<Self>) -> AgentToolResult {
+    fn find_code_tool(&mut self, input: &serde_json::Value, cx: &mut Context<Self>) -> Task<AgentToolResult> {
         self.refresh_code_index(cx);
         let query = input["query"].as_str().unwrap_or_default().trim().to_string();
         let hits = self.code_search(&query, 15);
-        let short: String = query.chars().take(60).collect();
-        if hits.is_empty() {
-            return AgentToolResult::success(
-                format!(
-                    "Nothing in the project matches \"{query}\" ({} definitions searched). It probably doesn't exist yet.",
-                    self.code_index.len()
-                ),
-                format!("searched code for \"{short}\": nothing"),
-            );
-        }
-        let count = hits.len();
-        AgentToolResult::success(
-            format!(
-                "Definitions matching \"{query}\", best first:\n{}",
-                hits.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n")
-            ),
-            format!("searched code for \"{short}\": {count} found"),
-        )
+        let definitions = self.code_index.len();
+        // A name as it stands in code is also looked for in the text of every
+        // file: the index holds definitions only, and not all of them in a
+        // large project.
+        let mentions = match name_in_query(&query) {
+            Some(name) => self.mentions_in_project(&name, 400, cx),
+            None => Task::ready(None),
+        };
+        cx.background_spawn(async move {
+            let short: String = query.chars().take(60).collect();
+            let searched = mentions.await;
+            let mut found = Vec::new();
+            let mut count = hits.len();
+            if !hits.is_empty() {
+                found.push(format!(
+                    "Definitions matching \"{query}\", best first:\n{}",
+                    hits.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n")
+                ));
+            }
+            let everywhere = searched.is_some();
+            if let Some(mut lines) = searched.filter(|lines| !lines.is_empty()) {
+                // What looks like the definition first, then the rest as they come.
+                lines.sort_by_key(|mention| !mention.looks_like_a_definition());
+                let total = lines.len();
+                lines.truncate(20);
+                count = count.max(total);
+                found.push(format!(
+                    "Lines that mention it, from the text of every file, likely definitions first ({}):\n{}",
+                    if total >= 400 { "the first 400 looked at".to_string() } else { format!("{total} in all") },
+                    lines.iter().map(Mention::listed).collect::<Vec<_>>().join("\n")
+                ));
+            }
+            if found.is_empty() {
+                let looked = if everywhere {
+                    format!("{definitions} definitions and the text of every file searched")
+                } else {
+                    format!("{definitions} definitions searched")
+                };
+                return AgentToolResult::success(
+                    format!("Nothing in the project matches \"{query}\" ({looked}). It probably doesn't exist yet."),
+                    format!("searched code for \"{short}\": nothing"),
+                );
+            }
+            AgentToolResult::success(found.join("\n\n"), format!("searched code for \"{short}\": {count} found"))
+        })
+    }
+
+    /// The lines of the project that mention `word`, but for private and
+    /// secret files. `None` when the project has no git to search with.
+    fn mentions_in_project(&self, word: &str, most: usize, cx: &Context<Self>) -> Task<Option<Vec<Mention>>> {
+        let Some((_, root)) = self.project_root(cx) else {
+            return Task::ready(None);
+        };
+        let (word, private) = (word.to_string(), self.private_paths.clone());
+        cx.background_spawn(async move {
+            let mut lines = lines_mentioning(&root, &word, most)?;
+            lines.retain(|mention| !is_sensitive_path(&mention.path) && !path_is_private(&mention.path, &private));
+            Some(lines)
+        })
     }
 
     // ---- Impact preview ---------------------------------------------------
@@ -15039,7 +15133,7 @@ impl BlueprintPanel {
         let names: Vec<String> = changed.into_iter().collect();
         let excluded = path.clone();
         let Some(sources) =
-            self.load_project_sources(move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
+            self.load_sources_mentioning(&names, move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
         else {
             return;
         };
@@ -15271,7 +15365,7 @@ impl BlueprintPanel {
         let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
         let excluded = path.clone();
         let Some(sources) =
-            self.load_project_sources(move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
+            self.load_sources_mentioning(&names, move |candidate| candidate != excluded && team_code::is_source_path(candidate), cx)
         else {
             return;
         };
@@ -28696,6 +28790,104 @@ fn catch_up_action(local: Option<&str>, incoming: &str, started_from: Option<&st
     }
 }
 
+/// One line of the project that mentions a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mention {
+    path: String,
+    line: u32,
+    text: String,
+}
+
+impl Mention {
+    fn listed(&self) -> String {
+        let text: String = self.text.trim().chars().take(160).collect();
+        format!("- {}:{}: {text}", self.path, self.line)
+    }
+
+    /// Starts at the left edge or with a word that defines, and isn't a
+    /// comment, an import or a declaration that ends at once.
+    fn looks_like_a_definition(&self) -> bool {
+        const DEFINES: &[&str] = &["fn ", "pub ", "def ", "class ", "function ", "func ", "struct ", "enum ", "interface ", "type ", "export ", "async ", "#define "];
+        let trimmed = self.text.trim();
+        let starts_so = DEFINES.iter().any(|word| trimmed.starts_with(word));
+        let at_the_edge = self.text.starts_with(|c: char| c.is_alphabetic() || c == '_');
+        let passes_by = ["import ", "from ", "use ", "//", "/*", "*", "# ", "#include", "return ", "extern ", "EXPORT_"].iter().any(|word| trimmed.starts_with(word));
+        (starts_so || at_the_edge) && !passes_by && !trimmed.ends_with(';') && !trimmed.ends_with(',')
+    }
+}
+
+/// What to look for word by word in a query for `find_code`: a name as it is
+/// written in code (`tcp_v4_rcv`, `CartTotal`), or the only word there is.
+fn name_in_query(query: &str) -> Option<String> {
+    let words: Vec<&str> = query.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|word| word.len() >= 3).collect();
+    let like_code = |word: &&&str| word.contains('_') || word.chars().skip(1).any(|c| c.is_uppercase()) && word.chars().any(|c| c.is_lowercase());
+    words.iter().find(like_code).or(if words.len() == 1 { words.first() } else { None }).map(|word| word.to_string())
+}
+
+/// Runs `git grep` for whole words in every file git knows of, and in new
+/// files it doesn't ignore, handing each result to `take` until that says
+/// enough. `None` when there is no git here.
+fn git_grep(root: &std::path::Path, options: &[&str], words: &[String], end: u8, mut take: impl FnMut(&[u8]) -> bool) -> Option<()> {
+    use std::io::BufRead as _;
+    let mut command = util::command::new_std_command("git");
+    command.arg("-C").arg(root).args(["grep", "-z", "-w", "-F", "-I", "--untracked", "--no-color"]).args(options);
+    for word in words {
+        command.arg("-e").arg(word);
+    }
+    let mut child = command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut output = std::io::BufReader::new(child.stdout.take()?);
+    let mut piece = Vec::new();
+    loop {
+        piece.clear();
+        if output.read_until(end, &mut piece).ok()? == 0 {
+            break;
+        }
+        if piece.last() == Some(&end) {
+            piece.pop();
+        }
+        if !take(&piece) {
+            // Enough: what git would still find isn't waited for.
+            child.kill().ok();
+            child.wait().ok();
+            return Some(());
+        }
+    }
+    // 1 says nothing was found; anything above, that git couldn't look.
+    matches!(child.wait().ok()?.code(), Some(0 | 1)).then_some(())
+}
+
+/// The files that mention one of `words`, at most `most`.
+fn files_mentioning(root: &std::path::Path, words: &[String], most: usize) -> Option<Vec<String>> {
+    let mut files = Vec::new();
+    git_grep(root, &["-l"], words, 0, |path| {
+        files.push(String::from_utf8_lossy(path).into_owned());
+        files.len() < most
+    })?;
+    Some(files)
+}
+
+/// The lines that mention `word`, at most `most`, as `git grep` orders them.
+fn lines_mentioning(root: &std::path::Path, word: &str, most: usize) -> Option<Vec<Mention>> {
+    let mut lines = Vec::new();
+    git_grep(root, &["-n"], &[word.to_string()], b'\n', |found| {
+        // The path, a zero byte, the line's number, one more byte (a zero in
+        // newer versions of git, a colon in older ones), the line.
+        if let Some(at) = found.iter().position(|byte| *byte == 0) {
+            let (path, rest) = (&found[..at], &found[at + 1..]);
+            let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            if let Ok(line) = String::from_utf8_lossy(&rest[..digits]).parse() {
+                lines.push(Mention {
+                    path: String::from_utf8_lossy(path).into_owned(),
+                    line,
+                    text: String::from_utf8_lossy(rest.get(digits + 1..).unwrap_or_default()).chars().take(400).collect(),
+                });
+            }
+        }
+        lines.len() < most
+    })?;
+    Some(lines)
+}
+
 /// The file at `path` (inside the project folder) as of the project's last
 /// commit. `None` without git, or when the file isn't committed.
 async fn committed_content(root: &std::path::Path, path: &str, cx: &mut gpui::AsyncApp) -> Option<String> {
@@ -31801,6 +31993,39 @@ mod tests {
         // A copy that was kept back starts a card of its own.
         let kept = vec![line("u-bob", "tasks/cli.py", false), line("u-bob", "tasks/store.py", true)];
         assert_eq!(same_sync_line(&kept, "u-bob", &origin, "tasks/cli.py"), None);
+    }
+
+    #[test]
+    fn a_name_is_found_in_every_file_of_a_project() {
+        let root = tempfile::tempdir().expect("project");
+        let git = |args: &[&str]| {
+            assert!(util::command::new_std_command("git").arg("-C").arg(root.path()).args(args).output().expect("git").status.success());
+        };
+        assert_eq!(lines_mentioning(root.path(), "tcp_rcv", 10), None, "no git here: said, not taken for nothing found");
+        git(&["init", "-q"]);
+        std::fs::create_dir(root.path().join("net")).expect("folder");
+        std::fs::write(root.path().join(".gitignore"), "built/\n").expect("ignore");
+        std::fs::write(root.path().join("net/ipv4.c"), "/* tcp_rcv */\nint tcp_rcv(struct sk_buff *skb)\n{\n\treturn tcp_rcv_one(skb);\n}\n").expect("file");
+        std::fs::write(root.path().join("net/tcp.h"), "int tcp_rcv(struct sk_buff *skb);\n").expect("file");
+        git(&["add", "-A"]);
+        std::fs::write(root.path().join("new file.c"), "\ttcp_rcv(skb);\n").expect("not committed");
+        std::fs::create_dir(root.path().join("built")).expect("folder");
+        std::fs::write(root.path().join("built/out.c"), "tcp_rcv\n").expect("ignored");
+
+        let mut lines = lines_mentioning(root.path(), "tcp_rcv", 10).expect("git looked");
+        assert_eq!(lines.len(), 4, "whole words, new files too, ignored ones not: {lines:?}");
+        lines.sort_by_key(|mention| !mention.looks_like_a_definition());
+        assert_eq!(lines[0].listed(), "- net/ipv4.c:2: int tcp_rcv(struct sk_buff *skb)", "the definition, with its line");
+        assert_eq!(lines_mentioning(root.path(), "tcp_rcv", 2).expect("git looked").len(), 2);
+        assert_eq!(lines_mentioning(root.path(), "udp_rcv", 10), Some(Vec::new()));
+        let mut files = files_mentioning(root.path(), &["tcp_rcv".to_string(), "nothing".to_string()], 10).expect("git looked");
+        files.sort();
+        assert_eq!(files, ["net/ipv4.c", "net/tcp.h", "new file.c"]);
+
+        assert_eq!(name_in_query("int tcp_v4_rcv").as_deref(), Some("tcp_v4_rcv"));
+        assert_eq!(name_in_query("where CartTotal is made").as_deref(), Some("CartTotal"));
+        assert_eq!(name_in_query("checkout").as_deref(), Some("checkout"));
+        assert_eq!(name_in_query("format a price"), None, "words about code are for the index");
     }
 
     #[test]
