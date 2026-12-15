@@ -2919,6 +2919,8 @@ enum ServerNotice {
         path: String,
         hash: String,
     },
+    // A shared file the server left as it was: it has one, or is full.
+    FileSkipped {},
     // The owner ended the session for everyone.
     SessionEnded {
         user_id: String,
@@ -4158,6 +4160,14 @@ pub struct BlueprintPanel {
     // That join is only waiting for the owner's answer (or for them to
     // change their mind): anything else this person starts comes first.
     join_waits_on_owner: bool,
+    /// How many files the server has answered for (taken, left or refused).
+    /// "Share files" sends the next ones only as these come back.
+    share_answered: usize,
+    /// The server said its shared copy is full: a share in progress stops.
+    share_full: bool,
+    /// Pictures and other whole files a "Share files" is sending: they go
+    /// without a line each in the chat.
+    quiet_whole_files: HashSet<String>,
     // This panel's window, so another window can bring it forward.
     window_handle: gpui::AnyWindowHandle,
     last_sent_claims: Vec<(String, file_claims::LocalAgent, Vec<String>)>,
@@ -4722,6 +4732,9 @@ impl BlueprintPanel {
                 pending_invite: None,
                 joining: None,
                 join_waits_on_owner: false,
+                share_answered: 0,
+                share_full: false,
+                quiet_whole_files: HashSet::default(),
                 window_handle: window.window_handle(),
                 last_sent_claims: Vec::new(),
                 team_claims: Vec::new(),
@@ -7937,6 +7950,31 @@ impl BlueprintPanel {
         cx.notify();
     }
 
+    /// Says once per session how the rest of a project reaches people. A
+    /// session carries the files changed in it, so someone who came without
+    /// the project has only those until "Share files" sends the rest: the
+    /// owner hears that it exists, the newcomer whom to ask.
+    fn tell_how_files_are_shared(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.current_session_id.clone() else {
+            return;
+        };
+        let line = if self.is_owner {
+            SHARE_FILES_HINT_OWNER.to_string()
+        } else if self.project_root(cx).is_some_and(|(_, root)| is_session_made_folder(&root)) {
+            let who = if self.has_leader { "the session's owner" } else { "a teammate who has the project" };
+            format!("This folder has the files the team has shared so far. If some are missing, ask {who} to choose Share files in the session menu (…).")
+        } else {
+            return;
+        };
+        let key = format!("blueprint_share_hint:{}", split_invite(&session_id).0);
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        if kvp.read_kvp(&key).log_err().flatten().is_some() {
+            return;
+        }
+        db::write_and_log(cx, move || async move { kvp.write_kvp(key, "told".to_string()).await });
+        self.push_system_message(line.into(), cx);
+    }
+
     /// The folder this session's files live in on this computer: the one it
     /// used before, or a new one named after it. `None` when that is the
     /// folder this window already has open, so the session joins here.
@@ -8920,7 +8958,13 @@ impl BlueprintPanel {
             return;
         };
         if paths.is_empty() {
-            self.push_system_message(format!("No files found under \"{scope}\".").into(), cx);
+            // Files on the project's ignore list are left out on purpose.
+            let line = if scope.is_empty() {
+                "No files to share: everything here is on the project's ignore list (.gitignore), and ignored files are never sent.".to_string()
+            } else {
+                format!("No files to share under \"{scope}\". Check the folder's name; ignored files (.gitignore) are never sent.")
+            };
+            self.push_system_message(line.into(), cx);
             return;
         }
         if paths.len() > SHARE_FILE_LIMIT {
@@ -8937,18 +8981,35 @@ impl BlueprintPanel {
         }
 
         let already_tracked: HashSet<String> = self.tracked_files.keys().cloned().collect();
+        let total = paths.len();
+        if total > SHARE_SAYS_HOW_MANY {
+            self.show_toast(NoticeTone::Info, format!("Sharing {} files…", grouped(total)).into(), cx);
+        }
+        let answered_at_start = self.share_answered;
+        self.share_full = false;
 
         cx.spawn(async move |this, cx| {
             let mut shared = 0usize;
             let mut skipped = 0usize;
             let mut already_live = 0usize;
-            for path in paths {
+            // Files sent that the server hasn't answered for yet, and whether
+            // this server answers at all (an older one is silent about files
+            // it already has).
+            let mut awaiting = 0usize;
+            let mut server_answers = true;
+            let mut held: Vec<String> = Vec::new();
+            let mut stopped: Option<&str> = None;
+            'files: for path in paths {
                 if already_tracked.contains(&path) {
                     already_live += 1;
                     continue;
                 }
                 if sent_whole(&path) {
-                    if this.update(cx, |panel, cx| panel.share_whole_file(path.clone(), true, cx)).is_err() {
+                    let queued = this.update(cx, |panel, cx| {
+                        panel.quiet_whole_files.insert(path.clone());
+                        panel.share_whole_file(path.clone(), true, cx)
+                    });
+                    if queued.is_err() {
                         break;
                     }
                     shared += 1;
@@ -8957,6 +9018,24 @@ impl BlueprintPanel {
                 let abs_path = root.join(&path);
                 match load_shared(&fs, &abs_path).await {
                     Ok(content) => {
+                        // Private, or it looks like it holds a key: it stays
+                        // here, and the summary names it once.
+                        let stays = this.update(cx, |panel, cx| {
+                            let stays = panel.sharing_refusal(&path, Some(&content)).is_some();
+                            if stays {
+                                panel.set_file_sync(&path, FileSyncState::HeldBack, None, cx);
+                                panel.held_back.insert(path.clone());
+                            }
+                            stays
+                        });
+                        match stays {
+                            Err(_) => break,
+                            Ok(true) => {
+                                held.push(path);
+                                continue;
+                            }
+                            Ok(false) => {}
+                        }
                         let sent = this.update(cx, |panel, cx| {
                             panel.send_wire_message(
                                 BlueprintMessage::FileSave {
@@ -8972,6 +9051,46 @@ impl BlueprintPanel {
                             break;
                         }
                         shared += 1;
+                        awaiting += 1;
+                        // Never far ahead of the server: thousands of files
+                        // pushed at once back up on both sides until the
+                        // connection breaks. The next file goes when the
+                        // server has answered for all but a few dozen.
+                        let mut quiet = 0u32;
+                        let mut seen = usize::MAX;
+                        loop {
+                            let state = this.read_with(cx, |panel, _| {
+                                (panel.share_answered.wrapping_sub(answered_at_start), panel.connection == ConnectionState::Connected, panel.share_full)
+                            });
+                            let Ok((answered, connected, full)) = state else {
+                                break 'files;
+                            };
+                            if !connected {
+                                stopped = Some("the connection dropped");
+                                break 'files;
+                            }
+                            if full {
+                                stopped = Some("the session's shared copy is full");
+                                break 'files;
+                            }
+                            if !server_answers {
+                                cx.background_executor().timer(SHARE_PACE_UNANSWERED).await;
+                                break;
+                            }
+                            if awaiting.saturating_sub(answered) < SHARE_WINDOW {
+                                break;
+                            }
+                            if answered != seen {
+                                seen = answered;
+                                quiet = 0;
+                            }
+                            quiet += 1;
+                            if quiet > SHARE_QUIET_TICKS {
+                                server_answers = false;
+                                break;
+                            }
+                            cx.background_executor().timer(SHARE_TICK).await;
+                        }
                     }
                     // Non-UTF8/binary content, or a file that vanished
                     // between listing and reading — skip rather than send
@@ -8981,12 +9100,30 @@ impl BlueprintPanel {
             }
             this.update(cx, |panel, cx| {
                 let plural = |count: usize| if count == 1 { "file" } else { "files" };
-                let mut summary = format!("Shared {shared} {} with the session.", plural(shared));
+                let mut summary = match stopped {
+                    Some(why) => format!(
+                        "Sharing stopped after {} of {} files: {why}.{}",
+                        grouped(shared + already_live),
+                        grouped(total),
+                        if why.contains("connection") { " Once you're back in the session, choose Share files again to send the rest." } else { "" }
+                    ),
+                    None => format!("Shared {} {} with the session.", grouped(shared), plural(shared)),
+                };
                 if already_live > 0 {
                     summary.push_str(&format!(" {already_live} open {} already live.", plural(already_live)));
                 }
                 if skipped > 0 {
                     summary.push_str(&format!(" Skipped {skipped} binary or unreadable {}.", plural(skipped)));
+                }
+                if !held.is_empty() {
+                    summary.push_str(&format!(
+                        " {} stayed here: private, or {} like {} a key or password ({}). Teammates won't have {}.",
+                        grouped(held.len()),
+                        if held.len() == 1 { "it looks" } else { "they look" },
+                        if held.len() == 1 { "it holds" } else { "they hold" },
+                        few_then_more(&held, 3),
+                        if held.len() == 1 { "it" } else { "them" },
+                    ));
                 }
                 panel.push_system_message(summary.into(), cx);
             })
@@ -11743,6 +11880,8 @@ impl BlueprintPanel {
                 .await;
             this.update(cx, |panel, cx| {
                 let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                // One of many in a "Share files": its summary speaks for it.
+                let quiet = panel.quiet_whole_files.remove(&path);
                 match read {
                     // Gone since it was noticed: nothing to send.
                     None => {}
@@ -11779,7 +11918,9 @@ impl BlueprintPanel {
                                 panel.send_file_parts(cx);
                             }
                         }
-                        panel.push_conversation(ConversationEntry::Tool { summary: format!("Sent {name}").into(), is_error: false }, cx);
+                        if !quiet {
+                            panel.push_conversation(ConversationEntry::Tool { summary: format!("Sent {name}").into(), is_error: false }, cx);
+                        }
                     }
                 }
             })
@@ -18002,6 +18143,7 @@ impl BlueprintPanel {
                         format!("You joined {session_name}")
                     };
                     self.show_toast(NoticeTone::Info, message.into(), cx);
+                    self.tell_how_files_are_shared(cx);
                     // In the session, in this folder: remembered on every
                     // connect, so a link opened later comes back here.
                     if let Some(session_id) = self.current_session_id.as_ref().map(|id| id.to_string()) {
@@ -18186,6 +18328,11 @@ impl BlueprintPanel {
                     }
                 }
                 ServerNotice::Notice { message } => {
+                    // A refused file is an answer too.
+                    self.share_answered = self.share_answered.wrapping_add(1);
+                    if message.starts_with(SESSION_FULL_STARTS) {
+                        self.share_full = true;
+                    }
                     self.show_toast(NoticeTone::Problem, truncate_for_prompt(&message, 300).into(), cx);
                 }
                 ServerNotice::FileSaved {
@@ -18315,7 +18462,11 @@ impl BlueprintPanel {
                 ServerNotice::FileDeleteRefused { path } => {
                     log::info!("blueprint: {path} wasn't removed for the team, their copy has moved on");
                 }
+                ServerNotice::FileSkipped {} => {
+                    self.share_answered = self.share_answered.wrapping_add(1);
+                }
                 ServerNotice::FileAccepted { path, hash } => {
+                    self.share_answered = self.share_answered.wrapping_add(1);
                     if self
                         .unconfirmed_saves
                         .get(&path)
@@ -24533,6 +24684,8 @@ impl BlueprintPanel {
         v_flex()
             .id("blueprint_conversation")
             .size_full()
+            // A short panel cuts this off; it never draws over the message box.
+            .overflow_hidden()
             .when(!working.is_empty() && self.connection == ConnectionState::Connected, |this| {
                 this.child(
                     v_flex()
@@ -25621,7 +25774,7 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
         ),
         LanguageModelRequestTool::function(
             "create_file".into(),
-            "Creates or completely overwrites a file with the given content. Use for new files or full rewrites.".into(),
+            "Creates a new file, or completely replaces a short one, with the given content. Never use it to change or add to a long file: it would cut off everything you haven't read. Use edit_file for that.".into(),
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -25648,8 +25801,16 @@ fn agent_tool_definitions() -> Vec<LanguageModelRequestTool> {
         ),
         LanguageModelRequestTool::function(
             "read_file".into(),
-            "Reads the full content of a file in the project.".into(),
-            path_only("File path relative to project root"),
+            "Reads a file in the project. A long file comes back in parts: the result then ends with a line saying which lines it shows. Pass start_line and end_line to read another part.".into(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to project root"},
+                    "start_line": {"type": "integer", "description": "First line to read, counted from 1. Leave out to start at the top"},
+                    "end_line": {"type": "integer", "description": "Last line to read. Leave out to read as far as fits"}
+                },
+                "required": ["path"]
+            }),
             false,
         ),
         LanguageModelRequestTool::function(
@@ -26165,6 +26326,15 @@ const SECRET_TOKEN_PREFIXES: [&str; 20] = [
 const SECRET_ASSIGNED_NAMES: [&str; 8] =
     ["password", "passwd", "secret", "api_key", "apikey", "access_token", "auth_token", "private_key"];
 
+/// Whether what follows a key's prefix looks issued by a machine: it has a
+/// digit, or both capital and small letters, or no small letters at all.
+/// `npm_package_latest_version` and `sk-spinner-wandering-cubes` are names
+/// somebody wrote, and a project full of them must still be shareable.
+fn token_looks_issued(rest: &str) -> bool {
+    let has = |test: fn(&char) -> bool| rest.chars().any(|c| test(&c));
+    has(char::is_ascii_digit) || !has(char::is_ascii_lowercase) || has(char::is_ascii_uppercase)
+}
+
 /// The secret-looking spans of `text`, as byte ranges in order: API keys and
 /// tokens by their prefix, JSON Web Tokens, private key blocks, and values
 /// assigned to names like `password` or `api_key` when the value looks
@@ -26218,7 +26388,9 @@ fn secret_spans(text: &str) -> Vec<(usize, usize)> {
         let trimmed = word.trim_end_matches('.');
         if is_jwt(trimmed) {
             spans.push((index, index + trimmed.len()));
-        } else if token.len() >= MIN_TOKEN_LEN && SECRET_TOKEN_PREFIXES.iter().any(|prefix| token.starts_with(prefix)) {
+        } else if token.len() >= MIN_TOKEN_LEN
+            && SECRET_TOKEN_PREFIXES.iter().any(|prefix| token.strip_prefix(prefix).is_some_and(token_looks_issued))
+        {
             spans.push((index, index + token.len()));
         }
         index += word_len.max(1);
@@ -26943,6 +27115,57 @@ fn truncate_for_model(mut text: String) -> String {
     text
 }
 
+/// What `read_file` hands the model: the whole file when it fits, or else
+/// the part asked for (from the top when none was), cut at whole lines, and
+/// then a line saying which lines these are and how to reach the rest. A
+/// model that isn't told a file goes on writes the part it saw back as the
+/// whole file.
+fn read_for_model(content: &str, start_line: Option<usize>, end_line: Option<usize>) -> String {
+    if start_line.is_none() && end_line.is_none() && content.len() <= AGENT_TOOL_OUTPUT_LIMIT {
+        return content.to_string();
+    }
+    let total = content.split_inclusive('\n').count();
+    let first = start_line.unwrap_or(1).max(1);
+    if first > total {
+        return format!("…[the file has {total} lines; nothing from line {first} on]");
+    }
+    let last = end_line.unwrap_or(total).clamp(first, total);
+    let mut shown = String::new();
+    let mut last_shown = first - 1;
+    for (index, line) in content.split_inclusive('\n').enumerate().skip(first - 1).take(last + 1 - first) {
+        if !shown.is_empty() && shown.len() + line.len() > AGENT_TOOL_OUTPUT_LIMIT {
+            break;
+        }
+        shown.push_str(line);
+        last_shown = index + 1;
+    }
+    // One line longer than everything allowed (a minified file) is cut inside.
+    if shown.len() > AGENT_TOOL_OUTPUT_LIMIT + 1_000 {
+        return truncate_for_model(shown);
+    }
+    if first == 1 && last_shown == total {
+        return shown;
+    }
+    if !shown.ends_with('\n') {
+        shown.push('\n');
+    }
+    shown.push_str(&format!(
+        "…[lines {first}-{last_shown} of {total}. To read another part pass start_line and end_line. Change a file this long with edit_file, never by writing it whole.]"
+    ));
+    shown
+}
+
+/// Whether writing `content` over `existing` would cut a long file short: one
+/// too long for `read_file` to have shown whole, left with well under the
+/// lines it had. That is a model writing back the part it saw.
+fn would_cut_short(existing: &str, content: &str) -> Option<(usize, usize)> {
+    if existing.len() <= AGENT_TOOL_OUTPUT_LIMIT {
+        return None;
+    }
+    let (had, left) = (existing.lines().count(), content.lines().count());
+    (left * 10 < had * 8).then_some((had, left))
+}
+
 /// Runs one agent tool call. Does blocking file IO, so callers must run it
 /// on the background executor, never the UI thread.
 async fn execute_agent_tool(
@@ -26968,6 +27191,22 @@ async fn execute_agent_tool(
                 Err(error) => return AgentToolResult::failure(format!("Error: {error}"), error.to_string()),
             };
             let content = string_arg("content");
+            // The app's own whole-file writes carry what was there before;
+            // the model's don't, and it may hold only the top of the file.
+            if !input["before"].is_string()
+                && let Ok(existing) = std::fs::read_to_string(&abs_path)
+                && let Some((had, left)) = would_cut_short(&existing, content)
+            {
+                return AgentToolResult::failure(
+                    format!(
+                        "Error: {path} has {had} lines and this would leave {left}. create_file replaces the whole file, and \
+                         read_file shows a long file in parts, so you may hold only part of it. Nothing was written. To change \
+                         part of the file use edit_file. To add to its end, append with run_command, for example: \
+                         printf '%s\\n' 'the new line' >> {path}"
+                    ),
+                    format!("refused to cut {path} short"),
+                );
+            }
             let write = abs_path
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
@@ -27032,7 +27271,8 @@ async fn execute_agent_tool(
             };
             match std::fs::read_to_string(&abs_path) {
                 Ok(content) => {
-                    AgentToolResult::success(truncate_for_model(content), format!("read {path}"))
+                    let line = |key: &str| input[key].as_u64().map(|line| line as usize);
+                    AgentToolResult::success(read_for_model(&content, line("start_line"), line("end_line")), format!("read {path}"))
                 }
                 Err(error) => AgentToolResult::failure(
                     format!("Error reading {path}: {error}"),
@@ -29365,6 +29605,29 @@ fn folder_session_key(user_id: &str, folder: &std::path::Path) -> String {
     format!("blueprint_folder_session:{user_id}:{}", folder.to_string_lossy())
 }
 
+/// How many shared files may be on their way without the server's answer.
+const SHARE_WINDOW: usize = 32;
+/// How often a waiting share looks for answers, and how many looks with no
+/// answer at all (5 seconds) before it takes the server for one that
+/// doesn't answer and goes on at a steady pace.
+const SHARE_TICK: std::time::Duration = std::time::Duration::from_millis(20);
+const SHARE_QUIET_TICKS: u32 = 250;
+const SHARE_PACE_UNANSWERED: std::time::Duration = std::time::Duration::from_millis(5);
+/// A share of more files than this says so when it starts.
+const SHARE_SAYS_HOW_MANY: usize = 200;
+/// How the server's "this session is full" begins.
+const SESSION_FULL_STARTS: &str = "This session's shared copy is full";
+
+/// What the owner is told once when a session starts.
+const SHARE_FILES_HINT_OWNER: &str =
+    "Teammates who don't have this project yet get only the files changed here. Share files in the session menu (…) sends them the rest.";
+
+/// Whether `root` is a folder this app made for a session (under "I
+/// Sessions"): its person came without a copy of the project.
+fn is_session_made_folder(root: &std::path::Path) -> bool {
+    root.parent().and_then(|parent| parent.file_name()).is_some_and(|name| name == "I Sessions")
+}
+
 /// A new, empty folder for a session's files, under "I Sessions" in the
 /// home folder and named after the session. A name already taken gets a
 /// number.
@@ -30780,6 +31043,29 @@ mod tests {
         assert!(command.output.starts_with("exit 3\n"), "{}", command.output);
         assert!(command.output.contains("three"), "{}", command.output);
 
+        // A long file: read in parts, and never cut short by a whole-file write.
+        let long: String = (1..=3000).map(|line| format!("line {line}\n")).collect();
+        std::fs::write(root.path().join("long.txt"), &long).expect("long file");
+        let top = run("read_file", serde_json::json!({"path": "long.txt"})).await;
+        assert!(top.output.starts_with("line 1\nline 2\n"), "{}", &top.output[..40]);
+        assert!(top.output.contains(" of 3000."), "says how long the file is");
+        assert!(!top.output.contains("line 3000\n"), "the end doesn't fit in one read");
+        let end = run("read_file", serde_json::json!({"path": "long.txt", "start_line": 2999, "end_line": 3000})).await;
+        assert!(end.output.starts_with("line 2999\nline 3000\n"), "{}", end.output);
+        let past = run("read_file", serde_json::json!({"path": "long.txt", "start_line": 4000})).await;
+        assert!(past.output.contains("3000 lines"), "{}", past.output);
+        let cut = run("create_file", serde_json::json!({"path": "long.txt", "content": "line 1\nline 2\nadded\n"})).await;
+        assert!(cut.is_error, "the part the model saw isn't written back as the whole file");
+        assert!(cut.output.contains("3000 lines"), "{}", cut.output);
+        assert_eq!(std::fs::read_to_string(root.path().join("long.txt")).expect("still there"), long);
+        let rewritten = run("create_file", serde_json::json!({"path": "long.txt", "content": format!("{long}added\n")})).await;
+        assert!(!rewritten.is_error, "a whole rewrite that keeps the file's length goes through");
+        let edited = run("edit_file", serde_json::json!({"path": "long.txt", "old_str": "line 3000\n", "new_str": "line 3000\nmore\n"})).await;
+        assert!(!edited.is_error, "{}", edited.output);
+        assert_eq!(read_for_model("a\nb\n", None, None), "a\nb\n");
+        assert_eq!(read_for_model("a\nb\nc\n", Some(2), Some(2)), "b\n…[lines 2-2 of 3. To read another part pass start_line and end_line. Change a file this long with edit_file, never by writing it whole.]");
+        assert_eq!(would_cut_short("short\n", ""), None, "a short file may be rewritten freely");
+
         let no_project = execute_agent_tool("read_file", &serde_json::json!({"path": "a"}), None, None, &executor).await;
         assert!(no_project.is_error);
     }
@@ -30960,6 +31246,12 @@ mod tests {
     #[test]
     fn secrets_are_found_in_files_and_ordinary_code_is_left_alone() {
         assert!(contains_secret("DB_PASSWORD=x9Kq2mVb71LpZ3"));
+        // Names from real code that start like a key's prefix.
+        for name in ["fn npm_package_latest_version(", "class=\"sk-spinner-wandering-cubes\"", "let hf_model_download_folder = 1;"] {
+            assert!(!contains_secret(name), "{name} is a name, not a key");
+        }
+        assert!(contains_secret("npm_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"));
+        assert!(contains_secret("AKIAIOSFODNNEXAMPLEKEY"));
         assert!(contains_secret("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"));
         assert!(contains_secret("auth eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"));
         for text in [
@@ -31509,6 +31801,13 @@ mod tests {
         // A copy that was kept back starts a card of its own.
         let kept = vec![line("u-bob", "tasks/cli.py", false), line("u-bob", "tasks/store.py", true)];
         assert_eq!(same_sync_line(&kept, "u-bob", &origin, "tasks/cli.py"), None);
+    }
+
+    #[test]
+    fn a_folder_the_app_made_is_told_from_a_project_of_ones_own() {
+        assert!(is_session_made_folder(std::path::Path::new("/Users/carol/I Sessions/Launch test")));
+        assert!(!is_session_made_folder(std::path::Path::new("/Users/carol/code/shop")));
+        assert!(!is_session_made_folder(std::path::Path::new("/Users/carol/I Sessions")));
     }
 
     #[test]

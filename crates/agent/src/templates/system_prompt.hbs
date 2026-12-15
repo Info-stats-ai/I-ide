@@ -54,7 +54,8 @@ Mermaid diagrams are automatically color-coded using the user's theme accent pal
 
 If you are unsure how to fulfill the user's request, gather more information with tool calls and/or clarifying questions.
 
-- When providing paths to tools, the path should always start with the name of a project root directory listed above.
+- When providing paths to tools, the path should always start with the name of a project root directory listed above (its name, never part of its location on disk), followed by the path inside it.
+- A file changes only when a tool changes it, and a command has run only when a tool ran it. Code shown in your answer changes nothing, so never describe a change or a result that no tool call produced.
 - Before you read or edit a file, you must first know its full project-relative path. Do not guess file paths.
 - Read only the portions of large files that are relevant to the task when targeted reads are available.
 {{#if (contains available_tools 'grep') }}
@@ -147,10 +148,10 @@ Operating System: {{os}}
 Default Shell: {{shell}}
 Today's Date: {{date}}
 
-The current project contains the following root directories:
+The current project contains the following root directories, each given by its name and then by where it is on disk:
 
 {{#each worktrees}}
-- `{{abs_path}}`
+- `{{root_name}}` (at `{{abs_path}}`)
 {{/each}}
 
 {{#if sandboxing}}
