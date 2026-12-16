@@ -4173,6 +4173,9 @@ pub struct BlueprintPanel {
     // Files this user's agents wrote that the team doesn't have yet, offered
     // above the composer so the offer can't scroll away.
     unsynced_agent_paths: Vec<String>,
+    // The same, written while no session was on (before one started, or while
+    // the connection was down): offered once the team is there.
+    agent_wrote_alone: Vec<String>,
     // An invite link's session, joined once signed in.
     // An invite waiting for this person to sign in, and whether it joins in
     // this window's folder.
@@ -4752,6 +4755,7 @@ impl BlueprintPanel {
                 activity_copy: None,
                 activity_focus: None,
                 unsynced_agent_paths: Vec::new(),
+                agent_wrote_alone: Vec::new(),
                 pending_invite: None,
                 joining: None,
                 join_waits_on_owner: false,
@@ -8379,7 +8383,8 @@ impl BlueprintPanel {
             collab_sync_indicator::clear_status(cx, path);
         }
         self.tracked_files.clear();
-        self.unsynced_agent_paths.clear();
+        // Still not with the team: offered again when a session is on.
+        self.agent_wrote_alone.append(&mut self.unsynced_agent_paths);
         self.pending_editor_for_join.clear();
         self.presence.clear();
         self.presence_activity.clear();
@@ -10406,6 +10411,9 @@ impl BlueprintPanel {
         // asked; it doesn't count as said earlier.
         let latest_shown = context.last().is_some_and(|line| line.trim_end().ends_with(prompt.trim()));
         let said_in_chat = context.len().saturating_sub(usize::from(latest_shown));
+        // For a cloud machine, which starts fresh each time and has only what
+        // it is given: what was said before this message.
+        let said_before: Vec<String> = context.iter().take(said_in_chat).map(|line| redact_secrets(line)).collect();
         let context = context.join("\n");
         // With more than one chat, the AI is told which one this is and how
         // much was said in it, so what it knows from the whole session
@@ -10742,6 +10750,14 @@ impl BlueprintPanel {
                             Some((from, trail.task.clone(), trail.steps.iter().take(step + 1).cloned().collect::<Vec<_>>()))
                         })
                     })?;
+                    // Continued from a step, the task says itself what went before.
+                    let earlier = if rewind.is_some() {
+                        String::new()
+                    } else {
+                        let mut lines: Vec<String> = redact_secrets(&partner_conversation).lines().map(str::to_string).collect();
+                        lines.extend(said_before.iter().cloned());
+                        cloud_run::earlier_talk(&lines)
+                    };
                     let (replay, cloud_task) = match rewind {
                         Some((from, earlier_task, replay)) => {
                             let undo = this.update(cx, |panel, cx| {
@@ -10777,7 +10793,7 @@ impl BlueprintPanel {
                     // What went up, what each file held then, and where
                     // that copy is kept on this computer. A run picked up
                     // from before reads all three from what was kept.
-                    let (archive, sent, left_out, archive_file, archive_kept) = match &resume {
+                    let (archive, sent, left_out, with_secrets, archive_file, archive_kept) = match &resume {
                         Some(kept) => {
                             let archive_file = cloud_run::KeptRun::archive(&cloud_runs_folder(), &kept.session);
                             let sent = cx
@@ -10796,7 +10812,7 @@ impl BlueprintPanel {
                                 })
                                 .await
                                 .context("the project's copy from before couldn't be read")?;
-                            (Vec::new(), sent, Vec::new(), archive_file, None)
+                            (Vec::new(), sent, Vec::new(), Vec::new(), archive_file, None)
                         }
                         None => {
                             let packed = cx
@@ -10804,11 +10820,15 @@ impl BlueprintPanel {
                                 .spawn({
                                     let root = root.clone();
                                     async move {
-                                        cloud_run::pack_project(&root, &|path| is_sensitive_path(path) || path_is_private(path, &private_paths))
+                                        cloud_run::pack_project(
+                                            &root,
+                                            &|path| is_sensitive_path(path) || path_is_private(path, &private_paths),
+                                            &contains_secret,
+                                        )
                                     }
                                 })
                                 .await?;
-                            let cloud_run::Packed { archive, hashes: sent, left_out, kept: archive_kept } = packed;
+                            let cloud_run::Packed { archive, hashes: sent, left_out, with_secrets, kept: archive_kept } = packed;
                             let archive_file = archive_kept.path().join("project.tgz");
                             log::info!(
                                 "I cloud run: packed {} files into {} KB in {} ms",
@@ -10816,7 +10836,7 @@ impl BlueprintPanel {
                                 archive.len() / 1024,
                                 cloud_started.elapsed().as_millis()
                             );
-                            (archive, sent, left_out, archive_file, Some(archive_kept))
+                            (archive, sent, left_out, with_secrets, archive_file, Some(archive_kept))
                         }
                     };
                     let (progress, mut shown) = futures::channel::mpsc::unbounded();
@@ -10831,6 +10851,8 @@ impl BlueprintPanel {
                         saved,
                         left_behind,
                         attached: std::mem::take(&mut cloud_attached),
+                        earlier,
+                        kept_back: with_secrets,
                         keep: (keep_going || resume.is_some()).then(|| (cloud_runs_folder(), root.to_string_lossy().to_string())),
                         resume,
                     };
@@ -12290,6 +12312,13 @@ impl BlueprintPanel {
                         );
                     }
                 }
+                // Undone before a session starts, there is nothing to offer it.
+                if panel.connection != ConnectionState::Connected {
+                    panel.agent_wrote_alone.retain(|path| !done.contains(path));
+                    if redo {
+                        panel.agent_wrote_alone.extend(done.iter().cloned());
+                    }
+                }
                 // The team got the run's version of these; it gets this one too.
                 panel.auto_sync_run_files(done, cx);
             })
@@ -12312,6 +12341,10 @@ impl BlueprintPanel {
         if self.connection != ConnectionState::Connected {
             return;
         }
+        let wrote_alone = std::mem::take(&mut self.agent_wrote_alone);
+        if !wrote_alone.is_empty() {
+            self.remind_to_sync(wrote_alone, cx);
+        }
         let new_paths: Vec<String> = collab_sync_indicator::agent_edited_paths(cx)
             .into_iter()
             .filter(|path| !is_sensitive_path(path) && self.reminded_agent_paths.insert(path.clone()))
@@ -12328,14 +12361,17 @@ impl BlueprintPanel {
 
     fn remind_to_sync(&mut self, written: Vec<String>, cx: &mut Context<Self>) {
         if self.connection != ConnectionState::Connected {
+            self.agent_wrote_alone.extend(written);
             return;
         }
         let before = self.unsynced_agent_paths.len();
-        self.unsynced_agent_paths.extend(
-            written
-                .into_iter()
-                .filter(|path| self.agent_written_paths.contains(path)),
-        );
+        let waiting: Vec<String> = written
+            .into_iter()
+            .filter(|path| self.agent_written_paths.contains(path))
+            // The team may have it by now.
+            .filter(|path| self.team_versions.get(path).is_none_or(|team| self.project_file_text(path, cx).as_deref() != Some(&**team)))
+            .collect();
+        self.unsynced_agent_paths.extend(waiting);
         self.unsynced_agent_paths.sort();
         self.unsynced_agent_paths.dedup();
         // A file that's gone again (its change was rejected) is nothing to send.
@@ -12400,6 +12436,7 @@ impl BlueprintPanel {
     fn clear_unsynced_prompt(&mut self, path: &str, cx: &mut Context<Self>) {
         let before = self.unsynced_agent_paths.len();
         self.unsynced_agent_paths.retain(|unsynced| unsynced != path);
+        self.agent_wrote_alone.retain(|unsynced| unsynced != path);
         if self.unsynced_agent_paths.len() != before {
             cx.notify();
         }
@@ -19371,9 +19408,17 @@ impl BlueprintPanel {
                             )
                         } else {
                             this.child(
-                                IconButton::new(SharedString::from(format!("blueprint_run_pr_{run}")), IconName::PullRequest)
-                                    .icon_size(IconSize::XSmall)
-                                    .icon_color(if sent_as.is_some() { Color::Accent } else { Color::Muted })
+                                // In words: it is the step from "the AI is
+                                // done" to the project's own checks and deploy.
+                                Button::new(SharedString::from(format!("blueprint_run_pr_{run}")), "Pull request")
+                                    .start_icon(
+                                        Icon::new(IconName::PullRequest)
+                                            .size(IconSize::XSmall)
+                                            .color(if sent_as.is_some() { Color::Accent } else { Color::Muted }),
+                                    )
+                                    .label_size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .style(ButtonStyle::Subtle)
                                     .tooltip(Tooltip::text(match &sent_as {
                                         Some(branch) => format!("Sent as {branch} · send again"),
                                         None => "Open a pull request with these files".to_string(),
