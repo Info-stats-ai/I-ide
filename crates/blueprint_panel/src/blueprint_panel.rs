@@ -6,6 +6,7 @@ mod deploy;
 mod file_patch;
 mod mcp_server;
 mod pull_request;
+mod team_ai;
 mod team_code;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -2309,6 +2310,22 @@ enum BlueprintMessage {
     AgentIntent { path: String, agent: String, changes: Vec<WireIntentChange> },
     // "Hold on": asks `to`'s agent to stop changing `names` in `path`.
     IntentHold { to: String, path: String, names: Vec<String> },
+    // Whether this person's app can make the team's AI calls (see `team_ai`).
+    AiReady { ready: bool },
+    // This app took an `ai_call` and is working on it.
+    AiTaken { call_id: u64 },
+    // What came of it: the model's text, or why there is none.
+    AiAnswer {
+        call_id: u64,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    },
     // The git branch this person's project is on now, and whether they share
     // changes with teammates on other branches (as context).
     SetBranch {
@@ -2549,7 +2566,7 @@ pub struct SessionMetrics {
     pub agent_collisions: u64,
     pub llm_calls: u64,
     pub estimated_cost_usd: f64,
-    // The shared AI key: what this session used today, and its daily cap.
+    // The team's AI: what it cost in this session today, and its daily cap.
     #[serde(default)]
     pub spent_today_usd: f64,
     #[serde(default)]
@@ -2617,6 +2634,20 @@ fn unframe(bytes: &[u8]) -> Option<String> {
     String::from_utf8(text).ok()
 }
 
+impl BlueprintMessage {
+    fn ai_failed(call_id: u64, error: String) -> Self {
+        Self::AiAnswer {
+            call_id,
+            text: String::new(),
+            error: Some(error),
+            model: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+        }
+    }
+}
+
 /// Server-originated messages the client never sends itself, so they aren't
 /// part of `BlueprintMessage`. `Snapshot` only names the fields this panel
 /// cares about; serde ignores the rest (contracts/intents/files — files
@@ -2628,6 +2659,9 @@ enum ServerNotice {
     BlueprintUpdate {
         content: String,
     },
+    // The server asks this app, its session's owner's, to make one AI call
+    // for the team (see `team_ai`).
+    AiCall(team_ai::TeamAiCall),
     Snapshot {
         // What the server handles, e.g. "file_patch".
         #[serde(default)]
@@ -4122,6 +4156,13 @@ pub struct BlueprintPanel {
     server_has_safeguards: bool,
     // The server answers "may this agent change this code?" before it does.
     server_confirms_claims: bool,
+    // The server runs the team's AI on the session owner's key when their app
+    // offers it; whether this one has, the calls it's working on, and whether
+    // its owner was told.
+    server_uses_owner_ai: bool,
+    team_ai_offered: bool,
+    team_ai_calls: HashMap<u64, Task<()>>,
+    team_ai_told: bool,
     /// This person picked how commands run; until then it's the sandbox.
     run_mode_chosen: bool,
     /// They were told once that commands run without asking.
@@ -4434,7 +4475,7 @@ impl BlueprintPanel {
 
             let model_registry_subscription = cx.subscribe(
                 &LanguageModelRegistry::global(cx),
-                |_, _, event: &language_model::Event, cx| {
+                |panel: &mut Self, _, event: &language_model::Event, cx| {
                     if matches!(
                         event,
                         language_model::Event::ProviderStateChanged(_)
@@ -4442,6 +4483,7 @@ impl BlueprintPanel {
                             | language_model::Event::DefaultModelChanged
                     ) {
                         choose_default_model(cx);
+                        panel.offer_team_ai(cx);
                         cx.notify();
                     }
                 },
@@ -4698,6 +4740,10 @@ impl BlueprintPanel {
                 decision_check: None,
                 server_has_safeguards: false,
                 server_confirms_claims: false,
+                server_uses_owner_ai: false,
+                team_ai_offered: false,
+                team_ai_calls: HashMap::default(),
+                team_ai_told: false,
                 server_takes_whole_files: false,
                 server_takes_file_parts: false,
                 incoming_file_parts: HashMap::default(),
@@ -4828,8 +4874,9 @@ impl BlueprintPanel {
                         log::debug!("I-mode: {} not available: {error}", provider_name.0);
                     }
                 }
-                this.update(cx, |_, cx| {
+                this.update(cx, |panel: &mut Self, cx| {
                     choose_default_model(cx);
+                    panel.offer_team_ai(cx);
                     cx.notify();
                 })
                 .ok();
@@ -17747,7 +17794,7 @@ impl BlueprintPanel {
         let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
             self.push_system_message(
                 "No AI model configured — set one up in Agent Settings, or type \"@agent blueprint\" \
-                 in chat instead (uses the session's shared key, no local setup needed)."
+                 in chat instead (it runs on the session owner's key, no setup of your own needed)."
                     .into(),
                 cx,
             );
@@ -17948,8 +17995,7 @@ impl BlueprintPanel {
     /// blueprint" chat trigger is. Deliberately not BYOK like
     /// `generate_reference`: triage needs every synced file across the
     /// *whole* session, which only the server's `Hub` already aggregates,
-    /// so it spends the shared key the same way that legacy path does —
-    /// a real asymmetry, not an oversight.
+    /// so it runs as a team call, on the session owner's key (see `team_ai`).
     fn run_triage(&mut self, cx: &mut Context<Self>) {
         let AuthState::LoggedIn { user_id, .. } = &self.auth else {
             self.push_system_message("Sign in first.".into(), cx);
@@ -18388,6 +18434,10 @@ impl BlueprintPanel {
                     self.server_compresses = features.iter().any(|feature| feature == "zstd_frames");
                     self.server_has_safeguards = features.iter().any(|feature| feature == "context_safeguards");
                     self.server_confirms_claims = features.iter().any(|feature| feature == "claim_requests");
+                    self.server_uses_owner_ai = features.iter().any(|feature| feature == "owner_ai");
+                    // A new connection knows nothing of what the last one was told.
+                    self.team_ai_offered = false;
+                    self.team_ai_calls.clear();
                     self.server_takes_whole_files = features.iter().any(|feature| feature == "file_blob");
                     self.server_takes_file_parts = features.iter().any(|feature| feature == "file_blob_parts");
                     if self.server_confirms_claims {
@@ -18505,6 +18555,7 @@ impl BlueprintPanel {
                     if let Some(owner_id) = owner_id {
                         self.is_owner = self.is_own_sender(&owner_id);
                     }
+                    self.offer_team_ai(cx);
                     // The team AI's switch is gone from the menu: a session
                     // that still had it on is switched off by its owner's
                     // app, so none is left with a listener nobody can stop.
@@ -18609,6 +18660,7 @@ impl BlueprintPanel {
                     }
                     self.send_saved_while_offline(offline, cx);
                 }
+                ServerNotice::AiCall(call) => self.make_team_ai_call(call, cx),
                 ServerNotice::SessionFiles { files, truncated } => {
                     self.catch_up_on_team_files(files, truncated, cx);
                 }
@@ -19399,6 +19451,9 @@ impl BlueprintPanel {
             | Ok(BlueprintMessage::FilePreview { .. })
             | Ok(BlueprintMessage::AgentIntent { .. })
             | Ok(BlueprintMessage::IntentHold { .. })
+            | Ok(BlueprintMessage::AiReady { .. })
+            | Ok(BlueprintMessage::AiTaken { .. })
+            | Ok(BlueprintMessage::AiAnswer { .. })
             | Ok(BlueprintMessage::SetBranch { .. })
             | Ok(BlueprintMessage::FileConflict { .. })
             | Ok(BlueprintMessage::SetAgentListens { .. })
@@ -24795,27 +24850,26 @@ impl BlueprintPanel {
                         }),
                     )
                     .when(self.metrics.estimated_cost_usd > 0.0, |this| this.child(
-                        // Explicitly "Shared key" — this is blueprint-server's
-                        // own spend, not the viewer's. `local_usage_cost_usd`
-                        // below is the other half, and the two must never be
-                        // added together: they're different money, from
-                        // different keys, tracked in different places.
+                        // What the team's AI cost this session, on its owner's
+                        // key or the server's. Never add it to
+                        // `local_usage_cost_usd` below: for the owner, part of
+                        // this is already in there.
                         {
                             let (spent, cap) = (self.metrics.spent_today_usd, self.metrics.daily_cap_usd);
                             let (text, color) = if cap <= 0.0 {
-                                (format!("Shared AI: {}", dollars(self.metrics.estimated_cost_usd)), Color::Muted)
+                                (format!("Team AI: {}", dollars(self.metrics.estimated_cost_usd)), Color::Muted)
                             } else if spent >= cap {
-                                (format!("Shared AI: today's ${cap:.2} limit reached"), Color::Error)
+                                (format!("Team AI: today's ${cap:.2} limit reached"), Color::Error)
                             } else if spent >= cap * 0.8 {
-                                (format!("Shared AI today: {} of ${cap:.2}", dollars(spent)), Color::Warning)
+                                (format!("Team AI today: {} of ${cap:.2}", dollars(spent)), Color::Warning)
                             } else {
-                                (format!("Shared AI today: {} of ${cap:.2}", dollars(spent)), Color::Muted)
+                                (format!("Team AI today: {} of ${cap:.2}", dollars(spent)), Color::Muted)
                             };
                             h_flex()
                                 .id("blueprint_shared_ai_cost")
                                 .child(Label::new(text).size(LabelSize::XSmall).color(color))
                                 .tooltip(Tooltip::text(
-                                    "The team's shared AI",
+                                    "Tasks, summaries, triage and @agent, on the session owner's AI key",
                                 ))
                         },
                     )),
@@ -33025,6 +33079,73 @@ mod tests {
         panel.update(cx, |panel, cx| panel.share_file("web/new.js".into(), "fresh\n".into(), true, cx));
         cx.run_until_parked();
         assert_eq!(panel.read_with(cx, |panel, _| card(panel, "web/new.js")), Some((1, 0, true)));
+    }
+
+    #[gpui::test]
+    async fn the_teams_ai_runs_on_the_owners_key_and_only_theirs(cx: &mut gpui::TestAppContext) {
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx).expect("panel"));
+        let fake = cx.update(|_, cx| language_model::LanguageModelRegistry::test(cx));
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded();
+        let mut sent = move || -> Vec<serde_json::Value> {
+            std::iter::from_fn(|| outgoing_rx.try_recv().ok())
+                .map(|text: String| serde_json::from_str::<serde_json::Value>(&text).expect("json"))
+                .filter(|message| message["type"].as_str().is_some_and(|kind| kind.starts_with("ai_")))
+                .collect()
+        };
+        let call = |id: u64| {
+            format!(
+                r#"{{"type":"ai_call","call_id":{id},"purpose":"tasks","system":"Plan it.","max_tokens":4096,
+                    "messages":[{{"role":"user","content":"Who does what?"}}]}}"#
+            )
+        };
+        panel.update(cx, |panel, cx| {
+            panel.outgoing = Some(outgoing_tx);
+            panel.connection = ConnectionState::Connected;
+            panel.server_uses_owner_ai = true;
+            panel.is_owner = false;
+            panel.offer_team_ai(cx);
+            panel.handle_incoming_text(call(1), cx);
+        });
+        cx.run_until_parked();
+        let messages = sent();
+        assert_eq!(messages.len(), 1, "a teammate offers nothing: {messages:?}");
+        assert_eq!((messages[0]["type"].as_str(), messages[0]["call_id"].as_u64()), (Some("ai_answer"), Some(1)));
+        assert!(messages[0]["error"].is_string(), "and turns down a call that isn't theirs");
+        assert!(fake.pending_completions().is_empty(), "their key is never used");
+
+        panel.update(cx, |panel, cx| {
+            panel.is_owner = true;
+            panel.offer_team_ai(cx);
+            panel.offer_team_ai(cx);
+            panel.handle_incoming_text(call(2), cx);
+        });
+        cx.run_until_parked();
+        let messages = sent();
+        let kinds: Vec<_> = messages.iter().filter_map(|message| message["type"].as_str()).collect();
+        assert_eq!(kinds, ["ai_ready", "ai_taken"], "the owner offers once, and takes the call");
+        assert_eq!(messages[0]["ready"], true);
+
+        let asked = fake.pending_completions().pop().expect("the owner's model is asked");
+        assert!(asked.tools.is_empty());
+        let model = cx.update(|_, cx| team_ai::team_model(None, cx)).expect("a model").1;
+        fake.send_text(&model, &asked, "Alice does the cart.");
+        fake.end_stream(&model, &asked);
+        cx.run_until_parked();
+        let messages = sent();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["text"], "Alice does the cart.");
+        assert_eq!(messages[0]["call_id"], 2);
+        assert!(messages[0].get("error").is_none());
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.team_ai_calls.is_empty());
+            let told = panel
+                .conversation
+                .iter()
+                .filter(|entry| matches!(entry, ConversationEntry::Notice { text, .. } if text.contains("runs on your AI key")))
+                .count();
+            assert_eq!(told, 1, "the owner is told whose key it is");
+        });
     }
 
     #[gpui::test]
