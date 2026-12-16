@@ -25468,11 +25468,17 @@ impl BlueprintPanel {
                         }))
                     }),
             )
+            // In a narrow panel (five columns on a laptop) a long model name
+            // is cut short; the send button always stays in view.
             .child(
                 h_flex()
                     .gap_1()
-                    .when(current.is_some(), |this| this.child(self.render_model_picker(cx)))
-                    .child(self.render_send_button(cx)),
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .when(current.is_some(), |this| {
+                        this.child(div().min_w_0().flex_shrink(1.).overflow_hidden().child(self.render_model_picker(cx)))
+                    })
+                    .child(div().flex_none().child(self.render_send_button(cx))),
             )
     }
 
@@ -25575,6 +25581,7 @@ impl BlueprintPanel {
             .trigger(
                 Button::new("blueprint_model_picker_trigger", current_label)
                     .label_size(LabelSize::Small)
+                    .truncate(true)
                     .color(Color::Muted)
                     .when_some(provider_icon, |this, icon| {
                         this.start_icon(
