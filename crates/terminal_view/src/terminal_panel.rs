@@ -1027,13 +1027,18 @@ impl TerminalPanel {
                         )
                     }));
 
+                    // Put away again before its shell was up: it stays away.
+                    let put_away = opened_with_panel
+                        && terminal_panel.upgrade().is_some_and(|panel| !panel.read(cx).active);
                     let in_panel = panel_focus.contains_focused(window, cx)
                         || pane.focus_handle(cx).contains_focused(window, cx);
                     let moved_on = opened_with_panel && !in_panel && window.focused(cx).is_some();
                     let take_focus = reveal_strategy == RevealStrategy::Always
                         && !workspace.has_active_modal(window, cx)
-                        && !moved_on;
+                        && !moved_on
+                        && !put_away;
                     match reveal_strategy {
+                        _ if put_away => {}
                         RevealStrategy::Always if take_focus => {
                             workspace.focus_panel::<Self>(window, cx);
                         }
@@ -1741,6 +1746,10 @@ impl Focusable for TerminalPanel {
 const SIDE_COLUMN_WIDTH: f32 = 360.;
 
 impl Panel for TerminalPanel {
+    fn layout_role(&self) -> workspace::dock::PanelRole {
+        workspace::dock::PanelRole::Terminal
+    }
+
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         self.active_pane.focus_handle(cx)
     }

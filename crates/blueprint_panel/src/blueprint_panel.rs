@@ -22631,6 +22631,10 @@ impl BlueprintPanel {
         self.show_track(window, cx);
     }
 
+    pub fn in_session(&self) -> bool {
+        self.current_session_id.is_some() || self.connection != ConnectionState::Disconnected
+    }
+
     /// Opens Track beside Team activity if it isn't open.
     pub fn show_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_track_state(cx);
@@ -30127,6 +30131,10 @@ impl BlueprintPanel {
             return;
         }
         self.activity_opened_for = Some(session_id);
+        // Side by side, Track is a column of its own from the start.
+        if workspace::SideBySideLayout::is_on(cx) {
+            self.show_track(window, cx);
+        }
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {
             workspace
@@ -30580,6 +30588,10 @@ impl Panel for TeamActivityPanel {
     // In the side-by-side layout it shows instead of the code, never beside it.
     fn layout_role(&self) -> workspace::dock::PanelRole {
         workspace::dock::PanelRole::Overview
+    }
+
+    fn layout_ready(&self, cx: &App) -> bool {
+        self.blueprint.read(cx).in_session()
     }
 
     fn persistent_name() -> &'static str {

@@ -42,10 +42,12 @@ pub enum PanelRole {
     Other,
     /// The file list, which leads the left side.
     Files,
-    /// A second chat, which takes the file list's place while it is open.
+    /// A second chat, which sits between the file list and the team's activity.
     SecondChat,
     /// What the team is doing. It shows instead of the code, never beside it.
     Overview,
+    /// The terminal, which makes room when the left side takes three columns.
+    Terminal,
 }
 
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
@@ -120,6 +122,11 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn layout_role(&self) -> PanelRole {
         PanelRole::Other
     }
+    /// Whether the side-by-side layout may bring this panel out by itself:
+    /// the team's activity has nothing to show outside a session.
+    fn layout_ready(&self, _cx: &App) -> bool {
+        true
+    }
     /// Returns metadata describing how to hide this panel's button from the
     /// status bar by writing to user settings. Implementors should return
     /// `None` if the panel button cannot be hidden through settings.
@@ -160,6 +167,7 @@ pub trait PanelHandle: Send + Sync {
     fn is_agent_panel(&self, cx: &App) -> bool;
     fn wants_own_column(&self, cx: &App) -> bool;
     fn layout_role(&self, cx: &App) -> PanelRole;
+    fn layout_ready(&self, cx: &App) -> bool;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
     fn move_to_next_position(&self, window: &mut Window, cx: &mut App) {
         let current_position = self.position(window, cx);
@@ -302,6 +310,10 @@ where
         self.read(cx).layout_role()
     }
 
+    fn layout_ready(&self, cx: &App) -> bool {
+        self.read(cx).layout_ready(cx)
+    }
+
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem> {
         self.read(cx).hide_button_setting(cx)
     }
@@ -320,6 +332,17 @@ impl From<&dyn PanelHandle> for AnyView {
 struct DraggedDockStack;
 
 impl Render for DraggedDockStack {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// Dragged to move the line between the file list and the two columns
+/// beside it.
+#[derive(Clone)]
+struct DraggedDockEdge;
+
+impl Render for DraggedDockEdge {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         gpui::Empty
     }
@@ -352,6 +375,9 @@ pub struct Dock {
     /// A second panel kept in view in a side dock, so opening one panel
     /// (e.g. Git) doesn't hide the one already there (e.g. I-mode).
     stacked_panel_index: Option<usize>,
+    /// A third one, only in the side-by-side layout: the file list, the
+    /// second chat and the team's activity are then three columns.
+    third_panel_index: Option<usize>,
     /// Whether the stacked panel sits above the active one.
     stacked_on_top: bool,
     /// Share of the dock's height the top panel gets when two are stacked.
@@ -526,6 +552,7 @@ impl Dock {
                 panel_entries: Default::default(),
                 active_panel_index: None,
                 stacked_panel_index: None,
+                third_panel_index: None,
                 stacked_on_top: true,
                 stack_split: STACK_DEFAULT_SPLIT,
                 is_open: false,
@@ -662,6 +689,9 @@ impl Dock {
             }
             if let Some(stacked) = self.stacked_entry() {
                 stacked.panel.set_active(open, window, cx);
+            }
+            if let Some(third) = self.third_panel_index.and_then(|third| self.panel_entries.get(third)) {
+                third.panel.set_active(open, window, cx);
             }
 
             cx.notify();
@@ -883,6 +913,11 @@ impl Dock {
         {
             *stacked_index += 1;
         }
+        if let Some(third_index) = self.third_panel_index.as_mut()
+            && *third_index >= index
+        {
+            *third_index += 1;
+        }
         let size_state = panel.read(cx).initial_size_state(window, cx);
 
         self.panel_entries.insert(
@@ -989,6 +1024,17 @@ impl Dock {
             .iter()
             .position(|entry| entry.panel.panel_id() == Entity::entity_id(panel))
         {
+            // A third column takes the place of one that leaves.
+            if Some(panel_ix) == self.third_panel_index {
+                self.third_panel_index = None;
+            } else if Some(panel_ix) == self.stacked_panel_index {
+                self.stacked_panel_index = self.third_panel_index.take().or(self.stacked_panel_index);
+            }
+            if let Some(third_index) = self.third_panel_index.as_mut()
+                && *third_index > panel_ix
+            {
+                *third_index -= 1;
+            }
             if let Some(stacked_index) = self.stacked_panel_index {
                 match panel_ix.cmp(&stacked_index) {
                     std::cmp::Ordering::Less => self.stacked_panel_index = Some(stacked_index - 1),
@@ -1009,6 +1055,7 @@ impl Dock {
                         match self.stacked_panel_index.take() {
                             Some(stacked) => {
                                 self.active_panel_index = Some(stacked);
+                                self.stacked_panel_index = self.third_panel_index.take();
                             }
                             None => {
                                 self.active_panel_index = None;
@@ -1062,6 +1109,26 @@ impl Dock {
                 cx.notify();
                 return;
             }
+            if Some(panel_ix) == self.third_panel_index {
+                self.third_panel_index = self.active_panel_index;
+                self.active_panel_index = Some(panel_ix);
+                cx.notify();
+                return;
+            }
+            if self.makes_a_third_column(panel_ix, cx) {
+                self.third_panel_index = self.stacked_panel_index;
+                self.stacked_panel_index = self.active_panel_index;
+                self.active_panel_index = Some(panel_ix);
+                if let Some(entry) = self.panel_entries.get(panel_ix) {
+                    entry.panel.set_active(true, window, cx);
+                }
+                cx.notify();
+                return;
+            }
+            // Anything else opened over three columns goes beside the files.
+            if let Some(files) = self.edge_index(cx) {
+                self.show_panels(files, None, window, cx);
+            }
 
             let stacks = self.stacks_panels(cx)
                 && self.is_open
@@ -1109,9 +1176,9 @@ impl Dock {
     /// it, when that isn't simply the one in front. The file list stays
     /// (the owner of I, 2026-12-13: "files always stay"): your own AI chat
     /// and the team's activity take turns beside it. The side-by-side
-    /// layout keeps its own rule, the file list or the second chat, never
-    /// both (`Workspace::keep_side_by_side`); there, as before, the narrow
-    /// panel gives way and the full-height one keeps its column.
+    /// layout has room for all three (`makes_a_third_column`); for any other
+    /// panel the narrow one gives way there and the full-height one keeps
+    /// its column.
     fn gives_way_to_a_third(&self, active: usize, stacked: usize, cx: &App) -> Option<usize> {
         let tall = |index: usize| self.panel_entries.get(index).is_some_and(|entry| entry.panel.wants_own_column(cx));
         if !crate::SideBySideLayout::is_on(cx) {
@@ -1124,6 +1191,44 @@ impl Dock {
             }
         }
         (tall(active) && !tall(stacked)).then_some(stacked)
+    }
+
+    /// In the side-by-side layout the file list, the second chat and the
+    /// team's activity all show: opening the one that is missing adds a
+    /// column (the owner of I, 2026-12-15: the chat must not hide the files).
+    fn makes_a_third_column(&self, panel_ix: usize, cx: &App) -> bool {
+        if !crate::SideBySideLayout::is_on(cx) || !self.is_open || self.third_panel_index.is_some() {
+            return false;
+        }
+        let (Some(active), Some(stacked)) = (self.active_panel_index, self.stacked_panel_index()) else {
+            return false;
+        };
+        let opened = [panel_ix, active, stacked].map(|index| self.panel_role(index, cx));
+        [PanelRole::Files, PanelRole::SecondChat, PanelRole::Overview].iter().all(|role| opened.contains(role))
+    }
+
+    pub fn panel_is_layout_ready(&self, panel_ix: usize, cx: &App) -> bool {
+        self.panel_entries.get(panel_ix).is_some_and(|entry| entry.panel.layout_ready(cx))
+    }
+
+    /// The panels on screen here, the one in front first.
+    pub fn visible_panel_indices(&self) -> Vec<usize> {
+        if !self.is_open {
+            return Vec::new();
+        }
+        [self.active_panel_index, self.stacked_panel_index(), self.third_panel_index].into_iter().flatten().collect()
+    }
+
+    /// Back to two columns, when the side-by-side layout is switched off.
+    pub fn drop_third_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.third_panel_index.is_none() {
+            return;
+        }
+        let files = self.visible_panel_indices().into_iter().find(|index| self.panel_role(*index, cx) == PanelRole::Files);
+        if let Some(active) = self.active_panel_index {
+            let other = files.filter(|files| *files != active).or(self.stacked_panel_index);
+            self.show_panels(active, other, window, cx);
+        }
     }
 
     /// Side docks show up to two panels, one above the other; the bottom dock
@@ -1148,6 +1253,12 @@ impl Dock {
         if !self.is_open {
             return None;
         }
+        // Three columns: the file list is the first (`edge_index`), these
+        // are the other two.
+        if self.edge_index(cx).is_some() {
+            let find = |role| self.visible_panel_indices().into_iter().find(|index| self.panel_role(*index, cx) == role);
+            return Some((find(PanelRole::SecondChat)?, find(PanelRole::Overview)?));
+        }
         let active = self.active_panel_index?;
         let stacked = self.stacked_panel_index.filter(|stacked| *stacked != active)?;
         // The team's activity sits next to the code, with the file list or
@@ -1169,11 +1280,28 @@ impl Dock {
         }
     }
 
-    /// The width of the panel at the window's edge when two sit side by side.
+    /// The file list at the window's edge, when it has two columns beside it.
+    fn edge_index(&self, cx: &App) -> Option<usize> {
+        self.third_panel_index?;
+        self.visible_panel_indices().into_iter().find(|index| self.panel_role(*index, cx) == PanelRole::Files)
+    }
+
+    fn column_width(&self, index: usize, window: &Window, cx: &App) -> Option<Pixels> {
+        let entry = self.panel_entries.get(index)?;
+        Some(entry.size_state.size.unwrap_or_else(|| entry.panel.default_size(window, cx)))
+    }
+
+    /// The width of everything but the panel next to the editor, when two
+    /// or three sit side by side.
     pub fn beside_outer_width(&self, window: &Window, cx: &App) -> Option<Pixels> {
         let (outer, _) = self.beside_indices(cx)?;
-        let entry = self.panel_entries.get(outer)?;
-        Some(entry.size_state.size.unwrap_or_else(|| entry.panel.default_size(window, cx)))
+        let edge = self.edge_index(cx).and_then(|edge| self.column_width(edge, window, cx));
+        Some(self.column_width(outer, window, cx)? + edge.unwrap_or_default())
+    }
+
+    /// How many full-height columns show here.
+    pub fn column_count(&self, cx: &App) -> usize {
+        if self.beside_indices(cx).is_none() { 1 } else { self.visible_panel_indices().len() }
     }
 
     /// The panel the dock's own edge resizes: the one next to the editor.
@@ -1188,9 +1316,9 @@ impl Dock {
 
     /// Whether the panel is on screen in this dock, alone or stacked.
     pub fn is_panel_visible(&self, panel_id: EntityId) -> bool {
-        self.is_open
-            && (self.active_panel_entry().is_some_and(|entry| entry.panel.panel_id() == panel_id)
-                || self.stacked_entry().is_some_and(|entry| entry.panel.panel_id() == panel_id))
+        self.visible_panel_indices()
+            .into_iter()
+            .any(|index| self.panel_entries.get(index).is_some_and(|entry| entry.panel.panel_id() == panel_id))
     }
 
     /// The second panel on screen, when the dock shows two.
@@ -1208,19 +1336,15 @@ impl Dock {
 
     /// Whether a panel of this kind is on screen here.
     pub fn role_is_visible(&self, role: PanelRole, cx: &App) -> bool {
-        self.is_open
-            && [self.active_panel_index, self.stacked_panel_index()]
-                .into_iter()
-                .flatten()
-                .any(|index| self.panel_role(index, cx) == role)
+        self.visible_panel_indices().into_iter().any(|index| self.panel_role(index, cx) == role)
     }
 
     /// Puts exactly these panels on screen: `active` alone, or with `other`
     /// beside it. Nothing happens when that is what shows already.
     pub fn show_panels(&mut self, active: usize, other: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let other = other.filter(|other| *other != active);
-        let before = [self.active_panel_index, self.stacked_panel_index()];
-        if before == [Some(active), other] {
+        let before = [self.active_panel_index, self.stacked_panel_index(), self.third_panel_index.take()];
+        if before == [Some(active), other, None] {
             return;
         }
         for index in before.into_iter().flatten() {
@@ -1238,6 +1362,12 @@ impl Dock {
         {
             entry.panel.set_active(true, window, cx);
         }
+        if let Some(other) = other
+            && !before.contains(&Some(other))
+            && let Some(entry) = self.panel_entries.get(other)
+        {
+            entry.panel.set_active(true, window, cx);
+        }
         cx.notify();
     }
 
@@ -1252,11 +1382,13 @@ impl Dock {
         let Some(stacked) = self.stacked_panel_index else {
             return false;
         };
-        if panel_ix == stacked {
-            self.stacked_panel_index = None;
+        if Some(panel_ix) == self.third_panel_index {
+            self.third_panel_index = None;
+        } else if panel_ix == stacked {
+            self.stacked_panel_index = self.third_panel_index.take();
         } else if Some(panel_ix) == self.active_panel_index {
             self.active_panel_index = Some(stacked);
-            self.stacked_panel_index = None;
+            self.stacked_panel_index = self.third_panel_index.take();
         } else {
             return false;
         }
@@ -1528,7 +1660,7 @@ impl Dock {
     fn render_beside(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
         let (outer_ix, inner_ix) = self.beside_indices(cx)?;
         let (outer, inner) = (self.panel_entries.get(outer_ix)?, self.panel_entries.get(inner_ix)?);
-        let outer_width = self.beside_outer_width(window, cx)?;
+        let outer_width = self.column_width(outer_ix, window, cx)?;
         let colors = cx.theme().colors();
         let position = self.position;
         let column = |entry: &PanelEntry| entry.panel.to_any().cached(StyleRefinement::default().v_flex().size_full());
@@ -1580,7 +1712,7 @@ impl Dock {
             DockPosition::Right => row.child(inner_column).child(divider).child(outer_column),
             _ => row.child(outer_column).child(divider).child(inner_column),
         };
-        Some(row.on_drag_move(cx.listener(
+        let row = row.on_drag_move(cx.listener(
             move |dock, event: &gpui::DragMoveEvent<DraggedDockStack>, window, cx| {
                 let width = f32::from(event.bounds.size.width);
                 let offset = match position {
@@ -1591,17 +1723,82 @@ impl Dock {
                     dock.set_beside_outer_width(Some(px(outer)), window, cx);
                 }
             },
-        )))
+        ));
+        let Some(edge_ix) = self.edge_index(cx) else {
+            return Some(row);
+        };
+        // The file list first, then those two.
+        let edge = self.panel_entries.get(edge_ix)?;
+        let edge_width = self.column_width(edge_ix, window, cx)?;
+        let rest_width = outer_width + inner_width;
+        Some(
+            h_flex()
+                .id("dock-three-columns")
+                .size_full()
+                .child(
+                    div()
+                        .h_full()
+                        .w(edge_width)
+                        .min_w(px(BESIDE_MIN_WIDTH))
+                        .flex_grow(f32::from(edge_width))
+                        .flex_shrink(1.)
+                        .overflow_hidden()
+                        .child(column(edge)),
+                )
+                .child(
+                    div()
+                        .id("dock-edge-divider")
+                        .h_full()
+                        .w(px(5.))
+                        .flex_shrink_0()
+                        .cursor_col_resize()
+                        .border_color(colors.border)
+                        .border_l_1()
+                        .hover(|style| style.bg(colors.ghost_element_hover))
+                        .on_drag(DraggedDockEdge, |dragged, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.new(|_| dragged.clone())
+                        })
+                        .on_click(cx.listener(move |dock, event: &gpui::ClickEvent, window, cx| {
+                            if event.click_count() == 2 {
+                                dock.set_column_width(edge_ix, None, window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .h_full()
+                        .flex_grow(f32::from(rest_width))
+                        .flex_shrink(1.)
+                        .flex_basis(rest_width)
+                        .min_w(px(2. * BESIDE_MIN_WIDTH))
+                        .overflow_hidden()
+                        .child(row),
+                )
+                .on_drag_move(cx.listener(
+                    move |dock, event: &gpui::DragMoveEvent<DraggedDockEdge>, window, cx| {
+                        let max = f32::from(event.bounds.size.width) - 2. * BESIDE_MIN_WIDTH;
+                        if max >= BESIDE_MIN_WIDTH {
+                            let offset = f32::from(event.event.position.x - event.bounds.left());
+                            let width = px(offset.clamp(BESIDE_MIN_WIDTH, max));
+                            dock.set_column_width(edge_ix, Some(width), window, cx);
+                        }
+                    },
+                )),
+        )
     }
 
     /// Sets (or with `None`, resets) the width of the panel at the window's
     /// edge. The dock keeps its overall width, so the other panel takes up
     /// the difference.
     fn set_beside_outer_width(&mut self, width: Option<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((outer_ix, _)) = self.beside_indices(cx) else {
-            return;
-        };
-        let Some(entry) = self.panel_entries.get_mut(outer_ix) else {
+        if let Some((outer_ix, _)) = self.beside_indices(cx) {
+            self.set_column_width(outer_ix, width, window, cx);
+        }
+    }
+
+    fn set_column_width(&mut self, index: usize, width: Option<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.panel_entries.get_mut(index) else {
             return;
         };
         entry.size_state.size = width.map(|width| width.round());
@@ -1940,6 +2137,7 @@ impl Render for PanelButtons {
         let stacked_index = dock.stacked_entry().and(dock.stacked_panel_index);
         let is_open = dock.is_open;
         let dock_position = dock.position;
+        let third_index = dock.third_panel_index;
 
         let (menu_anchor, menu_attach) = match dock.position {
             DockPosition::Left => (Anchor::BottomLeft, Anchor::TopLeft),
@@ -1971,7 +2169,7 @@ impl Render for PanelButtons {
 
                 let in_stack = is_open
                     && stacked_index.is_some()
-                    && (Some(i) == active_index || Some(i) == stacked_index);
+                    && (Some(i) == active_index || Some(i) == stacked_index || Some(i) == third_index);
                 let is_active_button = (Some(i) == active_index && is_open) || in_stack;
                 let (action, tooltip) = if in_stack {
                     let action = dock.toggle_action();
@@ -2181,6 +2379,7 @@ pub mod test {
         pub activation_priority: u32,
         pub agent: bool,
         pub role: PanelRole,
+        pub layout_ready: bool,
     }
     actions!(test_only, [ToggleTestPanel]);
 
@@ -2199,6 +2398,7 @@ pub mod test {
                 activation_priority,
                 agent: false,
                 role: PanelRole::Other,
+                layout_ready: true,
             }
         }
 
@@ -2243,6 +2443,10 @@ pub mod test {
 
         fn layout_role(&self) -> PanelRole {
             self.role
+        }
+
+        fn layout_ready(&self, _cx: &App) -> bool {
+            self.layout_ready
         }
 
         fn activation_focus_handle(&self, cx: &App) -> FocusHandle {

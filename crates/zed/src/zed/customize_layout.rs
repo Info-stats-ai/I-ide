@@ -208,9 +208,10 @@ impl CustomizeLayout {
                 });
             }
             Choice::SideBySide => {
-                // Files, team activity, Track, the terminal and the chat as
-                // columns. A file opens where the activity was; showing the
-                // activity again takes the code's place.
+                // In a session: files, your AI chat, team activity, Track
+                // and the team chat as columns. A file opens where the
+                // activity was; showing the activity again takes the code's
+                // place. Alone, the team's columns stay away.
                 let on = !SideBySideLayout::is_on(cx);
                 set_side_by_side(on, cx);
                 let fs = workspace.read(cx).project().read(cx).fs().clone();
@@ -220,11 +221,20 @@ impl CustomizeLayout {
                 });
                 if on {
                     let chat = workspace.update(cx, |workspace, cx| {
+                        let chat = workspace.panel::<blueprint_panel::BlueprintPanel>(cx);
+                        let team = chat.filter(|chat| chat.read(cx).in_session());
+                        let own_chat = workspace.left_dock().read(cx).role_is_visible(workspace::dock::PanelRole::SecondChat, cx);
                         workspace.open_panel::<project_panel::ProjectPanel>(window, cx);
-                        workspace.open_panel::<blueprint_panel::TeamActivityPanel>(window, cx);
-                        workspace.open_panel::<blueprint_panel::BlueprintPanel>(window, cx);
-                        workspace.open_panel::<terminal_view::terminal_panel::TerminalPanel>(window, cx);
-                        workspace.panel::<blueprint_panel::BlueprintPanel>(cx)
+                        if team.is_some() {
+                            workspace.open_panel::<blueprint_panel::TeamActivityPanel>(window, cx);
+                            workspace.open_panel::<blueprint_panel::BlueprintPanel>(window, cx);
+                        }
+                        // Five columns at most: with your AI chat open there
+                        // is no room for the terminal.
+                        if !own_chat {
+                            workspace.open_panel::<terminal_view::terminal_panel::TerminalPanel>(window, cx);
+                        }
+                        team
                     });
                     if let Some(chat) = chat {
                         chat.update(cx, |chat, cx| chat.show_track(window, cx));

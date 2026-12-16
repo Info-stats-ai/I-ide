@@ -5172,7 +5172,7 @@ impl Panel for AgentPanel {
         true
     }
 
-    // In the side-by-side layout it takes the file list's place while open.
+    // In the side-by-side layout it sits between the files and the activity.
     fn layout_role(&self) -> workspace::dock::PanelRole {
         workspace::dock::PanelRole::SecondChat
     }
