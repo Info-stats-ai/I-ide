@@ -2405,6 +2405,7 @@ dependencies = [
  "settings",
  "sha2",
  "similar",
+ "task",
  "telemetry",
  "tempfile",
  "terminal",

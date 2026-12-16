@@ -2,6 +2,7 @@ mod breaking_changes;
 mod chunks;
 mod cloud_run;
 mod crdt_wire;
+mod deploy;
 mod file_patch;
 mod mcp_server;
 mod pull_request;
@@ -1010,6 +1011,26 @@ struct RunFileChange {
     path: String,
     before: Option<String>,
     after: String,
+}
+
+/// Putting the project live: the ways found, and how far along it is.
+struct DeployCard {
+    targets: Vec<deploy::Target>,
+    chosen: usize,
+    step: DeployStep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeployStep {
+    /// Reading the project's files, or asking the host's tool who is signed in.
+    Looking,
+    /// Not set up for any host: the person picks one for their AI to set up.
+    Pick,
+    NoTool,
+    SignIn,
+    Ready,
+    /// In the terminal now: signing in, or deploying.
+    Running { signing_in: bool },
 }
 
 /// What one AI run changed, kept so one click puts it back.
@@ -3698,6 +3719,8 @@ pub struct BlueprintPanel {
     // answer there put it: shown in the empty message box, taken with Tab.
     next_messages: HashMap<String, String>,
     pr_asked: Option<u64>,
+    // Putting the project live, while its card is open.
+    deploy_card: Option<DeployCard>,
     pr_sending: Option<u64>,
     pr_sent: HashMap<u64, String>,
     // The last run started from this person's phone that changed files:
@@ -4530,6 +4553,7 @@ impl BlueprintPanel {
                     .filter(|cap| CLOUD_RUN_CAPS.contains(cap))
                     .unwrap_or(CLOUD_RUN_CAP_CENTS),
                 pr_asked: None,
+                deploy_card: None,
                 pr_sending: None,
                 pr_sent: HashMap::default(),
                 outside_last_run: None,
@@ -11782,6 +11806,249 @@ impl BlueprintPanel {
     /// goes through I's server.
     fn send_pull_request(&mut self, run: u64, cx: &mut Context<Self>) {
         self.send_pull_request_for(run, false, cx);
+    }
+
+    /// The Deploy card: finds how this project goes live and shows the exact
+    /// command. Nothing runs until it is clicked.
+    fn open_deploy(&mut self, cx: &mut Context<Self>) {
+        let Some((_, root)) = self.project_root(cx) else {
+            self.push_notice(NoticeTone::Info, "Open a project folder first.".into(), cx);
+            return;
+        };
+        if matches!(&self.deploy_card, Some(card) if matches!(card.step, DeployStep::Running { .. })) {
+            return;
+        }
+        telemetry::did("opened_deploy");
+        self.deploy_card = Some(DeployCard { targets: Vec::new(), chosen: 0, step: DeployStep::Looking });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let targets = cx.background_spawn(async move { deploy::targets(&root) }).await;
+            this.update(cx, |panel, cx| {
+                let Some(card) = panel.deploy_card.as_mut() else { return };
+                card.targets = targets;
+                if card.targets.is_empty() {
+                    card.step = DeployStep::Pick;
+                    cx.notify();
+                } else {
+                    panel.check_deploy_sign_in(0, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Turns the card to one of the ways found, once it is known whether
+    /// its tool is here and somebody is signed in.
+    fn check_deploy_sign_in(&mut self, chosen: usize, cx: &mut Context<Self>) {
+        let root = self.project_root(cx).map(|(_, root)| root);
+        let (Some(card), Some(root)) = (self.deploy_card.as_mut(), root) else { return };
+        let Some(target) = card.targets.get(chosen) else { return };
+        card.chosen = chosen;
+        let Some(place) = target.place else {
+            card.step = DeployStep::Ready;
+            cx.notify();
+            return;
+        };
+        card.step = DeployStep::Looking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ready = cx.background_spawn(async move { deploy::ready(place, &root, std::time::Duration::from_secs(12)) }).await;
+            this.update(cx, |panel, cx| {
+                // Another way was chosen, or the card closed, meanwhile.
+                let Some(card) = panel.deploy_card.as_mut().filter(|card| card.chosen == chosen && card.step == DeployStep::Looking) else {
+                    return;
+                };
+                card.step = match ready {
+                    deploy::Ready::Yes => DeployStep::Ready,
+                    deploy::Ready::NoTool => DeployStep::NoTool,
+                    deploy::Ready::SignedOut => DeployStep::SignIn,
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs the card's command, or its host's sign-in, in the terminal:
+    /// there it can ask its own questions, and everything it says is seen.
+    fn run_deploy(&mut self, signing_in: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.project_root(cx).map(|(_, root)| root);
+        let (Some(card), Some(root)) = (self.deploy_card.as_mut(), root) else { return };
+        let Some(target) = card.targets.get(card.chosen).cloned() else { return };
+        let (command, label) = match (signing_in, target.place) {
+            (true, Some(place)) => (place.sign_in.to_string(), format!("Sign in to {}", place.name)),
+            (true, None) => return,
+            (false, _) => (target.command.clone(), target.title()),
+        };
+        let chosen = card.chosen;
+        card.step = DeployStep::Running { signing_in };
+        if !signing_in {
+            telemetry::did("deployed");
+        }
+        cx.notify();
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let running = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.spawn_in_terminal(
+                    task::SpawnInTerminal {
+                        id: task::TaskId(format!("i-deploy: {command}")),
+                        full_label: label.clone(),
+                        label: label.clone(),
+                        command_label: command.clone(),
+                        command: Some(command),
+                        cwd: Some(root),
+                        use_new_terminal: true,
+                        reveal: task::RevealStrategy::Always,
+                        show_summary: true,
+                        show_command: true,
+                        // What is open and unsaved goes out too.
+                        save: task::SaveStrategy::All,
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            let ended = match running {
+                Ok(running) => running.await,
+                Err(_) => None,
+            };
+            this.update_in(cx, |panel, window, cx| {
+                let worked = matches!(&ended, Some(Ok(status)) if status.success());
+                if signing_in {
+                    panel.check_deploy_sign_in(chosen, cx);
+                    if !worked {
+                        panel.push_notice(NoticeTone::Problem, "The sign-in didn't finish. What it said is in the terminal.".into(), cx);
+                    }
+                    return;
+                }
+                panel.deploy_card = None;
+                let host = target.place.map(|place| format!(" to {}", place.name)).unwrap_or_default();
+                if worked {
+                    panel.push_notice(NoticeTone::Setting, format!("Deployed{host}. The address is in the terminal.").into(), cx);
+                } else {
+                    panel.push_notice(
+                        NoticeTone::Problem,
+                        format!("The deploy{host} didn't finish. What it said is in the terminal, and your AI can fix it.").into(),
+                        cx,
+                    );
+                    panel.offer_message(format!("The deploy failed: `{}`. Find out why and fix it. Don't deploy it.", target.command), window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Puts words in an empty message box for the person to send or change.
+    fn offer_message(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_input_editor.update(cx, |editor, cx| {
+            if editor.is_empty(cx) {
+                editor.set_text(text, window, cx);
+            }
+        });
+        window.focus(&self.chat_input_editor.focus_handle(cx), cx);
+    }
+
+    fn render_deploy_card(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let card = self.deploy_card.as_ref()?;
+        let target = card.targets.get(card.chosen);
+        let host = target.and_then(|target| target.place).map(|place| place.name).unwrap_or("it");
+        let say = |text: String| Label::new(text).size(LabelSize::XSmall).color(Color::Muted);
+        let title = match (card.step, target) {
+            (DeployStep::Pick, _) => "Where should it go?".to_string(),
+            (_, Some(target)) => target.title(),
+            _ => "Deploy".to_string(),
+        };
+        let close = IconButton::new("blueprint_deploy_close", IconName::Close)
+            .icon_size(IconSize::XSmall)
+            .icon_color(Color::Muted)
+            .tooltip(Tooltip::text("Close"))
+            .on_click(cx.listener(|panel, _, _, cx| {
+                panel.deploy_card = None;
+                cx.notify();
+            }));
+        let main = |id: &'static str, label: String| Button::new(id, label).style(ButtonStyle::Filled).label_size(LabelSize::Small);
+        Some(
+            v_flex()
+                .px_2()
+                .py_1p5()
+                .gap_1()
+                .bg(cx.theme().colors().editor_background)
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .child(h_flex().gap_1().child(Label::new(title).size(LabelSize::Small)).child(div().flex_1()).child(close))
+                .when_some(target.filter(|_| card.step != DeployStep::Pick), |this, target| {
+                    this.child(Label::new(target.command.clone()).size(LabelSize::XSmall).color(Color::Accent).buffer_font(cx))
+                })
+                .map(|this| match card.step {
+                    DeployStep::Looking => this.child(say("Looking…".into())),
+                    DeployStep::Pick => this
+                        .child(say("Your AI sets it up. Nothing goes live yet.".into()))
+                        .child(h_flex().flex_wrap().gap_1().children(deploy::OFFERED.iter().map(|host| {
+                            Button::new(SharedString::from(format!("blueprint_deploy_pick_{host}")), *host)
+                                .label_size(LabelSize::Small)
+                                .style(ButtonStyle::Subtle)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.deploy_card = None;
+                                    if CollabModeSetting::is_multi_user(cx) {
+                                        panel.set_compose_mode(Some(ChatMode::Agent), window, cx);
+                                    }
+                                    panel.offer_message(deploy::set_up_task(host), window, cx);
+                                    cx.notify();
+                                }))
+                        }))),
+                    DeployStep::NoTool => {
+                        let get = target.and_then(|target| target.place).map(|place| place.get).unwrap_or_default();
+                        this.child(say(format!("{host}'s own tool isn't on this computer yet."))).child(
+                            h_flex()
+                                .gap_1()
+                                .child(main("blueprint_deploy_get", "Get it".into()).on_click(move |_, _, cx| cx.open_url(get)))
+                                .child(
+                                    Button::new("blueprint_deploy_again", "Check again")
+                                        .label_size(LabelSize::Small)
+                                        .on_click(cx.listener(|panel, _, _, cx| {
+                                            let chosen = panel.deploy_card.as_ref().map(|card| card.chosen).unwrap_or(0);
+                                            panel.check_deploy_sign_in(chosen, cx);
+                                        })),
+                                ),
+                        )
+                    }
+                    DeployStep::SignIn => this.child(say(format!("Sign in on {host}'s own website. I never sees your password."))).child(
+                        h_flex().child(
+                            main("blueprint_deploy_sign_in", format!("Sign in to {host}"))
+                                .on_click(cx.listener(|panel, _, window, cx| panel.run_deploy(true, window, cx))),
+                        ),
+                    ),
+                    DeployStep::Ready => this.child(say("The project as it is on this computer goes live.".into())).child(
+                        h_flex().child(
+                            main("blueprint_deploy_go", "Deploy now".into())
+                                .on_click(cx.listener(|panel, _, window, cx| panel.run_deploy(false, window, cx))),
+                        ),
+                    ),
+                    DeployStep::Running { signing_in } => this.child(say(if signing_in {
+                        "Finish signing in, in your browser.".into()
+                    } else {
+                        "Deploying. Follow it in the terminal; it may ask you something there.".into()
+                    })),
+                })
+                // The other ways this project is set up for.
+                .when(card.targets.len() > 1 && !matches!(card.step, DeployStep::Running { .. }), |this| {
+                    this.child(h_flex().flex_wrap().gap_1().children(card.targets.iter().enumerate().filter(|(index, _)| *index != card.chosen).map(
+                        |(index, other)| {
+                            let label = other.place.map(|place| place.name).unwrap_or("Own script");
+                            Button::new(SharedString::from(format!("blueprint_deploy_other_{index}")), label)
+                                .label_size(LabelSize::XSmall)
+                                .style(ButtonStyle::Subtle)
+                                .on_click(cx.listener(move |panel, _, _, cx| panel.check_deploy_sign_in(index, cx)))
+                        },
+                    )))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Tells this person's phone how sending a pull request went.
@@ -19430,6 +19697,15 @@ impl BlueprintPanel {
                             )
                         }
                     })
+                    .when(!undone && !sending && !asking, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!("blueprint_run_deploy_{run}")), "Deploy")
+                                .label_size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .style(ButtonStyle::Subtle)
+                                .on_click(cx.listener(move |panel, _, _, cx| panel.open_deploy(cx))),
+                        )
+                    })
                     .child(
                         IconButton::new(
                             SharedString::from(format!("blueprint_run_undo_{run}")),
@@ -20369,7 +20645,15 @@ impl BlueprintPanel {
                     // One icon and a word or two per line: what it is, at a glance.
                     let line = |icon: IconName, label: &str| ui::ContextMenuEntry::new(label.to_string()).icon(icon).icon_color(Color::Muted);
                     // Your AIs and what they share, signed in or not.
-                    menu = menu.item(line(IconName::Sparkle, "AI & sharing").handler(action(SessionForm::AiSettings))).separator();
+                    menu = menu
+                        .item(line(IconName::Sparkle, "AI & sharing").handler(action(SessionForm::AiSettings)))
+                        .item(line(IconName::ArrowUp, "Deploy").handler({
+                            let weak_panel = weak_panel.clone();
+                            move |_window, cx| {
+                                weak_panel.update(cx, |panel, cx| panel.open_deploy(cx)).ok();
+                            }
+                        }))
+                        .separator();
                     if !signed_in {
                         // Both ways into a session are here too: they sign in
                         // first, then open the form.
@@ -25748,6 +26032,7 @@ impl BlueprintPanel {
                     .child(Icon::new(icon).size(IconSize::XSmall).color(icon_color))
                     .child(Label::new(text).size(LabelSize::XSmall).color(text_color).truncate())
             }))
+            .children(self.render_deploy_card(cx))
             .when(in_session && !self.unsynced_agent_paths.is_empty(), |this| {
                 let count = self.unsynced_agent_paths.len();
                 let paths = self.unsynced_agent_paths.clone();
