@@ -2204,9 +2204,13 @@ impl ConversationView {
                         let mut session_capabilities = thread_view.session_capabilities.write();
                         session_capabilities.set_available_commands(available_commands.clone());
                         session_capabilities.set_available_skills(available_skills);
-                        thread_view.message_editor.update(cx, |editor, cx| {
-                            editor.set_placeholder_text(&new_placeholder, window, cx);
-                        });
+                        drop(session_capabilities);
+                        // With Cloud on, the box says where the text goes.
+                        if !thread_view.sends_to_cloud {
+                            thread_view.message_editor.update(cx, |editor, cx| {
+                                editor.set_placeholder_text(&new_placeholder, window, cx);
+                            });
+                        }
                     });
                 }
             }

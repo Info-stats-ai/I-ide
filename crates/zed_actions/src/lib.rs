@@ -1025,7 +1025,9 @@ pub mod git_panel {
 }
 
 pub mod i_mode {
-    use gpui::actions;
+    use gpui::{Action, actions};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
 
     actions!(
         i_mode,
@@ -1038,4 +1040,13 @@ pub mod i_mode {
             SignIn,
         ]
     );
+
+    /// Gives `task` to a machine in the cloud, working on a copy of the
+    /// project. The team panel carries it out and shows how it goes.
+    #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = i_mode)]
+    #[serde(deny_unknown_fields)]
+    pub struct RunInCloud {
+        pub task: String,
+    }
 }

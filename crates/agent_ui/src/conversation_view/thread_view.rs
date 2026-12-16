@@ -609,6 +609,9 @@ pub struct ThreadView {
     pub queue_expanded: bool,
     pub editor_expanded: bool,
     pub should_be_following: bool,
+    /// What is written goes to a machine in the cloud instead of this chat's
+    /// own agent, until switched off.
+    pub(crate) sends_to_cloud: bool,
     pub editing_message: Option<usize>,
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
@@ -1049,6 +1052,7 @@ impl ThreadView {
             queue_expanded: true,
             editor_expanded: false,
             should_be_following: false,
+            sends_to_cloud: false,
             editing_message: None,
             message_queue: MessageQueue::default(),
             turn_fields: TurnFields::default(),
@@ -1815,6 +1819,9 @@ impl ThreadView {
             );
             return;
         }
+        if self.send_to_cloud(window, cx) {
+            return;
+        }
         let thread = &self.thread;
 
         if self.is_loading_contents {
@@ -2178,6 +2185,9 @@ impl ThreadView {
                 ),
                 cx,
             );
+            return;
+        }
+        if self.send_to_cloud(window, cx) {
             return;
         }
         let thread = &self.thread;
@@ -5104,6 +5114,7 @@ impl ThreadView {
                                     .gap_1()
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
+                                    .children(self.render_cloud_toggle(cx))
                                     .children(self.profile_selector.clone())
                                     .child(self.render_collab_session_toggle(cx))
                                     .map(|this| match self.config_options_view.clone() {
@@ -6375,6 +6386,70 @@ impl ThreadView {
             .on_click(|_, window, cx| {
                 window.dispatch_action(workspace::ToggleCollabSession.boxed_clone(), cx);
             })
+    }
+
+    /// Only the person's own agent has the cloud beside it: other agents
+    /// bring their own, and a subagent is not written to.
+    fn offers_cloud(&self) -> bool {
+        self.parent_session_id.is_none() && self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref()
+    }
+
+    /// Switches this chat's message box between the agent here and a machine
+    /// in the cloud. On, it says so in words, and so does the box.
+    fn render_cloud_toggle(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.offers_cloud() {
+            return None;
+        }
+        let on = self.sends_to_cloud;
+        Some(
+            ButtonLike::new("send-to-cloud")
+                .toggle_state(on)
+                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(IconName::Server).size(IconSize::Small).color(if on { Color::Accent } else { Color::Muted }))
+                        .child(Label::new("Cloud").size(LabelSize::Small).color(if on { Color::Accent } else { Color::Muted })),
+                )
+                .tooltip(move |_window, cx| {
+                    let (title, what) = if on {
+                        ("Cloud is on", "Your next message goes to a machine in the cloud. Click to write to the agent here again.")
+                    } else {
+                        ("Work in the cloud", "Gives your task to a machine of its own, on a copy of your project. Needs your Claude key.")
+                    };
+                    Tooltip::with_meta(title, None, what, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_cloud(window, cx)))
+                .into_any_element(),
+        )
+    }
+
+    fn toggle_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sends_to_cloud = !self.sends_to_cloud;
+        let placeholder = if self.sends_to_cloud {
+            "Give your AI a task for its own machine in the cloud…".to_string()
+        } else {
+            let has_commands = self.session_capabilities.read().has_slash_completions();
+            placeholder_text(self.agent_display_name.as_ref(), has_commands)
+        };
+        self.message_editor.update(cx, |editor, cx| editor.set_placeholder_text(&placeholder, window, cx));
+        self.message_editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// With Cloud on, hands what is written to the cloud and says so. The
+    /// agent here can be at work meanwhile: the machine is another one.
+    fn send_to_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.sends_to_cloud || !self.offers_cloud() {
+            return false;
+        }
+        let task = self.message_editor.read(cx).text(cx).trim().to_string();
+        if task.is_empty() {
+            return false;
+        }
+        self.message_editor.update(cx, |editor, cx| editor.clear(window, cx));
+        window.dispatch_action(zed_actions::i_mode::RunInCloud { task }.boxed_clone(), cx);
+        true
     }
 
     fn render_follow_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {

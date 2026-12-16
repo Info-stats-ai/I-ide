@@ -1710,11 +1710,7 @@ fn open_panel_at_form(workspace: &mut Workspace, form: SessionForm, window: &mut
         });
     }
     let show = move |panel: &mut BlueprintPanel, window: &mut Window, cx: &mut Context<BlueprintPanel>| {
-        if matches!(panel.auth, AuthState::LoggedIn { .. }) {
-            panel.open_session_form(form, window, cx);
-        } else {
-            panel.login(window, cx);
-        }
+        panel.start_or_join(form, window, cx);
     };
     if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
         workspace.open_panel::<BlueprintPanel>(window, cx);
@@ -1911,6 +1907,20 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, _: &zed_actions::i_mode::JoinSession, window, cx| {
             open_panel_at_form(workspace, SessionForm::Join, window, cx);
+        });
+        workspace.register_action(|workspace, action: &zed_actions::i_mode::RunInCloud, window, cx| {
+            let roots: Vec<String> = workspace
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_string_lossy().into_owned())
+                .collect();
+            let task = with_project_paths(&action.task, &roots);
+            // The work looks at the workspace, which is busy until this
+            // action is done.
+            if let Some(panel) = workspace.panel::<BlueprintPanel>(cx) {
+                window.defer(cx, move |window, cx| panel.update(cx, |panel, cx| panel.take_cloud_task(task, window, cx)));
+            }
         });
         workspace.register_action(|workspace, _: &zed_actions::i_mode::SignIn, window, cx| {
             sign_in(workspace, window, cx);
@@ -3304,6 +3314,16 @@ struct QueuedMessage {
     mode: Option<ChatMode>,
 }
 
+/// A task with the files it names written the way the project knows them: the
+/// machine in the cloud has the project, not this computer's folders.
+fn with_project_paths(task: &str, roots: &[String]) -> String {
+    roots.iter().filter(|root| root.len() > 1).fold(task.to_string(), |text, root| {
+        let root = root.trim_end_matches('/');
+        let in_a_link = root.replace(' ', "%20");
+        text.replace(&format!("file://{in_a_link}/"), "").replace(&format!("file://{root}/"), "").replace(&format!("{root}/"), "")
+    })
+}
+
 /// A message's first line, for where there is room for one.
 fn first_line_of(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_string()
@@ -4111,6 +4131,8 @@ pub struct BlueprintPanel {
     session_form: Option<SessionForm>,
     /// The New session form on screen was opened by the app, not asked for.
     session_form_offered: bool,
+    /// The form asked for before signing in, opened once that is done.
+    form_after_sign_in: Option<SessionForm>,
     session_menu_handle: PopoverMenuHandle<ContextMenu>,
     reconnect_attempts: u32,
     // The session this window left because the person opened it somewhere
@@ -4705,6 +4727,7 @@ impl BlueprintPanel {
                 partner_last: None,
                 session_form: None,
                 session_form_offered: false,
+                form_after_sign_in: None,
                 session_menu_handle: PopoverMenuHandle::default(),
                 reconnect_attempts: 0,
                 moved_session: None,
@@ -7830,10 +7853,16 @@ impl BlueprintPanel {
                         .detach_and_log_err(cx);
                         panel.set_auth(AuthState::LoggedIn { token, user_id }, cx);
                         panel.push_system_message("Logged in.".into(), cx);
-                        panel.join_pending_invite(window, cx);
+                        let form = panel.form_after_sign_in.take();
+                        if panel.pending_invite.is_some() {
+                            panel.join_pending_invite(window, cx);
+                        } else if let Some(form) = form {
+                            panel.open_session_form(form, window, cx);
+                        }
                     }
                     Err(error) => {
                         panel.set_auth(AuthState::LoggedOut, cx);
+                        panel.form_after_sign_in = None;
                         panel.auth_error = Some(format!("Sign-in failed: {error}").into());
                         cx.notify();
                     }
@@ -9595,6 +9624,26 @@ impl BlueprintPanel {
             self.chat_input_editor.update(cx, |editor, cx| editor.set_text(typing, window, cx));
         }
         self.refresh_composer_hint(window, cx);
+    }
+
+    /// A task for the cloud written in the chat on the left. It goes out
+    /// from here as if it had been typed in this panel's own box, which keeps
+    /// its mode and whatever is half written in it.
+    fn take_cloud_task(&mut self, task: String, window: &mut Window, cx: &mut Context<Self>) {
+        let text = task.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.show_panel(window, cx);
+        // A form to start a session that nobody has touched gives way.
+        if self.session_form_offered {
+            self.session_form = None;
+            self.session_form_offered = false;
+        }
+        self.queued_messages.insert(0, QueuedMessage { chat: self.active_chat.clone(), text, mode: Some(ChatMode::Cloud) });
+        // Goes now, or waits its turn behind the work under way in this chat.
+        self.send_next_queued(window, cx);
+        cx.notify();
     }
 
     /// The message box says what it will do: while this person's AI works
@@ -20277,6 +20326,18 @@ impl BlueprintPanel {
                     // Your AIs and what they share, signed in or not.
                     menu = menu.item(line(IconName::Sparkle, "AI & sharing").handler(action(SessionForm::AiSettings))).separator();
                     if !signed_in {
+                        // Both ways into a session are here too: they sign in
+                        // first, then open the form.
+                        let first_sign_in = |form: SessionForm| {
+                            let weak_panel = weak_panel.clone();
+                            move |window: &mut Window, cx: &mut App| {
+                                weak_panel.update(cx, |panel, cx| panel.start_or_join(form, window, cx)).ok();
+                            }
+                        };
+                        menu = menu
+                            .item(line(IconName::Plus, "New session").handler(first_sign_in(SessionForm::Create)))
+                            .item(line(IconName::ArrowRight, "Join").handler(first_sign_in(SessionForm::Join)))
+                            .separator();
                         let weak_panel = weak_panel.clone();
                         return menu.item(line(IconName::Person, "Sign in").handler(move |window, cx| {
                             weak_panel.update(cx, |panel, cx| panel.login(window, cx)).ok();
@@ -24693,31 +24754,10 @@ impl BlueprintPanel {
             .ok();
     }
 
-    /// Shown in an empty chat when I-mode is on and there's no session: the
-    /// two ways into one, as buttons, so nobody has to hunt through a menu.
-    fn render_start_or_join(&self, cx: &Context<Self>) -> impl IntoElement {
-        if self.moved_session.is_some() {
-            return v_flex()
-                .m_2()
-                .p_3()
-                .gap_2()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().colors().border_variant)
-                .child(Label::new("Open in your other window"))
-                .child(
-                    Label::new("Your session is open in your other window. A session lives in one window at a time.")
-                        .color(Color::Muted)
-                        .size(LabelSize::Small),
-                )
-                .child(
-                    Button::new("blueprint_use_session_here", "Use it here")
-                        .full_width()
-                        .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                        .on_click(cx.listener(|panel, _, window, cx| panel.use_session_here(window, cx))),
-                )
-                .into_any_element();
-        }
+    /// Shown when this project's session is open in another window. Starting
+    /// or joining one is in the session menu (the three dots): the owner of I
+    /// found two buttons for it here too much (2026-12-15).
+    fn render_session_elsewhere(&self, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .m_2()
             .p_3()
@@ -24725,32 +24765,27 @@ impl BlueprintPanel {
             .rounded_md()
             .border_1()
             .border_color(cx.theme().colors().border_variant)
-            .child(Label::new("Work with your team"))
+            .child(Label::new("Open in your other window"))
             .child(
-                Label::new("Start a session and invite people, or join one with a link. Until then, this chat is just you and your AI.")
+                Label::new("Your session is open in your other window. A session lives in one window at a time.")
                     .color(Color::Muted)
                     .size(LabelSize::Small),
             )
             .child(
-                Button::new("blueprint_empty_start", "Start a team session")
+                Button::new("blueprint_use_session_here", "Use it here")
                     .full_width()
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .on_click(cx.listener(|panel, _, window, cx| panel.start_or_join(SessionForm::Create, window, cx))),
+                    .on_click(cx.listener(|panel, _, window, cx| panel.use_session_here(window, cx))),
             )
-            .child(
-                Button::new("blueprint_empty_join", "Join with an invite link")
-                    .full_width()
-                    .style(ButtonStyle::Outlined)
-                    .on_click(cx.listener(|panel, _, window, cx| panel.start_or_join(SessionForm::Join, window, cx))),
-            )
-            .into_any_element()
     }
 
-    /// Opens the form to start or join a session, signing in first if needed.
+    /// Opens the form to start or join a session, signing in first if needed:
+    /// the form then opens by itself once that is done.
     fn start_or_join(&mut self, form: SessionForm, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.auth, AuthState::LoggedIn { .. }) {
             self.open_session_form(form, window, cx);
         } else {
+            self.form_after_sign_in = Some(form);
             self.login(window, cx);
         }
     }
@@ -24761,12 +24796,11 @@ impl BlueprintPanel {
             (true, ConnectionState::Connected) => None,
             (true, _) => None,
         };
-        // I-mode is on but there's no session yet: offer the two ways in.
-        let offer_a_session = CollabModeSetting::is_multi_user(cx)
+        let session_elsewhere = self.moved_session.is_some()
+            && CollabModeSetting::is_multi_user(cx)
             && self.connection == ConnectionState::Disconnected
             && self.session_form.is_none();
-        // Lines saying why there is no session (its owner ended it, a join
-        // was refused) still leave room for the way into the next one.
+        // Lines saying why there is no session still leave room for it.
         let after_a_notice =
             !self.conversation.is_empty() && self.conversation.iter().all(|entry| matches!(entry, ConversationEntry::Notice { .. }));
         let mut working: Vec<(&String, &AgentActivity)> = self
@@ -24824,9 +24858,9 @@ impl BlueprintPanel {
                 this.children(empty_hint.map(|hint| {
                     div().p_2().child(Label::new(hint).color(Color::Muted).size(LabelSize::Small))
                 }))
-                .when(offer_a_session, |this| this.child(self.render_start_or_join(cx)))
+                .when(session_elsewhere, |this| this.child(self.render_session_elsewhere(cx)))
             })
-            .when(offer_a_session && after_a_notice, |this| this.child(self.render_start_or_join(cx)))
+            .when(session_elsewhere && after_a_notice, |this| this.child(self.render_session_elsewhere(cx)))
             .child(
                 gpui::list(
                     self.conversation_list.clone(),
@@ -30646,6 +30680,16 @@ impl Panel for BlueprintPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cloud_task_names_files_as_the_project_does() {
+        let roots = vec!["/Users/ana/My Shop".to_string(), "/Users/ana/api/".to_string()];
+        let task = "Fix [@cart.py](file:///Users/ana/My%20Shop/src/cart.py) and /Users/ana/api/main.go, like /Users/ana/My Shop/README.md says";
+        assert_eq!(with_project_paths(task, &roots), "Fix [@cart.py](src/cart.py) and main.go, like README.md says");
+        // Nothing open, or the disk itself as a project: the text is left alone.
+        assert_eq!(with_project_paths(task, &[]), task);
+        assert_eq!(with_project_paths(task, &["/".to_string()]), task);
+    }
 
     #[test]
     fn windows_line_ends_never_reach_the_team_and_survive_locally() {
