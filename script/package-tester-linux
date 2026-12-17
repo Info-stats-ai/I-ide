@@ -16,6 +16,8 @@ out="target/tester"
 stage="$out/$name"
 rm -rf "$stage" && mkdir -p "$stage/bin" "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps" "$stage/share/icons/hicolor/1024x1024/apps"
 
+# The GPL asks for a copy of the license with every copy of the app.
+cp LICENSE-GPL LICENSE-APACHE "$stage/"
 cp "$binary" "$stage/bin/i-ide"
 strip --strip-debug "$stage/bin/i-ide" 2>/dev/null || true
 cp crates/zed/resources/app-icon.png "$stage/share/icons/hicolor/512x512/apps/i-ide.png"
@@ -48,6 +50,7 @@ prefix="${XDG_DATA_HOME:-$HOME/.local/share}"
 apps="$prefix/i-ide"
 mkdir -p "$apps" "$HOME/.local/bin" "$prefix/applications" "$prefix/icons/hicolor/512x512/apps" "$prefix/icons/hicolor/1024x1024/apps"
 cp "$here/bin/i-ide" "$apps/i-ide"
+cp "$here/LICENSE-GPL" "$here/LICENSE-APACHE" "$apps/"
 ln -sf "$apps/i-ide" "$HOME/.local/bin/i-ide"
 cp "$here/share/icons/hicolor/512x512/apps/i-ide.png" "$prefix/icons/hicolor/512x512/apps/i-ide.png"
 cp "$here/share/icons/hicolor/1024x1024/apps/i-ide.png" "$prefix/icons/hicolor/1024x1024/apps/i-ide.png"
@@ -67,6 +70,9 @@ Or run it: ./bin/i-ide
 
 You need a graphics driver with Vulkan (most desktops have one), and either
 X11 or Wayland. On first launch, paste your Claude key in Settings -> AI.
+
+I is free software under the GNU GPL 3.0 (see LICENSE-GPL), and a modified
+version of Zed. Source code: https://github.com/Info-stats-ai/I-ide
 README
 
 tar -C "$out" -czf "$out/$name.tar.gz" "$name"

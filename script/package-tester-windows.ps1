@@ -50,6 +50,9 @@ foreach ($extra in $terminalHost) {
     }
 }
 Copy-Item "crates\zed\resources\windows\app-icon.ico" $stage
+# The GPL asks for a copy of the license with every copy of the app.
+Copy-Item "LICENSE-GPL" (Join-Path $stage "LICENSE-GPL.txt")
+Copy-Item "LICENSE-APACHE" (Join-Path $stage "LICENSE-APACHE.txt")
 @"
 I $version for Windows
 
@@ -57,6 +60,9 @@ Install: run I-$version-windows-x64-setup.exe (no admin rights needed).
 Or unzip this folder anywhere and run I.exe.
 
 On first launch, paste your Claude key in Settings -> AI.
+
+I is free software under the GNU GPL 3.0 (see LICENSE-GPL.txt), and a modified
+version of Zed. Source code: https://github.com/Info-stats-ai/I-ide
 "@ | Set-Content (Join-Path $stage "README.txt")
 
 $zip = Join-Path $out "$name.zip"

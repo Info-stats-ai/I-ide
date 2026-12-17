@@ -47,6 +47,8 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/I.icns"
 cp crates/zed/resources/Document.icns "$app/Contents/Resources/Document.icns"
+# The GPL asks for a copy of the license with every copy of the app.
+cp LICENSE-GPL LICENSE-APACHE "$app/Contents/Resources/"
 rm -rf "$iconset"
 
 echo "Writing Info.plist"

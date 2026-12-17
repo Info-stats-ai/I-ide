@@ -59,6 +59,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: tester-${{ runner.os }}
+      # The notices of the code we ship, shown in the app; built in, so before Build.
+      - name: Gather third-party licenses
+        run: ./script/generate-licenses
       - name: Build
         run: cargo build --release -p i-ide
       - name: Package
@@ -111,6 +114,10 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      # The notices of the code we ship, shown in the app; built in, so before Build.
+      - name: Gather third-party licenses
+        shell: pwsh
+        run: ./script/generate-licenses.ps1
       - name: Build
         run: cargo build --release -p i-ide
       - name: Package
