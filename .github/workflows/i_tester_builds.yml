@@ -13,7 +13,7 @@ concurrency:
   group: i-tester-builds-${{ github.ref }}
   cancel-in-progress: true
 
-# To attach the packages to the tag's release (see "Keep the package").
+# To keep the packages in a release (see "draft" below).
 permissions:
   contents: write
 
@@ -28,10 +28,31 @@ env:
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_TERM_COLOR: always
+  # A run started by hand has no version tag, so it goes by its number.
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('tester-run-{0}', github.run_number) }}
 
 jobs:
+  # The repository is public, and I is handed out on i-ide.dev, to people who
+  # signed in. So the packages are kept in a draft release, which only the
+  # repository's own people can see, and never as run artifacts, which anyone
+  # with a GitHub account can download. Made once, before the builds: GitHub
+  # allows two drafts for one tag, and the builds would each make their own.
+  draft:
+    name: Hidden release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 ||
+            gh release create "$RELEASE_TAG" --draft --prerelease --title "Tester build $RELEASE_TAG" --notes "Packages from the I tester builds workflow."
+
   linux:
     name: Linux (x86_64)
+    needs: draft
     runs-on: ubuntu-22.04
     timeout-minutes: 300
     # webrtc-sys needs C++20 that Ubuntu 22.04's own clang 14 lacks; Zed
@@ -66,23 +87,10 @@ jobs:
         run: cargo build --release -p i-ide
       - name: Package
         run: ./script/package-tester-linux
-      # Kept as a file of the tag's release: those don't count against the
-      # account's small allowance for run artifacts, which filled up and
-      # cost a whole run its packages.
-      - name: Keep the package with the tag
-        if: github.ref_type == 'tag'
+      - name: Keep the package in the draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="$GITHUB_REF_NAME"
-          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "Tester build $tag" --notes "Packages from the I tester builds workflow." --prerelease || true
-          gh release upload "$tag" target/tester/*.tar.gz --clobber
-      - uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: I-linux-x86_64
-          path: target/tester/*.tar.gz
-          if-no-files-found: error
+        run: gh release upload "$RELEASE_TAG" target/tester/*.tar.gz --clobber
       # The one-line install from i-ide.dev, run for real against the package
       # just built (served from this machine in place of the website).
       - name: Try the one-line install
@@ -100,6 +108,7 @@ jobs:
 
   windows:
     name: Windows (x64)
+    needs: draft
     runs-on: windows-2022
     timeout-minutes: 360
     steps:
@@ -123,26 +132,14 @@ jobs:
       - name: Package
         shell: pwsh
         run: ./script/package-tester-windows.ps1
-      - name: Keep the packages with the tag
-        if: github.ref_type == 'tag'
+      - name: Keep the packages in the draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -ne 0) { gh release create $tag --title "Tester build $tag" --notes "Packages from the I tester builds workflow." --prerelease }
           $files = @(Get-ChildItem target\tester\*-setup.exe, target\tester\*.zip | ForEach-Object { $_.FullName })
-          gh release upload $tag @files --clobber
+          gh release upload $env:RELEASE_TAG @files --clobber
           if ($LASTEXITCODE -ne 0) { throw "the packages weren't kept" }
-      - uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: I-windows-x64
-          path: |
-            target/tester/*-setup.exe
-            target/tester/*.zip
-          if-no-files-found: error
       # The one-line install from i-ide.dev, run for real against the setup
       # just built (served from this machine in place of the website).
       - name: Try the one-line install
