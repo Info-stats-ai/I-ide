@@ -1807,11 +1807,6 @@ fn put_panel_away<T: Panel>(workspace: &mut Workspace, window: &mut Window, cx: 
     }
 }
 
-/// Whether this build offers GitHub Copilot: only with I's own GitHub app.
-fn copilot_offered() -> bool {
-    copilot_chat::copilot_oauth::GITHUB_COPILOT_CLIENT_ID.is_some()
-}
-
 /// Text as it's shared with the team: line ends as "\n" whatever this
 /// computer saved, so a Windows teammate's CRLF file isn't every line changed
 /// for everyone else.
@@ -3700,6 +3695,9 @@ pub struct BlueprintPanel {
     // back to `LanguageModelRegistry::default_model` when this is unset.
     selected_model: Option<LanguageModel>,
     model_picker_handle: PopoverMenuHandle<ContextMenu>,
+    /// "Sign in with GitHub" was chosen in this panel's AI menu: Copilot
+    /// becomes this panel's AI once it's ready.
+    copilot_pick_when_ready: bool,
     // `None` means "let the provider pick," same as `selected_model` means
     // "use the registry default" — an override, not a requirement.
     reasoning_effort: Option<ReasoningEffort>,
@@ -4141,7 +4139,6 @@ pub struct BlueprintPanel {
     // Live-update sections this person switched off.
     brief_sections_off: HashSet<String>,
     // The Agent panel AI's latest step and when it happened, for the status line.
-    partner_last: Option<(String, std::time::Instant)>,
     // The teammate's run this person is sending back, while they write why.
     sending_back: Option<(String, String)>,
     send_back_editor: Entity<Editor>,
@@ -4483,6 +4480,7 @@ impl BlueprintPanel {
                             | language_model::Event::DefaultModelChanged
                     ) {
                         choose_default_model(cx);
+                        panel.pick_copilot_if_asked(cx);
                         panel.offer_team_ai(cx);
                         cx.notify();
                     }
@@ -4567,6 +4565,7 @@ impl BlueprintPanel {
                 // person picks one here.
                 selected_model: None,
                 model_picker_handle: PopoverMenuHandle::default(),
+                copilot_pick_when_ready: false,
                 reasoning_effort: None,
                 reasoning_effort_picker_handle: PopoverMenuHandle::default(),
                 ask_ai_tasks: Vec::new(),
@@ -4797,7 +4796,6 @@ impl BlueprintPanel {
                 freed_claims: VecDeque::new(),
                 partner_memory: Vec::new(),
                 brief_sections_off: HashSet::new(),
-                partner_last: None,
                 session_form: None,
                 session_form_offered: false,
                 form_after_sign_in: None,
@@ -6260,7 +6258,6 @@ impl BlueprintPanel {
                 Kind::Waiting => {
                     let number = thread.number;
                     self.partner_waiting = Some((number, activity.text.clone()));
-                    self.partner_last = Some((format!("needs your OK: {}", activity.text), std::time::Instant::now()));
                 }
                 Kind::Task => {
                     // A new task while the last turn is still open means that
@@ -6275,7 +6272,6 @@ impl BlueprintPanel {
                     if let Some(thread) = self.partner_threads.get_mut(&activity.thread) {
                         thread.run_id = Some(run_id);
                     }
-                    self.partner_last = Some((run_title(&activity.text), std::time::Instant::now()));
                 }
                 Kind::Action => {
                     let (_, path) = split_partner_action(&activity.text);
@@ -6285,19 +6281,6 @@ impl BlueprintPanel {
                     {
                         thread.files.push(path.clone());
                     }
-                    self.partner_last = Some((
-                        step_look(&AgentStep {
-                            user_id: String::new(),
-                            agent: agent.clone(),
-                            kind: "action".to_string(),
-                            text: activity.text.clone(),
-                            path: path.clone(),
-                            run_id: None,
-                            seq: 0,
-                        })
-                        .1,
-                        std::time::Instant::now(),
-                    ));
                     self.share_agent_step(&agent, run_id.as_deref(), StepKind::Action, &activity.text, path, cx);
                 }
                 Kind::Done | Kind::Failed | Kind::Stopped => {
@@ -6315,7 +6298,6 @@ impl BlueprintPanel {
                         self.note_partner_run_files(&run_id, &files, cx);
                         self.finish_agent_run(&run_id, status, files, summary, activity.tokens, cx);
                     }
-                    self.partner_last = Some((run_status_look(status).2.to_lowercase(), std::time::Instant::now()));
                 }
             }
         }
@@ -8054,22 +8036,19 @@ impl BlueprintPanel {
         cx.notify();
     }
 
-    /// Says once per session how the rest of a project reaches people. A
-    /// session carries the files changed in it, so someone who came without
-    /// the project has only those until "Share files" sends the rest: the
-    /// owner hears that it exists, the newcomer whom to ask.
+    /// Says once per session, to someone who came without the project (in a
+    /// folder this app made for the session), whom to ask for missing files:
+    /// a session carries only the files changed in it until "Share files"
+    /// sends the rest. Nobody else is told; Share files is in the menu.
     fn tell_how_files_are_shared(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.current_session_id.clone() else {
             return;
         };
-        let line = if self.is_owner {
-            SHARE_FILES_HINT_OWNER.to_string()
-        } else if self.project_root(cx).is_some_and(|(_, root)| is_session_made_folder(&root)) {
-            let who = if self.has_leader { "the session's owner" } else { "a teammate who has the project" };
-            format!("This folder has the files the team has shared so far. If some are missing, ask {who} to choose Share files in the session menu (…).")
-        } else {
+        if self.is_owner || !self.project_root(cx).is_some_and(|(_, root)| is_session_made_folder(&root)) {
             return;
-        };
+        }
+        let who = if self.has_leader { "the owner" } else { "a teammate who has the project" };
+        let line = format!("Some files may be missing here. Ask {who} to choose Share files in the session menu (…).");
         let key = format!("blueprint_share_hint:{}", split_invite(&session_id).0);
         let kvp = db::kvp::KeyValueStore::global(cx);
         if kvp.read_kvp(&key).log_err().flatten().is_some() {
@@ -10435,17 +10414,12 @@ impl BlueprintPanel {
     /// Agent mode gets file and shell tools and loops until the model stops
     /// calling them.
     fn ask_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
-        let registry = LanguageModelRegistry::read_global(cx);
-        let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
-            let message = if copilot_offered() {
-                "Your AI needs a model. Settings is open: paste a Claude key under Anthropic, or sign in under GitHub Copilot (free with a GitHub account), then ask again."
-            } else {
-                "Your AI needs a Claude key. Settings is open where it goes: paste it under Anthropic, then ask again."
-            };
-            self.push_system_message(message.into(), cx);
-            open_ai_settings(window, cx);
+        let Some(model) = self.usable_model(cx) else {
+            self.push_system_message("Choose an AI first. GitHub Copilot is free with a GitHub account.".into(), cx);
+            self.model_picker_handle.show(window, cx);
             return;
         };
+        let registry = LanguageModelRegistry::read_global(cx);
         let provider = match registry.provider_for_model(&model) {
             Ok(provider) => provider,
             Err(error) => {
@@ -17790,16 +17764,11 @@ impl BlueprintPanel {
             return;
         };
 
-        let registry = LanguageModelRegistry::read_global(cx);
-        let Some(model) = self.selected_model.clone().or_else(|| registry.default_model()) else {
-            self.push_system_message(
-                "No AI model configured — set one up in Agent Settings, or type \"@agent blueprint\" \
-                 in chat instead (it runs on the session owner's key, no setup of your own needed)."
-                    .into(),
-                cx,
-            );
+        let Some(model) = self.usable_model(cx) else {
+            self.push_system_message("Choose an AI first. GitHub Copilot is free with a GitHub account.".into(), cx);
             return;
         };
+        let registry = LanguageModelRegistry::read_global(cx);
         let provider = match registry.provider_for_model(&model) {
             Ok(provider) => provider,
             Err(error) => {
@@ -20835,45 +20804,24 @@ impl BlueprintPanel {
             })
     }
 
-    /// While the two AIs work together, what the Agent panel's AI did last,
-    /// for a few minutes after it happened.
+    /// When the AI in the left chat waits for this person's OK, one short
+    /// amber line here says so: they may be looking at this side.
     fn render_partner_status(&self) -> Option<AnyElement> {
-        // Waiting on the person is shown whatever the pairing: it's about them.
-        if let Some((number, what)) = &self.partner_waiting {
-            return Some(
-                h_flex()
-                    .id("blueprint_partner_waiting")
-                    .px_2()
-                    .pt_1()
-                    .gap_1()
-                    .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Warning))
-                    .child(
-                        Label::new(format!("Your AI (left panel) needs your OK: {}", truncate_for_prompt(what, 80)))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Warning)
-                            .truncate(),
-                    )
-                    .tooltip(Tooltip::text(format!("Answer it in the left AI panel (chat {number})")))
-                    .into_any_element(),
-            );
-        }
-        if !self.ais_together {
-            return None;
-        }
-        let (text, at) = self.partner_last.as_ref()?;
-        if at.elapsed() > std::time::Duration::from_secs(180) {
-            return None;
-        }
+        self.partner_waiting.as_ref()?;
         Some(
             h_flex()
-                .id("blueprint_partner_status")
+                .id("blueprint_partner_waiting")
                 .px_2()
                 .pt_1()
                 .gap_1()
-                .child(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall).color(Color::Accent))
-                .child(Label::new("Your AI (left):").size(LabelSize::XSmall).color(Color::Muted))
-                .child(Label::new(truncate_for_prompt(text, 90)).size(LabelSize::XSmall).truncate())
-                .tooltip(Tooltip::text("Your AI in the left panel"))
+                .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Warning))
+                .child(
+                    Label::new("Your AI on the left is waiting for your OK")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Warning)
+                        .truncate(),
+                )
+                .tooltip(Tooltip::text("Answer in the left chat"))
                 .into_any_element(),
         )
     }
@@ -25858,9 +25806,9 @@ impl BlueprintPanel {
                     .gap_1()
                     .min_w_0()
                     .flex_shrink(1.)
-                    .when(current.is_some(), |this| {
-                        this.child(div().min_w_0().flex_shrink(1.).overflow_hidden().child(self.render_model_picker(cx)))
-                    })
+                    // Your AI is chosen here in every mode: in Team it answers
+                    // "@agent", and a newcomer finds GitHub Copilot here.
+                    .child(div().min_w_0().flex_shrink(1.).overflow_hidden().child(self.render_model_picker(cx)))
                     .child(div().flex_none().child(self.render_send_button(cx))),
             )
     }
@@ -25945,18 +25893,14 @@ impl BlueprintPanel {
     /// degrade (see their own "No AI model configured" handling).
     fn render_model_picker(&self, cx: &Context<Self>) -> impl IntoElement {
         let registry = LanguageModelRegistry::read_global(cx);
-        let current_label = self
-            .selected_model
+        let current = self.usable_model(cx);
+        let current_label = current
             .as_ref()
             .map(|model| model.name.0.to_string())
-            .or_else(|| registry.default_model().map(|model| model.name.0.to_string()))
-            .unwrap_or_else(|| if copilot_offered() { "Choose an AI" } else { "Add a Claude key" }.to_string());
-        let provider_icon = self
-            .selected_model
+            .unwrap_or_else(|| "Choose an AI".to_string());
+        let provider_icon = current
             .as_ref()
-            .map(|model| model.provider_id.clone())
-            .or_else(|| registry.default_model().map(|model| model.provider_id))
-            .and_then(|provider_id| registry.provider(&provider_id))
+            .and_then(|model| registry.provider(&model.provider_id))
             .map(|provider| provider.icon());
 
         let weak_panel = cx.entity().downgrade();
@@ -25983,36 +25927,99 @@ impl BlueprintPanel {
             .with_handle(self.model_picker_handle.clone())
             .menu(move |window, cx| {
                 let weak_panel = weak_panel.clone();
+                let current = current.clone();
                 Some(ContextMenu::build(window, cx, move |mut menu, _window, cx| {
-                    let models: Vec<LanguageModel> =
-                        LanguageModelRegistry::read_global(cx).available_models(cx).collect();
-                    if models.is_empty() {
-                        // No model yet: one click takes the person to where a key or sign-in goes.
-                        let label = if copilot_offered() {
-                            "Add a Claude key, or sign in with GitHub Copilot (free)…"
-                        } else {
-                            "Add your Claude key in Settings…"
+                    let mut models: Vec<LanguageModel> = LanguageModelRegistry::read_global(cx)
+                        .available_models(cx)
+                        .filter(|model| model.disabled_reason.is_none())
+                        .collect();
+                    // GitHub Copilot first: it's free with a GitHub account.
+                    models.sort_by_key(|model| model.provider_id != copilot_chat::PROVIDER_ID);
+                    if !models.iter().any(|model| model.provider_id == copilot_chat::PROVIDER_ID) {
+                        menu = menu.header(copilot_chat::PROVIDER_NAME.0.clone());
+                        let status = copilot_chat::CopilotChat::global(cx).map(|chat| chat.read(cx).status());
+                        menu = match status {
+                            Some(copilot_chat::CopilotChatStatus::SigningIn { .. }) => {
+                                menu.item(ui::ContextMenuEntry::new("Signing in…").disabled(true))
+                            }
+                            Some(copilot_chat::CopilotChatStatus::Starting | copilot_chat::CopilotChatStatus::Authorized) => {
+                                menu.item(ui::ContextMenuEntry::new("Loading…").disabled(true))
+                            }
+                            _ => {
+                                let weak_panel = weak_panel.clone();
+                                menu.item(
+                                    ui::ContextMenuEntry::new("Sign in with GitHub (free)")
+                                        .icon(IconName::Github)
+                                        .icon_color(Color::Muted)
+                                        .handler(move |window, cx| {
+                                            weak_panel
+                                                .update(cx, |panel, cx| {
+                                                    panel.copilot_pick_when_ready = true;
+                                                    cx.notify();
+                                                })
+                                                .ok();
+                                            copilot_ui::sign_in_to_copilot_chat(window, cx);
+                                        }),
+                                )
+                            }
                         };
-                        menu = menu.entry(label, None, |window, cx| {
-                            open_ai_settings(window, cx);
-                        });
                     }
+                    let mut last_provider: Option<LanguageModelProviderId> = None;
                     for model in models {
+                        if last_provider.as_ref() != Some(&model.provider_id) {
+                            menu = menu.header(model.provider_name.0.clone());
+                            last_provider = Some(model.provider_id.clone());
+                        }
+                        let chosen = current.as_ref().is_some_and(|current| current.is_same_as(&model));
                         let weak_panel = weak_panel.clone();
-                        let label = format!("{} ({})", model.name.0, model.provider_name.0);
-                        menu = menu.entry(label, None, move |_window, cx| {
+                        let label = model.name.0.clone();
+                        menu = menu.toggleable_entry(label, chosen, ui::IconPosition::Start, None, move |_window, cx| {
                             let model = model.clone();
                             weak_panel
                                 .update(cx, |panel, cx| {
                                     panel.selected_model = Some(model);
+                                    panel.copilot_pick_when_ready = false;
+                                    panel.offer_team_ai(cx);
                                     cx.notify();
                                 })
                                 .ok();
                         });
                     }
-                    menu
+                    menu.separator().entry("Add an API key…", None, |window, cx| {
+                        open_ai_settings(window, cx);
+                    })
                 }))
             })
+    }
+
+    /// The AI this panel answers with: the one chosen here, else the app's
+    /// default. One whose provider isn't signed in can't answer, so it counts
+    /// as none: I's built-in default is Claude, which someone without a
+    /// Claude key can't use.
+    fn usable_model(&self, cx: &App) -> Option<LanguageModel> {
+        let registry = LanguageModelRegistry::read_global(cx);
+        self.selected_model
+            .clone()
+            .or_else(|| registry.default_model())
+            .filter(|model| registry.provider(&model.provider_id).is_some_and(|provider| provider.is_authenticated(cx)))
+    }
+
+    /// After "Sign in with GitHub" in this panel's AI menu, Copilot's first
+    /// model becomes this panel's AI as soon as Copilot lists its models.
+    fn pick_copilot_if_asked(&mut self, cx: &mut Context<Self>) {
+        if !self.copilot_pick_when_ready {
+            return;
+        }
+        let registry = LanguageModelRegistry::read_global(cx);
+        let Some(model) = registry
+            .provider(&copilot_chat::PROVIDER_ID)
+            .filter(|provider| provider.is_authenticated(cx))
+            .and_then(|provider| provider.default_model(cx))
+        else {
+            return;
+        };
+        self.copilot_pick_when_ready = false;
+        self.selected_model = Some(model);
     }
 
     /// The message box text, in the interface font on the panel's own
@@ -26988,12 +26995,18 @@ fn choose_default_model(cx: &mut App) {
     let registry = LanguageModelRegistry::global(cx);
     let current = registry.read(cx).default_model();
     if let Some(current) = &current {
-        // Only a default this function picked may be upgraded; one the user
-        // chose stays.
+        // A default whose provider isn't signed in can't answer (I's
+        // built-in default is Claude, for someone with no Claude key): it
+        // gives way to one that can. Otherwise only a default this function
+        // picked may be upgraded; one the user chose stays.
+        let usable = registry
+            .read(cx)
+            .provider(&current.provider_id)
+            .is_some_and(|provider| provider.is_authenticated(cx));
         let picked_here = cx
             .try_global::<AutoChosenDefaultModel>()
             .is_some_and(|picked| picked.0.is_same_as(current));
-        if !picked_here {
+        if usable && !picked_here {
             return;
         }
     }
@@ -30239,10 +30252,6 @@ const SHARE_SAYS_HOW_MANY: usize = 200;
 /// How the server's "this session is full" begins.
 const SESSION_FULL_STARTS: &str = "This session's shared copy is full";
 
-/// What the owner is told once when a session starts.
-const SHARE_FILES_HINT_OWNER: &str =
-    "Teammates who don't have this project yet get only the files changed here. Share files in the session menu (…) sends them the rest.";
-
 /// Whether `root` is a folder this app made for a session (under "I
 /// Sessions"): its person came without a copy of the project.
 fn is_session_made_folder(root: &std::path::Path) -> bool {
@@ -31170,6 +31179,52 @@ mod tests {
         assert_eq!(account_label("dave"), "Dave");
         assert_eq!(account_label("omkar@example.com"), "Omkar");
         assert_eq!(account_label("e334ee62-a595-4657-909b-2afc16505d81"), "");
+    }
+
+    #[gpui::test]
+    fn a_default_that_cant_answer_gives_way_to_copilot(cx: &mut gpui::TestAppContext) {
+        use language_model::fake_provider::FakeLanguageModelProvider;
+        use language_model::{LanguageModelName, LanguageModelProviderName};
+        let claude = std::sync::Arc::new(FakeLanguageModelProvider::new(
+            language_model::ANTHROPIC_PROVIDER_ID,
+            LanguageModelProviderName::from("Anthropic".to_string()),
+        ));
+        // Each fake provider offers one model, "fake", named here.
+        let sonnet = claude.update_model("fake", |model| model.name = LanguageModelName::from("Claude Sonnet 5.5".to_string()));
+        let copilot = std::sync::Arc::new(FakeLanguageModelProvider::new(copilot_chat::PROVIDER_ID, copilot_chat::PROVIDER_NAME));
+        let gpt = copilot.update_model("fake", |model| model.name = LanguageModelName::from("GPT-4o".to_string()));
+        cx.update(|cx| {
+            LanguageModelRegistry::test(cx);
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(claude.clone(), cx);
+                registry.register_provider(copilot.clone(), cx);
+            });
+        });
+        let default = |cx: &mut gpui::TestAppContext| cx.update(|cx| LanguageModelRegistry::read_global(cx).default_model());
+        let set_default = |model: &LanguageModel, cx: &mut gpui::TestAppContext| {
+            let model = model.clone();
+            cx.update(|cx| LanguageModelRegistry::global(cx).update(cx, |registry, cx| registry.set_default_model(Some(model), cx)));
+        };
+
+        // I's built-in default is Claude; without a Claude key, a Copilot
+        // sign-in takes its place.
+        claude.set_signed_in(false);
+        set_default(&sonnet, cx);
+        cx.update(choose_default_model);
+        assert!(default(cx).is_some_and(|model| model.is_same_as(&gpt)), "GitHub Copilot answers instead");
+
+        // With the Claude key, a Claude default the person chose stays.
+        claude.set_signed_in(true);
+        set_default(&sonnet, cx);
+        cx.update(choose_default_model);
+        assert!(default(cx).is_some_and(|model| model.is_same_as(&sonnet)), "Claude stays");
+
+        // Signed in to neither: nothing better to give way to.
+        claude.set_signed_in(false);
+        copilot.set_signed_in(false);
+        set_default(&sonnet, cx);
+        cx.update(choose_default_model);
+        assert!(default(cx).is_some_and(|model| model.is_same_as(&sonnet)));
     }
 
     #[test]

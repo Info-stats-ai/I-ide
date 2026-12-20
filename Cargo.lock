@@ -2379,6 +2379,7 @@ dependencies = [
  "client",
  "clock",
  "copilot_chat",
+ "copilot_ui",
  "core-graphics 0.24.0",
  "db",
  "editor",

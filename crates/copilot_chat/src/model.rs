@@ -30,7 +30,7 @@ use language_model::util::{fix_streamed_json, parse_tool_arguments};
 
 pub const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("copilot_chat");
 pub const PROVIDER_NAME: LanguageModelProviderName =
-    LanguageModelProviderName::new("GitHub Copilot Chat");
+    LanguageModelProviderName::new("GitHub Copilot");
 
 /// Describes a Copilot Chat model as a [`LanguageModel`].
 pub fn language_model(model: &CopilotChatModel) -> LanguageModel {

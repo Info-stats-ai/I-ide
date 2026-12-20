@@ -26,6 +26,8 @@ struct FakeProviderState {
     models: Vec<LanguageModel>,
     pending_completions: Vec<PendingCompletion>,
     forbid_requests: bool,
+    /// A provider the person hasn't signed in to (no key): tests set it.
+    signed_out: bool,
     input_token_counts: VecDeque<u64>,
     input_token_count_requests: Vec<LanguageModelRequest>,
 }
@@ -76,7 +78,7 @@ impl LanguageModelProvider for FakeLanguageModelProvider {
     }
 
     fn is_authenticated(&self, _: &App) -> bool {
-        true
+        !self.state.lock().signed_out
     }
 
     fn authenticate(&self, _: &mut App) -> Task<Result<(), AuthenticateError>> {
@@ -172,6 +174,11 @@ impl FakeLanguageModelProvider {
         };
         update(&mut state.models[index]);
         state.models[index].clone()
+    }
+
+    /// Whether the person is signed in to this provider (has its key).
+    pub fn set_signed_in(&self, signed_in: bool) {
+        self.state.lock().signed_out = !signed_in;
     }
 
     pub fn allow_requests(&self) {

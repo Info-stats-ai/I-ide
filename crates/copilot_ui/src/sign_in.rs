@@ -83,6 +83,15 @@ fn open_copilot_code_verification_window(copilot: &Entity<Copilot>, window: &Win
     .log_err();
 }
 
+/// Starts the GitHub Copilot sign-in for chat, and shows its code over
+/// `window`.
+pub fn sign_in_to_copilot_chat(window: &mut Window, cx: &mut App) {
+    if let Some(copilot_chat) = CopilotChat::global(cx) {
+        copilot_chat.update(cx, |copilot_chat, cx| copilot_chat.sign_in(cx));
+        open_copilot_chat_code_verification_window(&copilot_chat, window, cx);
+    }
+}
+
 fn open_copilot_chat_code_verification_window(
     copilot_chat: &Entity<CopilotChat>,
     window: &Window,
@@ -606,16 +615,10 @@ impl CopilotChatCodeVerification {
             .gap_2p5()
             .items_center()
             .text_center()
-            .child(Headline::new("Use GitHub Copilot Chat in I").size(HeadlineSize::Large))
-            .child(
-                Label::new("Using Copilot Chat requires an active subscription on GitHub.")
-                    .color(Color::Muted),
-            )
+            .child(Headline::new("Use GitHub Copilot in I").size(HeadlineSize::Large))
+            .child(Label::new("Free with your GitHub account.").color(Color::Muted))
             .child(Self::render_device_code(&device_flow.user_code, cx))
-            .child(
-                Label::new("Paste this code into GitHub after clicking the button below.")
-                    .color(Color::Muted),
-            )
+            .child(Label::new("Copy this code, then paste it on GitHub.").color(Color::Muted))
             .child(
                 v_flex()
                     .w_full()
