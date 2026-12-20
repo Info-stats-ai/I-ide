@@ -9,14 +9,14 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use anyhow::{Result, anyhow};
 use credentials_provider::CredentialsProvider;
-use futures::{AsyncBufReadExt, AsyncReadExt, StreamExt, io::BufReader, stream::BoxStream};
+use futures::{AsyncBufReadExt, AsyncReadExt, FutureExt as _, StreamExt, io::BufReader, stream::BoxStream};
 use gpui::WeakEntity;
 use gpui::{App, AsyncApp, Entity, Global, Task, prelude::*};
 use http_client::HttpRequestExt;
 use http_client::{AsyncBody, HttpClient, Method, Request as HttpRequest};
 use serde::{Deserialize, Serialize};
 
-pub use copilot_oauth::DeviceFlow;
+pub use copilot_oauth::{CopilotToken, DeviceFlow};
 
 // The Copilot language server unofficially supports both token env vars:
 // https://github.com/github/copilot-language-server-release/issues/3#issuecomment-2699433055
@@ -532,7 +532,14 @@ pub enum CopilotChatStatus {
 
 pub struct CopilotChat {
     status: CopilotChatStatus,
+    /// The access token sent with each request: `sign_in_token`'s, kept here
+    /// as a plain string because most uses want only that.
     oauth_token: Option<String>,
+    /// The whole sign-in, with what renews it when it runs out.
+    sign_in_token: Option<CopilotToken>,
+    /// A renewal under way, shared by every request that needs it: GitHub
+    /// takes each refresh token once.
+    renewing: Option<futures::future::Shared<Task<Result<String, Arc<anyhow::Error>>>>>,
     api_endpoint: Option<String>,
     configuration: CopilotChatConfiguration,
     models: Option<Vec<Model>>,
@@ -562,13 +569,28 @@ async fn load_stored_token(
     credentials_provider: &Arc<dyn CredentialsProvider>,
     configuration: &CopilotChatConfiguration,
     cx: &AsyncApp,
-) -> Option<String> {
+) -> Option<CopilotToken> {
     let (_, token) = credentials_provider
         .read_credentials(&configuration.credentials_url(), cx)
         .await
         .ok()
         .flatten()?;
-    String::from_utf8(token).ok()
+    CopilotToken::from_stored(&token)
+}
+
+/// How a renewal of the Copilot sign-in went.
+enum RenewOutcome {
+    Renewed(CopilotToken),
+    /// GitHub won't renew it: the person signs in again.
+    Refused(String),
+    /// GitHub couldn't be reached: kept, and tried again next time.
+    Unreachable(String),
+}
+
+/// A token ready to send, or the renewal that will give one.
+enum Usable {
+    Ready(String),
+    Renewing(futures::future::Shared<Task<Result<String, Arc<anyhow::Error>>>>),
 }
 
 impl CopilotChat {
@@ -598,7 +620,7 @@ impl CopilotChat {
                 })?;
 
             let token = match env_token {
-                Some(token) => Some(token),
+                Some(token) => Some(CopilotToken::lasting(token)),
                 None => load_stored_token(&credentials_provider, &configuration, cx).await,
             };
 
@@ -606,7 +628,7 @@ impl CopilotChat {
                 if this.configuration != configuration {
                     return false;
                 }
-                this.oauth_token = token.clone();
+                this.set_token(token.clone());
                 this.status = if token.is_some() {
                     CopilotChatStatus::Authorized
                 } else {
@@ -625,7 +647,9 @@ impl CopilotChat {
 
         Self {
             status: CopilotChatStatus::Starting,
+            sign_in_token: env_token.clone().map(CopilotToken::lasting),
             oauth_token: env_token,
+            renewing: None,
             api_endpoint: None,
             models: None,
             configuration,
@@ -675,12 +699,12 @@ impl CopilotChat {
                 .await?;
 
                 credentials_provider
-                    .write_credentials(&credentials_url, "Bearer", token.as_bytes(), cx)
+                    .write_credentials(&credentials_url, "Bearer", &token.to_stored(), cx)
                     .await
                     .context("writing Copilot agent credentials to the keychain")?;
 
                 this.update(cx, |this, cx| {
-                    this.oauth_token = Some(token);
+                    this.set_token(Some(token));
                     this.api_endpoint = None;
                     this.status = CopilotChatStatus::Authorized;
                     cx.notify();
@@ -708,7 +732,7 @@ impl CopilotChat {
     pub fn sign_out(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let credentials_provider = self.credentials_provider.clone();
         let credentials_url = self.configuration.credentials_url();
-        self.oauth_token = None;
+        self.set_token(None);
         self.api_endpoint = None;
         self.models = None;
         self.sign_in_task = None;
@@ -725,16 +749,12 @@ impl CopilotChat {
     }
 
     async fn update_models(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
-        let (oauth_token, client, configuration) = this.read_with(cx, |this, _| {
-            (
-                this.oauth_token.clone(),
-                this.client.clone(),
-                this.configuration.clone(),
-            )
-        })?;
+        let (client, configuration) =
+            this.read_with(cx, |this, _| (this.client.clone(), this.configuration.clone()))?;
 
-        let oauth_token = oauth_token
-            .ok_or_else(|| anyhow!("OAuth token is missing while updating Copilot Chat models"))?;
+        let oauth_token = Self::usable_token(this, cx)
+            .await
+            .context("OAuth token is missing while updating Copilot Chat models")?;
 
         let api_endpoint =
             Self::resolve_api_endpoint(&this, &oauth_token, &configuration, &client, cx).await?;
@@ -751,6 +771,83 @@ impl CopilotChat {
 
     pub fn is_authenticated(&self) -> bool {
         self.oauth_token.is_some()
+    }
+
+    fn set_token(&mut self, token: Option<CopilotToken>) {
+        self.oauth_token = token.as_ref().map(|token| token.access_token.clone());
+        self.sign_in_token = token;
+        self.renewing = None;
+    }
+
+    /// The access token to send, renewed first when it runs out within a few
+    /// minutes.
+    async fn usable_token(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> Result<String> {
+        match this.update(cx, |this, cx| this.usable(cx))?? {
+            Usable::Ready(token) => Ok(token),
+            Usable::Renewing(renewal) => renewal.await.map_err(|error| anyhow!("{error:#}")),
+        }
+    }
+
+    fn usable(&mut self, cx: &mut Context<Self>) -> Result<Usable> {
+        let token = self.sign_in_token.clone().context("No OAuth token available")?;
+        let Some(refresh_token) = token.refresh_token.clone().filter(|_| token.renew_now(copilot_oauth::now_secs())) else {
+            return Ok(Usable::Ready(token.access_token));
+        };
+        if let Some(renewal) = &self.renewing {
+            return Ok(Usable::Renewing(renewal.clone()));
+        }
+        let client = self.client.clone();
+        let configuration = self.configuration.clone();
+        let credentials_provider = self.credentials_provider.clone();
+        let renewal = cx
+            .spawn(async move |this, cx| {
+                let outcome = match copilot_oauth::renew_access_token(&client, &configuration, &refresh_token).await {
+                    Ok(copilot_oauth::Renewal::Renewed(renewed)) => {
+                        if let Err(error) = credentials_provider
+                            .write_credentials(&configuration.credentials_url(), "Bearer", &renewed.to_stored(), cx)
+                            .await
+                        {
+                            // Still good for this run; the next start signs in again.
+                            log::error!("Couldn't keep the renewed Copilot sign-in: {error:#}");
+                        }
+                        RenewOutcome::Renewed(renewed)
+                    }
+                    Ok(copilot_oauth::Renewal::Refused(reason)) => RenewOutcome::Refused(reason),
+                    // GitHub couldn't be reached: the sign-in stays, and the
+                    // next request tries again.
+                    Err(error) => RenewOutcome::Unreachable(format!("{error:#}")),
+                };
+                this.update(cx, |this, cx| {
+                    this.renewing = None;
+                    match outcome {
+                        RenewOutcome::Renewed(renewed) => {
+                            let access_token = renewed.access_token.clone();
+                            this.set_token(Some(renewed));
+                            cx.notify();
+                            Ok(access_token)
+                        }
+                        RenewOutcome::Refused(reason) => {
+                            log::error!("GitHub won't renew the Copilot sign-in ({reason}); signing out");
+                            this.set_token(None);
+                            this.models = None;
+                            this.status = CopilotChatStatus::SignedOut;
+                            cx.notify();
+                            let credentials_provider = this.credentials_provider.clone();
+                            let credentials_url = this.configuration.credentials_url();
+                            cx.spawn(async move |_, cx| credentials_provider.delete_credentials(&credentials_url, cx).await)
+                                .detach_and_log_err(cx);
+                            Err(Arc::new(anyhow!("Your GitHub Copilot sign-in ran out. Sign in to Copilot again.")))
+                        }
+                        RenewOutcome::Unreachable(reason) => {
+                            Err(Arc::new(anyhow!("Couldn't renew the GitHub Copilot sign-in: {reason}")))
+                        }
+                    }
+                })
+                .unwrap_or_else(|error| Err(Arc::new(error)))
+            })
+            .shared();
+        self.renewing = Some(renewal.clone());
+        Ok(Usable::Renewing(renewal))
     }
 
     pub fn models(&self) -> Option<&[Model]> {
@@ -834,17 +931,16 @@ impl CopilotChat {
         String,
         CopilotChatConfiguration,
     )> {
-        let (oauth_token, api_endpoint, client, configuration) =
+        let (api_endpoint, client, configuration) =
             copilot_chat.read_with(cx, |copilot_chat, _| {
                 (
-                    copilot_chat.oauth_token.clone(),
                     copilot_chat.api_endpoint.clone(),
                     copilot_chat.client.clone(),
                     copilot_chat.configuration.clone(),
                 )
             });
 
-        let oauth_token = oauth_token.context("No OAuth token available")?;
+        let oauth_token = Self::usable_token(&copilot_chat.downgrade(), cx).await?;
 
         let api_endpoint = match api_endpoint {
             Some(endpoint) => endpoint,
@@ -892,7 +988,7 @@ impl CopilotChat {
         let same_configuration = self.configuration == configuration;
         self.configuration = configuration;
         if !same_configuration {
-            self.oauth_token = None;
+            self.set_token(None);
             self.api_endpoint = None;
             self.models = None;
             self.sign_in_task = None;
@@ -907,7 +1003,7 @@ impl CopilotChat {
                     if this.configuration != configuration {
                         return false;
                     }
-                    this.oauth_token = token.clone();
+                    this.set_token(token.clone());
                     this.status = if token.is_some() {
                         CopilotChatStatus::Authorized
                     } else {
@@ -938,25 +1034,53 @@ async fn get_models(
     client: Arc<dyn HttpClient>,
 ) -> Result<Vec<Model>> {
     let all_models = request_models(models_url, oauth_token, client).await?;
+    Ok(menu_models(all_models))
+}
 
+/// The models to offer, from all that Copilot lists for this sign-in.
+fn menu_models(all_models: Vec<Model>) -> Vec<Model> {
+    let usable = |model: &Model| {
+        model.capabilities.model_type.as_str() == "chat"
+            && model
+                .policy
+                .as_ref()
+                .is_none_or(|policy| policy.state == "enabled")
+    };
     let mut models: Vec<Model> = all_models
-        .into_iter()
-        .filter(|model| {
-            model.model_picker_enabled
-                && model.capabilities.model_type.as_str() == "chat"
-                && model
-                    .policy
-                    .as_ref()
-                    .is_none_or(|policy| policy.state == "enabled")
-        })
+        .iter()
+        .filter(|model| model.model_picker_enabled && usable(model))
+        .cloned()
         .collect();
 
     if let Some(default_model_position) = models.iter().position(|model| model.is_chat_default) {
         let default_model = models.remove(default_model_position);
         models.insert(0, default_model);
     }
+    if !models.is_empty() {
+        return models;
+    }
 
-    Ok(models)
+    // GitHub marks no model for the menu when the sign-in comes from an app
+    // it doesn't list itself, as with I's own (tried 19 December 2026 on
+    // Copilot Free): it then names GPT-3.5, GPT-4o and GPT-4o mini, and GPT-4o
+    // and GPT-4o mini answer, tools and all, while GPT-3.5 is refused. Offer
+    // the chat models that stream and use tools, one per family under its
+    // plain name, the one with the most room first.
+    let mut families: Vec<Model> = Vec::new();
+    for model in all_models.into_iter().filter(|model| {
+        usable(model)
+            && model.capabilities.supports.tool_calls
+            && model.capabilities.supports.streaming
+            && !model.capabilities.family.starts_with("gpt-3.5")
+    }) {
+        match families.iter_mut().find(|kept| kept.capabilities.family == model.capabilities.family) {
+            Some(kept) if model.id == model.capabilities.family => *kept = model,
+            Some(_) => {}
+            None => families.push(model),
+        }
+    }
+    families.sort_by_key(|model| std::cmp::Reverse(model.capabilities.limits.max_prompt_tokens));
+    families
 }
 
 #[derive(Deserialize)]
@@ -1031,7 +1155,7 @@ pub(crate) fn copilot_request_headers(
         .header(
             "Editor-Version",
             format!(
-                "Zed/{}",
+                "I-IDE/{}",
                 option_env!("CARGO_PKG_VERSION").unwrap_or("unknown")
             ),
         )
@@ -1228,6 +1352,36 @@ async fn stream_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_offers_the_models_that_answer_when_github_marks_none_for_the_menu() {
+        // What GitHub listed for a sign-in through I's own app on Copilot Free.
+        let model = |id: &str, family: &str, name: &str, tools: bool, prompt: u64, default: bool| {
+            serde_json::from_value::<Model>(serde_json::json!({
+                "billing": {"is_premium": true, "multiplier": 1},
+                "capabilities": {"family": family, "limits": {"max_context_window_tokens": 128000, "max_output_tokens": 16384, "max_prompt_tokens": prompt},
+                    "object": "model_capabilities", "supports": {"streaming": true, "tool_calls": tools, "parallel_tool_calls": tools}, "tokenizer": "o200k_base", "type": "chat"},
+                "id": id, "is_chat_default": default, "is_chat_fallback": false, "model_picker_enabled": false, "name": name,
+                "object": "model", "preview": false, "vendor": "Azure OpenAI", "version": id
+            }))
+            .unwrap()
+        };
+        let listed = vec![
+            model("gpt-4o-mini-2024-07-18", "gpt-4o-mini", "GPT-4o mini", true, 12288, false),
+            model("gpt-4o-2024-11-20", "gpt-4o", "GPT-4o", true, 64000, false),
+            model("gpt-4o-2024-08-06", "gpt-4o", "GPT-4o", true, 64000, false),
+            model("gpt-3.5-turbo", "gpt-3.5-turbo", "GPT 3.5 Turbo", true, 12288, true),
+            model("gpt-4o-mini", "gpt-4o-mini", "GPT-4o mini", true, 12288, false),
+            model("gpt-4o", "gpt-4o", "GPT-4o", true, 64000, false),
+        ];
+        let offered: Vec<String> = menu_models(listed.clone()).into_iter().map(|model| model.id).collect();
+        assert_eq!(offered, vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]);
+        // Where GitHub does mark models for the menu, those are offered, as before.
+        let mut marked = listed;
+        marked[1].model_picker_enabled = true;
+        let offered: Vec<String> = menu_models(marked).into_iter().map(|model| model.id).collect();
+        assert_eq!(offered, vec!["gpt-4o-2024-11-20".to_string()]);
+    }
 
     #[test]
     fn test_github_urls() {
