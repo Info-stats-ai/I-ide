@@ -1065,7 +1065,8 @@ fn menu_models(all_models: Vec<Model>) -> Vec<Model> {
     // Copilot Free): it then names GPT-3.5, GPT-4o and GPT-4o mini, and GPT-4o
     // and GPT-4o mini answer, tools and all, while GPT-3.5 is refused. Offer
     // the chat models that stream and use tools, one per family under its
-    // plain name, the one with the most room first.
+    // plain name: full models before "mini" ones (GitHub lists GPT-4o mini
+    // first, and the first is the default), then the one with the most room.
     let mut families: Vec<Model> = Vec::new();
     for model in all_models.into_iter().filter(|model| {
         usable(model)
@@ -1079,7 +1080,12 @@ fn menu_models(all_models: Vec<Model>) -> Vec<Model> {
             None => families.push(model),
         }
     }
-    families.sort_by_key(|model| std::cmp::Reverse(model.capabilities.limits.max_prompt_tokens));
+    families.sort_by_key(|model| {
+        (
+            model.capabilities.family.contains("mini"),
+            std::cmp::Reverse(model.capabilities.limits.max_prompt_tokens),
+        )
+    });
     families
 }
 
@@ -1367,11 +1373,11 @@ mod tests {
             .unwrap()
         };
         let listed = vec![
-            model("gpt-4o-mini-2024-07-18", "gpt-4o-mini", "GPT-4o mini", true, 12288, false),
+            model("gpt-4o-mini-2024-07-18", "gpt-4o-mini", "GPT-4o mini", true, 64000, false),
             model("gpt-4o-2024-11-20", "gpt-4o", "GPT-4o", true, 64000, false),
             model("gpt-4o-2024-08-06", "gpt-4o", "GPT-4o", true, 64000, false),
             model("gpt-3.5-turbo", "gpt-3.5-turbo", "GPT 3.5 Turbo", true, 12288, true),
-            model("gpt-4o-mini", "gpt-4o-mini", "GPT-4o mini", true, 12288, false),
+            model("gpt-4o-mini", "gpt-4o-mini", "GPT-4o mini", true, 64000, false),
             model("gpt-4o", "gpt-4o", "GPT-4o", true, 64000, false),
         ];
         let offered: Vec<String> = menu_models(listed.clone()).into_iter().map(|model| model.id).collect();

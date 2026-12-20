@@ -29587,7 +29587,9 @@ fn estimate_local_cost_usd(model: &LanguageModel, usage: &TokenUsage) -> Option<
             input_token_cost_per_1m,
             output_token_cost_per_1m,
         }) => (*input_token_cost_per_1m, *output_token_cost_per_1m),
-        Some(LanguageModelCostInfo::RequestCost { cost_per_request }) => return Some(*cost_per_request),
+        // Counted in requests against the person's own plan (GitHub Copilot),
+        // not in dollars: nothing to add to a dollar total, or to a limit.
+        Some(LanguageModelCostInfo::RequestCost { .. }) => return Some(0.0),
         // The provider didn't say: Anthropic's own price list, for its models.
         None => listed_prices_for_request(model_id, usage)?,
     };
@@ -32163,6 +32165,18 @@ mod tests {
         // Uncached, the same run would cost more.
         let uncached = TokenUsage { input_tokens: 16 + 8319 + 18619, output_tokens: 1471, ..Default::default() };
         assert!(token_cost_usd(&uncached, "claude-sonnet-5-5", 2.0, 10.0) > cost);
+        // GitHub Copilot counts requests against the person's own plan: no
+        // dollars, whatever its "1×" says.
+        let mut copilot = language_model::LanguageModel::new(
+            language_model::LanguageModelId::from("gpt-4o".to_string()),
+            language_model::LanguageModelName::from("GPT-4o".to_string()),
+            copilot_chat::PROVIDER_ID,
+            copilot_chat::PROVIDER_NAME,
+            "gpt-4o",
+            128_000,
+        );
+        copilot.cost_info = Some(LanguageModelCostInfo::RequestCost { cost_per_request: 1.0 });
+        assert_eq!(estimate_local_cost_usd(&copilot, &usage), Some(0.0));
     }
 
     #[test]
