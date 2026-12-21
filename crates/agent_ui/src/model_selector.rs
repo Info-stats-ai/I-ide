@@ -21,7 +21,8 @@ use util::ResultExt;
 use zed_actions::agent::OpenSettings;
 
 use crate::ui::{
-    ModelSelectorFooter, ModelSelectorHeader, ModelSelectorListItem, documentation_aside_side,
+    CopilotSignInOffer, ModelSelectorFooter, ModelSelectorHeader, ModelSelectorListItem,
+    documentation_aside_side,
 };
 
 pub type ModelSelector = Picker<ModelPickerDelegate>;
@@ -51,8 +52,12 @@ pub struct ModelPickerDelegate {
     selected_description: Option<(usize, SharedString)>,
     selected_model: Option<AgentModelInfo>,
     favorites: HashSet<AgentModelId>,
+    /// "Sign in with GitHub (free)" was clicked in this menu: Copilot's
+    /// first model becomes this chat's model as soon as it's listed.
+    pick_copilot_when_ready: bool,
     _refresh_models_task: Task<()>,
     _settings_subscription: Subscription,
+    _copilot_subscription: Option<Subscription>,
     focus_handle: FocusHandle,
 }
 
@@ -84,6 +89,7 @@ impl ModelPickerDelegate {
                         this.update_in(cx, |this, window, cx| {
                             this.delegate.models = models.ok();
                             this.delegate.selected_model = selected_model.ok();
+                            this.delegate.pick_copilot_if_asked(cx);
                             this.refresh(window, cx)
                         })
                     }
@@ -110,6 +116,9 @@ impl ModelPickerDelegate {
                 }
             });
         let favorites = selector.favorite_model_ids(cx);
+        // The footer's Copilot line follows the sign-in as it goes.
+        let copilot_subscription = copilot_chat::CopilotChat::global(cx)
+            .map(|copilot| cx.observe(&copilot, |_, _, cx| cx.notify()));
 
         Self {
             selector,
@@ -119,9 +128,51 @@ impl ModelPickerDelegate {
             selected_index: 0,
             selected_description: None,
             favorites,
+            pick_copilot_when_ready: false,
             _refresh_models_task: refresh_models_task,
             _settings_subscription: settings_subscription,
+            _copilot_subscription: copilot_subscription,
             focus_handle,
+        }
+    }
+
+    /// After "Sign in with GitHub (free)" in this menu, Copilot's first
+    /// model (GPT-4o: full models come before "mini" ones) becomes this
+    /// chat's model once Copilot's models are listed, as in the right panel.
+    fn pick_copilot_if_asked(&mut self, cx: &mut Context<Picker<Self>>) {
+        if !self.pick_copilot_when_ready {
+            return;
+        }
+        let Some(model) = self.models.as_ref().and_then(first_copilot_model).cloned() else {
+            return;
+        };
+        self.pick_copilot_when_ready = false;
+        self.selector
+            .select_model(model.id.clone(), cx)
+            .detach_and_log_err(cx);
+        self.selected_model = Some(model);
+    }
+
+    fn copilot_offer(&self, cx: &mut Context<Picker<Self>>) -> Option<CopilotSignInOffer> {
+        let copilot = copilot_chat::CopilotChat::global(cx)?;
+        let listed = self
+            .models
+            .as_ref()
+            .is_some_and(|models| first_copilot_model(models).is_some());
+        match copilot_offer_for(&copilot.read(cx).status(), listed)? {
+            CopilotOffer::SigningIn => Some(CopilotSignInOffer::SigningIn),
+            CopilotOffer::SignIn => {
+                let picker = cx.entity().downgrade();
+                Some(CopilotSignInOffer::SignIn(Box::new(move |_, window, cx| {
+                    copilot_ui::sign_in_to_copilot_chat(window, cx);
+                    picker
+                        .update(cx, |picker, cx| {
+                            picker.delegate.pick_copilot_when_ready = true;
+                            cx.emit(DismissEvent);
+                        })
+                        .ok();
+                })))
+            }
         }
     }
 
@@ -373,7 +424,7 @@ impl PickerDelegate for ModelPickerDelegate {
     fn render_footer(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Picker<Self>>,
+        cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
         let focus_handle = self.focus_handle.clone();
 
@@ -381,7 +432,44 @@ impl PickerDelegate for ModelPickerDelegate {
             return None;
         }
 
-        Some(ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle).into_any_element())
+        Some(
+            ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle)
+                .copilot(self.copilot_offer(cx))
+                .into_any_element(),
+        )
+    }
+}
+
+/// What the menu offers for GitHub Copilot.
+#[derive(Debug, PartialEq)]
+enum CopilotOffer {
+    SignIn,
+    SigningIn,
+}
+
+/// Nothing once Copilot's models are listed or on their way (signed in, or
+/// a saved sign-in still loading), "Signing in…" while the code is out, and
+/// the sign-in otherwise.
+fn copilot_offer_for(status: &copilot_chat::CopilotChatStatus, listed: bool) -> Option<CopilotOffer> {
+    use copilot_chat::CopilotChatStatus;
+    if listed {
+        return None;
+    }
+    match status {
+        CopilotChatStatus::SigningIn { .. } => Some(CopilotOffer::SigningIn),
+        CopilotChatStatus::Starting | CopilotChatStatus::Authorized => None,
+        CopilotChatStatus::SignedOut | CopilotChatStatus::Error(_) => Some(CopilotOffer::SignIn),
+    }
+}
+
+/// Copilot's first model in the list: its group lists them in Copilot's
+/// own order, full models before "mini" ones, and the first is its default.
+fn first_copilot_model(models: &AgentModelList) -> Option<&AgentModelInfo> {
+    let prefix = format!("{}/", copilot_chat::PROVIDER_ID.0);
+    let is_copilot = |model: &&AgentModelInfo| model.id.as_str().starts_with(&prefix);
+    match models {
+        AgentModelList::Flat(models) => models.iter().find(is_copilot),
+        AgentModelList::Grouped(groups) => groups.values().flatten().find(is_copilot),
     }
 }
 
@@ -601,6 +689,101 @@ mod tests {
         assert_eq!(
             model_selector.selected_models.borrow().as_slice(),
             &[AgentModelId::new("manual")]
+        );
+    }
+
+    #[test]
+    fn copilot_sign_in_is_offered_until_its_models_are_listed() {
+        use copilot_chat::CopilotChatStatus;
+        assert_eq!(
+            copilot_offer_for(&CopilotChatStatus::SignedOut, false),
+            Some(CopilotOffer::SignIn)
+        );
+        assert_eq!(
+            copilot_offer_for(&CopilotChatStatus::Error("expired".into()), false),
+            Some(CopilotOffer::SignIn)
+        );
+        assert_eq!(
+            copilot_offer_for(&CopilotChatStatus::Starting, false),
+            None,
+            "a saved Copilot sign-in is still loading"
+        );
+        assert_eq!(
+            copilot_offer_for(&CopilotChatStatus::Authorized, false),
+            None,
+            "Copilot's models are on their way"
+        );
+        assert_eq!(
+            copilot_offer_for(&CopilotChatStatus::SignedOut, true),
+            None,
+            "Copilot's models are already in the menu"
+        );
+    }
+
+    #[test]
+    fn copilot_first_model_is_the_one_picked() {
+        let models = create_model_list(vec![
+            ("xAI", vec!["x_ai/grok-4.20-0309-non-reasoning"]),
+            (
+                "GitHub Copilot Chat",
+                vec!["copilot_chat/gpt-4o", "copilot_chat/gpt-4o-mini"],
+            ),
+        ]);
+        assert_eq!(
+            first_copilot_model(&models).map(|model| model.id.as_str()),
+            Some("copilot_chat/gpt-4o")
+        );
+        let without_copilot =
+            create_model_list(vec![("xAI", vec!["x_ai/grok-4.20-0309-non-reasoning"])]);
+        assert!(first_copilot_model(&without_copilot).is_none());
+    }
+
+    /// "Sign in with GitHub (free)" in this menu, then Copilot's models
+    /// arrive: the chat switches to GPT-4o by itself, once.
+    #[gpui::test]
+    fn signing_in_from_the_menu_makes_copilot_the_chat_model(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let model_selector = Rc::new(TestModelSelector::new());
+        let window_handle = cx.add_window({
+            let model_selector = model_selector.clone();
+            move |window, cx| {
+                let selector: Rc<dyn AgentModelSelector> = model_selector;
+                acp_model_selector(selector, cx.focus_handle(), window, cx)
+            }
+        });
+        cx.run_until_parked();
+
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        let copilot_listed = || {
+            create_model_list(vec![
+                ("xAI", vec!["x_ai/grok-4.20-0309-non-reasoning"]),
+                (
+                    "GitHub Copilot Chat",
+                    vec!["copilot_chat/gpt-4o", "copilot_chat/gpt-4o-mini"],
+                ),
+            ])
+        };
+        window_handle
+            .update(&mut cx, |picker, _window, cx| {
+                // Before Copilot is listed, nothing is picked yet.
+                picker.delegate.pick_copilot_when_ready = true;
+                picker.delegate.pick_copilot_if_asked(cx);
+                picker.delegate.models = Some(copilot_listed());
+                picker.delegate.pick_copilot_if_asked(cx);
+                // A later refresh doesn't pick it again.
+                picker.delegate.pick_copilot_if_asked(cx);
+            })
+            .unwrap();
+
+        assert_eq!(
+            model_selector.selected_models.borrow().as_slice(),
+            &[AgentModelId::new("copilot_chat/gpt-4o")]
         );
     }
 

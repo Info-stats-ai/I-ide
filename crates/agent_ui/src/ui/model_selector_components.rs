@@ -212,10 +212,19 @@ impl RenderOnce for ModelSelectorListItem {
     }
 }
 
+/// GitHub Copilot is free with a GitHub account, so until it's signed in
+/// the menu offers the sign-in above Configure, as the right panel's AI
+/// menu does.
+pub enum CopilotSignInOffer {
+    SignIn(Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>),
+    SigningIn,
+}
+
 #[derive(IntoElement)]
 pub struct ModelSelectorFooter {
     action: Box<dyn Action>,
     focus_handle: FocusHandle,
+    copilot: Option<CopilotSignInOffer>,
 }
 
 impl ModelSelectorFooter {
@@ -223,7 +232,13 @@ impl ModelSelectorFooter {
         Self {
             action,
             focus_handle,
+            copilot: None,
         }
+    }
+
+    pub fn copilot(mut self, offer: Option<CopilotSignInOffer>) -> Self {
+        self.copilot = offer;
+        self
     }
 }
 
@@ -231,12 +246,33 @@ impl RenderOnce for ModelSelectorFooter {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let action = self.action;
         let focus_handle = self.focus_handle;
+        let copilot = self.copilot.map(|offer| {
+            let github = Icon::new(IconName::Github).size(IconSize::Small).color(Color::Muted);
+            match offer {
+                CopilotSignInOffer::SignIn(on_click) => {
+                    Button::new("copilot-sign-in", "Sign in with GitHub (free)")
+                        .full_width()
+                        .style(ButtonStyle::Outlined)
+                        .start_icon(github)
+                        .on_click(on_click)
+                }
+                CopilotSignInOffer::SigningIn => {
+                    Button::new("copilot-sign-in", "Signing in…")
+                        .full_width()
+                        .style(ButtonStyle::Outlined)
+                        .start_icon(github)
+                        .disabled(true)
+                }
+            }
+        });
 
-        h_flex()
+        v_flex()
             .w_full()
             .p_1p5()
+            .gap_1()
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
+            .children(copilot)
             .child(
                 Button::new("configure", "Configure")
                     .full_width()

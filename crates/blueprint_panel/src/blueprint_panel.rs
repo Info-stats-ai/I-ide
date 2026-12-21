@@ -131,6 +131,74 @@ fn blueprint_http_base_url() -> String {
     std::env::var("BLUEPRINT_HTTP_URL").unwrap_or_else(|_| BLUEPRINT_HTTP_BASE_URL.to_string())
 }
 
+/// Where this computer's sign-in to I is kept: a file in I's config folder
+/// (see `zed_credentials_provider`).
+#[cfg(not(any(test, feature = "test-support")))]
+fn sign_in_store(cx: &App) -> Arc<dyn credentials_provider::CredentialsProvider> {
+    zed_credentials_provider::global(cx)
+}
+
+/// Tests keep sign-ins in memory. The real store is a file in the config
+/// folder of whoever runs them, and the test that signs out used to delete
+/// their own sign-in to I: after every `cargo test`, their I was signed out
+/// while the home screen still showed their name.
+#[cfg(any(test, feature = "test-support"))]
+fn sign_in_store(cx: &App) -> Arc<dyn credentials_provider::CredentialsProvider> {
+    cx.try_global::<TestCredentials>()
+        .map(|store| store.0.clone())
+        .unwrap_or_else(|| Arc::new(TestCredentialsStore::default()))
+}
+
+/// The sign-ins of one test's app (a test sets it to save one first).
+#[cfg(any(test, feature = "test-support"))]
+struct TestCredentials(Arc<TestCredentialsStore>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl gpui::Global for TestCredentials {}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct TestCredentialsStore(std::sync::Mutex<HashMap<String, (String, Vec<u8>)>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestCredentialsStore {
+    fn saved(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, Vec<u8>)>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl credentials_provider::CredentialsProvider for TestCredentialsStore {
+    fn read_credentials<'a>(
+        &'a self,
+        url: &'a str,
+        _cx: &'a gpui::AsyncApp,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<(String, Vec<u8>)>>> + 'a>> {
+        let saved = self.saved().get(url).cloned();
+        Box::pin(async move { Ok(saved) })
+    }
+
+    fn write_credentials<'a>(
+        &'a self,
+        url: &'a str,
+        username: &'a str,
+        password: &'a [u8],
+        _cx: &'a gpui::AsyncApp,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>> {
+        self.saved().insert(url.to_string(), (username.to_string(), password.to_vec()));
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn delete_credentials<'a>(
+        &'a self,
+        url: &'a str,
+        _cx: &'a gpui::AsyncApp,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>> {
+        self.saved().remove(url);
+        Box::pin(async move { Ok(()) })
+    }
+}
+
 // Same override pattern, for multi-user testing against a local server where
 // the OAuth providers aren't configured: starts the panel already signed in
 // with a token minted by that server's /auth/register.
@@ -1429,7 +1497,7 @@ fn send_how_it_goes(answer: &'static str, cx: &mut App) {
         let bearer = match dev_auth_from_env() {
             Some(AuthState::LoggedIn { token, .. }) => Some(token),
             _ => {
-                let credentials = cx.update(|cx| zed_credentials_provider::global(cx));
+                let credentials = cx.update(|cx| sign_in_store(cx));
                 credentials.read_credentials(&blueprint_http_base_url(), cx).await.ok().flatten().and_then(|(_, token)| String::from_utf8(token).ok())
             }
         };
@@ -1541,7 +1609,7 @@ fn start_usage_notes(cx: &mut App) {
                         let signed_in = cx.update(|cx| signed_in_account(cx).is_some());
                         match signed_in {
                             true => {
-                                let credentials = cx.update(|cx| zed_credentials_provider::global(cx));
+                                let credentials = cx.update(|cx| sign_in_store(cx));
                                 credentials
                                     .read_credentials(&blueprint_http_base_url(), cx)
                                     .await
@@ -6148,6 +6216,21 @@ impl BlueprintPanel {
         }
     }
 
+    /// Nothing is saved on this computer to sign in with, yet the name kept
+    /// beside the sign-in (for the home screen, see SIGNED_IN_ACCOUNT_KEY) is
+    /// still there: it goes too. Otherwise the home screen says "Signed in
+    /// as …" while this panel says signed out, and the sign-in a project
+    /// asks for is skipped.
+    fn forget_name_without_sign_in(&mut self, cx: &mut Context<Self>) {
+        let signed_in_elsewhere = cx.try_global::<BlueprintAuthGlobal>().is_some_and(|auth| auth.user_id.is_some());
+        if !matches!(self.auth, AuthState::LoggedOut) || signed_in_elsewhere || signed_in_account(cx).is_none() {
+            return;
+        }
+        log::info!("No saved sign-in to I on this computer: the home screen stops showing a name");
+        self.set_auth(AuthState::LoggedOut, cx);
+        cx.notify();
+    }
+
     fn load_sharing_preferences(&mut self, user_id: &str, cx: &mut Context<Self>) {
         let kvp = db::kvp::KeyValueStore::global(cx);
         let read = |key: String| kvp.read_kvp(&key).log_err().flatten();
@@ -7860,7 +7943,7 @@ impl BlueprintPanel {
             cx.notify();
             return;
         }
-        let credentials_provider = zed_credentials_provider::global(cx);
+        let credentials_provider = sign_in_store(cx);
         cx.spawn_in(window, async move |this, cx| {
             let saved = credentials_provider.read_credentials(&blueprint_http_base_url(), cx).await.ok().flatten();
             let saved = saved.and_then(|(user_id, token)| Some((user_id, String::from_utf8(token).ok()?)));
@@ -7894,7 +7977,7 @@ impl BlueprintPanel {
                 panel.auth_task = None;
                 match result {
                     Ok(AuthResult { token, user_id }) => {
-                        let credentials_provider = zed_credentials_provider::global(cx);
+                        let credentials_provider = sign_in_store(cx);
                         let stored_token = token.clone();
                         let stored_user_id = user_id.clone();
                         cx.spawn(async move |_, cx| {
@@ -7935,7 +8018,7 @@ impl BlueprintPanel {
             self.disconnect(cx);
         }
         self.remember_session(None, cx);
-        let credentials_provider = zed_credentials_provider::global(cx);
+        let credentials_provider = sign_in_store(cx);
         cx.spawn(async move |_, cx| {
             credentials_provider
                 .delete_credentials(&blueprint_http_base_url(), cx)
@@ -8127,14 +8210,19 @@ impl BlueprintPanel {
     /// session that was open, so a restart doesn't mean signing in through
     /// the browser and pasting the session ID again.
     fn restore_previous_session(&mut self, rejoin: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let credentials_provider = zed_credentials_provider::global(cx);
+        let credentials_provider = sign_in_store(cx);
         let task = cx.spawn_in(window, async move |this, cx| {
             let signed_in = this.read_with(cx, |panel, _| matches!(panel.auth, AuthState::LoggedIn { .. }))?;
             if !signed_in {
-                let Some((user_id, token)) = credentials_provider
-                    .read_credentials(&blueprint_http_base_url(), cx)
-                    .await?
-                else {
+                let saved = match credentials_provider.read_credentials(&blueprint_http_base_url(), cx).await {
+                    Ok(saved) => saved,
+                    Err(error) => {
+                        log::warn!("I's saved sign-in can't be read: {error:#}");
+                        None
+                    }
+                };
+                let Some((user_id, token)) = saved else {
+                    this.update(cx, |panel, cx| panel.forget_name_without_sign_in(cx))?;
                     return anyhow::Ok(());
                 };
                 let token = String::from_utf8(token)?;
@@ -32817,6 +32905,54 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| log_out_from_window(workspace, window, cx));
         cx.run_until_parked();
         panel.update(cx, |panel, _| assert!(matches!(panel.auth, AuthState::LoggedOut), "signed out"));
+    }
+
+    /// The home screen's name for whoever is signed in outlived the sign-in
+    /// itself (on 2026-12-20 the home screen said "Signed in as Live.onkar"
+    /// while the panel said signed out). With nothing saved to sign in with,
+    /// the name goes, and both say signed out.
+    #[gpui::test]
+    async fn a_name_without_a_saved_sign_in_is_forgotten(cx: &mut gpui::TestAppContext) {
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
+        cx.update(|_, cx| cx.set_global(TestCredentials(Arc::new(TestCredentialsStore::default()))));
+        let kvp = cx.update(|_, cx| db::kvp::KeyValueStore::global(cx));
+        kvp.write_kvp(SIGNED_IN_ACCOUNT_KEY.to_string(), "u1".to_string()).await.expect("key-value store");
+        cx.update(|_, cx| workspace::welcome::set_i_account(Some("u1".into()), cx));
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        workspace.update_in(cx, |_, window, cx| panel.update(cx, |panel, cx| panel.restore_previous_session(false, window, cx)));
+        cx.run_until_parked();
+        // Writes are made one after another: once this one is done, so is
+        // the panel's.
+        kvp.delete_kvp("i_test_writes_done".to_string()).await.expect("key-value store");
+        assert_eq!(kvp.read_kvp(SIGNED_IN_ACCOUNT_KEY).ok().flatten(), None, "the name kept for the home screen is gone");
+        cx.update(|_, cx| {
+            let shown = cx.try_global::<workspace::welcome::IAccount>().and_then(|account| account.0.clone());
+            assert_eq!(shown, None, "the home screen says signed out");
+        });
+        panel.update(cx, |panel, _| assert!(matches!(panel.auth, AuthState::LoggedOut), "the panel says signed out"));
+    }
+
+    /// A saved sign-in still signs the panel in at start, and the home
+    /// screen keeps the name.
+    #[gpui::test]
+    async fn a_saved_sign_in_is_picked_up_at_start(cx: &mut gpui::TestAppContext) {
+        let (workspace, _project, _fs, cx, _one_at_a_time) = window_with_panel(&[], cx).await;
+        let store = Arc::new(TestCredentialsStore::default());
+        store.saved().insert(blueprint_http_base_url(), ("u1".to_string(), b"test-only".to_vec()));
+        cx.update(|_, cx| cx.set_global(TestCredentials(store)));
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        workspace.update_in(cx, |_, window, cx| panel.update(cx, |panel, cx| panel.restore_previous_session(false, window, cx)));
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| {
+            assert!(matches!(&panel.auth, AuthState::LoggedIn { user_id, .. } if user_id == "u1"), "signed in from what was saved");
+        });
+        cx.update(|_, cx| {
+            let shown = cx.try_global::<workspace::welcome::IAccount>().and_then(|account| account.0.clone());
+            assert!(shown.is_some(), "the home screen shows who is signed in");
+        });
+        // The next test starts with no name kept.
+        let kvp = cx.update(|_, cx| db::kvp::KeyValueStore::global(cx));
+        kvp.delete_kvp(SIGNED_IN_ACCOUNT_KEY.to_string()).await.expect("key-value store");
     }
 
     #[gpui::test]
