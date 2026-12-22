@@ -730,15 +730,29 @@ fn brief_sections_key(user_id: &str) -> String {
 
 const SHARING_INTRO_KEY: &str = "blueprint_sharing_intro_seen";
 
-/// Plain words for an AI provider's billing error, or `None` for any other.
+/// Plain words for an AI provider's billing error, or for its "too many
+/// requests", or `None` for any other.
 fn out_of_credit_text(error: &str) -> Option<&'static str> {
     let lowered = error.to_lowercase();
-    ["credit balance", "insufficient_quota", "exceeded your current quota", "billing", "payment required"]
+    if ["credit balance", "insufficient_quota", "exceeded your current quota", "billing", "payment required"]
         .iter()
         .any(|needle| lowered.contains(needle))
-        .then_some(
-            "Out of AI credit. Add credit at console.anthropic.com → Plans & Billing, or pick another model below.",
-        )
+    {
+        return Some("Out of AI credit. Add credit at console.anthropic.com → Plans & Billing, or pick another model below.");
+    }
+    if !is_rate_limit(&lowered) {
+        return None;
+    }
+    // GitHub's free Copilot allows only so many requests in a stretch.
+    Some(if lowered.contains("github") || lowered.contains("copilot") || lowered.contains("user_global_rate_limited") {
+        "GitHub Copilot's free limit is reached for now. It comes back on its own. Until then, pick another model below. What your AI changed so far is kept."
+    } else {
+        "The AI is getting too many requests right now. Wait a minute and send again, or pick another model below. What your AI changed so far is kept."
+    })
+}
+
+fn is_rate_limit(lowered_error: &str) -> bool {
+    ["rate limit", "rate_limit", "too many requests", "ratelimit"].iter().any(|needle| lowered_error.contains(needle))
 }
 
 /// "1.2k tokens".
@@ -904,17 +918,21 @@ enum ShareMode {
     EverySave,
     /// The files an agent changed, when its run finishes.
     AgentsFinished,
+    /// Their own saves at once; what their AI changed only once the tests
+    /// that change touches have passed here (or none cover it).
+    TestsPass,
     /// Nothing until they press Sync.
     Manual,
 }
 
 impl ShareMode {
-    const ALL: [ShareMode; 3] = [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual];
+    const ALL: [ShareMode; 4] = [ShareMode::EverySave, ShareMode::TestsPass, ShareMode::AgentsFinished, ShareMode::Manual];
 
     fn key(self) -> &'static str {
         match self {
             ShareMode::EverySave => "every_save",
             ShareMode::AgentsFinished => "agents_finished",
+            ShareMode::TestsPass => "tests_pass",
             ShareMode::Manual => "manual",
         }
     }
@@ -927,6 +945,7 @@ impl ShareMode {
         match self {
             ShareMode::EverySave => "On every save",
             ShareMode::AgentsFinished => "When my AI is done",
+            ShareMode::TestsPass => "When the tests pass",
             ShareMode::Manual => "When I press sync",
         }
     }
@@ -2116,6 +2135,9 @@ struct TestRun {
     // On failure, each failing test and where to open it.
     failures: Vec<team_code::TestFailure>,
     seconds: f32,
+    // Every test file ran: this result decides whether an AI's waiting work
+    // goes to the team ("When the tests pass").
+    gate: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3562,7 +3584,10 @@ impl ChatMode {
                  - When the project has tests, a code change isn't done until you have run them \
                    yourself with run_command and read the result. If they fail because of your \
                    change, fix it and run them again. Never say tests are running, will run or \
-                   should pass: nobody runs them for you, so say what you saw.\n\
+                   should pass: nobody runs them for you, so say what you saw. Run the whole test \
+                   suite, not one file: a change often breaks tests elsewhere. If the runner \
+                   isn't installed (pytest, say), use the one the language ships with \
+                   (python3 -m unittest discover) instead of stopping.\n\
                  - Asked to fix failing tests: run them first and read the failure before you \
                    change anything. If the code was changed on purpose, bring the tests' expected \
                    values up to date; don't rewrite working code to suit an outdated test.\n\
@@ -3593,7 +3618,18 @@ fn next_line_start(text: &str, still_writing: bool) -> Option<usize> {
     let start = body.rfind('\n').map_or(0, |at| at + 1);
     let line = body[start..].trim_start();
     let is_one = line.starts_with(NEXT_OPEN) || (still_writing && !line.is_empty() && NEXT_OPEN.starts_with(line));
-    is_one.then_some(start)
+    if is_one {
+        return Some(start);
+    }
+    // Some models put it at the end of their last sentence instead.
+    if let Some(at) = body[start..].rfind(NEXT_OPEN) {
+        return Some(start + at);
+    }
+    // ... and while that sentence is being written, the tag may be arriving.
+    if still_writing {
+        return (1..NEXT_OPEN.len()).rev().find(|&len| body.ends_with(&NEXT_OPEN[..len])).map(|len| body.len() - len);
+    }
+    None
 }
 
 /// How much of an answer still being written can be shown: all but a last
@@ -4071,6 +4107,25 @@ pub struct BlueprintPanel {
     // held until the task ends, so teammates see the change on the way, can
     // hold it, and then get it together with the AI's fixes to callers.
     agent_held_paths: HashSet<String>,
+    /// "When the tests pass": this person's AI's files that haven't gone to
+    /// the team yet, and those the tests have just cleared to go.
+    waiting_for_tests: HashSet<String>,
+    tests_cleared: HashSet<String>,
+    /// The text of each waiting file that its tests were last queued for.
+    tests_queued_for: HashMap<String, Arc<str>>,
+    /// Texts whose tests have just passed: sending them doesn't run the
+    /// same tests a second time.
+    tests_passed_for: HashMap<String, Arc<str>>,
+    tests_hold_told: bool,
+    tests_hold_check: Option<Task<()>>,
+    /// The passing run (its test files, its seconds) whose proof is said
+    /// once the cleared files have really gone out, and those files.
+    tests_proof_pending: Option<(Vec<String>, f32)>,
+    /// Test runs being started (their test files are being read): until a
+    /// start is over, nobody can say whether tests cover a change.
+    tests_starting: usize,
+    tests_sent_paths: Vec<String>,
+    tests_proof_task: Option<Task<()>>,
     // Branches: this person's, the session's main one, everyone's, whether
     // changes cross branches (their choice), and what crossed.
     my_branch: String,
@@ -4770,6 +4825,16 @@ impl BlueprintPanel {
                 intent_holds: Vec::new(),
                 announced_intents: HashSet::default(),
                 agent_held_paths: HashSet::default(),
+                waiting_for_tests: HashSet::default(),
+                tests_cleared: HashSet::default(),
+                tests_queued_for: HashMap::default(),
+                tests_passed_for: HashMap::default(),
+                tests_hold_told: false,
+                tests_hold_check: None,
+                tests_proof_pending: None,
+                tests_starting: 0,
+                tests_sent_paths: Vec::new(),
+                tests_proof_task: None,
                 my_branch: String::new(),
                 main_branch: None,
                 member_branches: HashMap::default(),
@@ -7153,9 +7218,22 @@ impl BlueprintPanel {
         let message = match mode {
             ShareMode::EverySave => "Sending your files: on every save",
             ShareMode::AgentsFinished => "Sending your files: when an agent finishes",
+            ShareMode::TestsPass => "Sending your files: your saves at once, your AI's work when its tests pass",
             ShareMode::Manual => "Sending your files: when you press Sync",
         };
         self.push_notice(NoticeTone::Setting, message.into(), cx);
+        // It rests on the tests being run here after each change.
+        if mode == ShareMode::TestsPass && !self.auto_tests {
+            self.toggle_auto_tests(cx);
+        }
+        if mode != ShareMode::TestsPass && !self.waiting_for_tests.is_empty() {
+            let mut waiting: Vec<String> = self.waiting_for_tests.drain().collect();
+            waiting.sort();
+            self.tests_queued_for.clear();
+            if mode != ShareMode::Manual && self.connection == ConnectionState::Connected && !self.sharing_paused {
+                self.share_files_from_disk(waiting, true, cx);
+            }
+        }
         if mode != ShareMode::Manual {
             // What was already waiting goes now rather than on the next change.
             let waiting = std::mem::take(&mut self.unsynced_agent_paths);
@@ -7187,7 +7265,7 @@ impl BlueprintPanel {
     /// secret files never do. Files that just arrived from a teammate match
     /// the team's copy, so they aren't sent back.
     fn watch_for_saves(&mut self, cx: &mut Context<Self>) {
-        if self.share_mode != Some(ShareMode::EverySave) {
+        if !self.sends_on_save() {
             self.saved_since_share.clear();
         }
         if self._save_watch.is_some() || self.save_watch_pending {
@@ -7267,7 +7345,7 @@ impl BlueprintPanel {
                 if not_synced_as_text(&path) {
                     if sent_whole(&path)
                         && panel.connection == ConnectionState::Connected
-                        && panel.share_mode == Some(ShareMode::EverySave)
+                        && panel.sends_on_save()
                         && !panel.sharing_paused
                         && !is_sensitive_path(&path)
                         && !path_is_private(&path, &panel.private_paths)
@@ -7306,7 +7384,7 @@ impl BlueprintPanel {
                         if panel.connection != ConnectionState::Connected || paths.is_empty() {
                             return;
                         }
-                        if panel.share_mode == Some(ShareMode::EverySave) && !panel.sharing_paused {
+                        if panel.sends_on_save() && !panel.sharing_paused {
                             panel.share_files_from_disk(paths, true, cx);
                         } else {
                             // Nothing sends these on its own; show that
@@ -7611,7 +7689,7 @@ impl BlueprintPanel {
     /// while this person shares their agents' work. Stopped and failed runs
     /// wait for Sync to team: their files may be half done.
     fn auto_sync_run_files(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
-        if !matches!(self.share_mode, Some(ShareMode::AgentsFinished | ShareMode::EverySave))
+        if !matches!(self.share_mode, Some(ShareMode::AgentsFinished | ShareMode::EverySave | ShareMode::TestsPass))
             || !self.may_share_agent_work()
         {
             return;
@@ -11321,7 +11399,12 @@ impl BlueprintPanel {
                         final_answer = turn_text.trim().to_string();
                         if let Some(next) = next_message.take() {
                             this.update(cx, |panel, _| {
-                                panel.next_messages.insert(panel.active_chat.clone(), next);
+                                // The tests failed while it was answering:
+                                // "fix that" stays the suggestion.
+                                let chat = panel.active_chat.clone();
+                                if panel.next_messages.get(&chat).map(String::as_str) != Some(FIX_TESTS_MESSAGE) {
+                                    panel.next_messages.insert(chat, next);
+                                }
                             })?;
                         }
                         break;
@@ -11892,6 +11975,11 @@ impl BlueprintPanel {
                             Some(friendly) => friendly.to_string(),
                             None => format!("AI request failed: {error}"),
                         };
+                        // Stopped half way by the provider's limit: one key
+                        // carries on once it is back.
+                        if is_rate_limit(&error.to_lowercase()) {
+                            panel.next_messages.entry(panel.active_chat.clone()).or_insert_with(|| CONTINUE_MESSAGE.to_string());
+                        }
                         panel.push_system_message(message.into(), cx);
                     }
                 }
@@ -12719,6 +12807,8 @@ impl BlueprintPanel {
             collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Pending);
         }
         self.agent_path_chat.insert(path.clone(), self.active_chat.clone());
+        // What the tests cleared was the text before this write.
+        self.tests_cleared.remove(&path);
         self.agent_written_paths.insert(path);
     }
 
@@ -13141,6 +13231,29 @@ impl BlueprintPanel {
         if !automatic {
             file_claims::clear_unconfirmed(cx, &path);
         }
+        // "When the tests pass": what this person's AI changed waits for the
+        // tests. A file they send themselves is theirs to send.
+        if !automatic {
+            self.waiting_for_tests.remove(&path);
+        } else if self.share_mode == Some(ShareMode::TestsPass)
+            && self.agent_written_paths.contains(&path)
+            && !self.tests_cleared.contains(&path)
+        {
+            if self.team_versions.get(&path).is_none_or(|team| team.as_ref() != content.as_str()) {
+                self.hold_for_tests(path, content, cx);
+                return;
+            }
+            // Put back to what the team has: nothing to send, and it is
+            // marked in sync below. Its tests run again, so a failure from
+            // the text that is gone doesn't stay on screen.
+            self.waiting_for_tests.remove(&path);
+            if let Some(before) = self.tests_queued_for.remove(&path)
+                && before.as_ref() != content.as_str()
+            {
+                let me = self.local_sender_id();
+                self.queue_affected_tests(me, Some(ORIGIN_AGENT.to_string()), path.clone(), before, content.as_str().into(), cx);
+            }
+        }
         // This person's AI changed what code elsewhere calls, mid-task: that
         // file, and everything else the task writes, goes out when the task
         // ends, together, so teammates never get the callers' fixes without
@@ -13198,6 +13311,7 @@ impl BlueprintPanel {
         // agent waiting on this file can go ahead right away.
         self.sync_claims(cx);
         let written_by_agent = self.agent_written_paths.remove(&path);
+        let cleared_by_tests = self.tests_cleared.remove(&path);
         let written_in_chat = self.agent_path_chat.remove(&path);
         let edited_by_agent = collab_sync_indicator::take_agent_edited(cx, &path);
         let origin = (written_by_agent || edited_by_agent).then(|| ORIGIN_AGENT.to_string());
@@ -13209,6 +13323,15 @@ impl BlueprintPanel {
                 self.push_system_message(format!("{path} is already up to date for everyone.").into(), cx);
             }
             return;
+        }
+        // It waited for its tests and they passed: said once for all the
+        // files that go out together.
+        if cleared_by_tests && self.tests_proof_pending.is_some() {
+            self.tests_sent_paths.push(path.clone());
+            self.tests_proof_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                this.update(cx, |panel, cx| panel.say_tests_proof(cx)).ok();
+            }));
         }
         // Checked against what the team had, before the new version goes out.
         self.note_local_save(&path, &content, previous.clone(), origin.clone(), cx);
@@ -13345,7 +13468,7 @@ impl BlueprintPanel {
         if paths.is_empty() {
             return;
         }
-        if self.share_mode == Some(ShareMode::EverySave) && !self.sharing_paused {
+        if self.sends_on_save() && !self.sharing_paused {
             self.share_files_from_disk(paths, true, cx);
         } else {
             self.mark_saved_files(paths, cx);
@@ -13986,12 +14109,125 @@ impl BlueprintPanel {
     /// run's last step doesn't stay unsaved while the team already has it.
     /// Once no task is running, sends the files held while it ran.
     fn release_agent_held_paths(&mut self, cx: &mut Context<Self>) {
+        if self.ai_replies_pending == 0 {
+            self.release_work_waiting_for_tests(cx);
+        }
         if self.ai_replies_pending > 0 || self.agent_held_paths.is_empty() {
             return;
         }
         let paths: Vec<String> = self.agent_held_paths.drain().collect();
-        if self.connection == ConnectionState::Connected && self.share_mode == Some(ShareMode::EverySave) && !self.sharing_paused {
+        if self.connection == ConnectionState::Connected && self.sends_on_save() && !self.sharing_paused {
             self.share_files_from_disk(paths, true, cx);
+        }
+    }
+
+    /// Whether a saved file goes to the team without a press of Sync.
+    fn sends_on_save(&self) -> bool {
+        matches!(self.share_mode, Some(ShareMode::EverySave | ShareMode::TestsPass))
+    }
+
+    /// "When the tests pass": `path`, which this person's AI changed, stays
+    /// here for now. It is looked at again when the tests finish, and a
+    /// moment from now in case no test covers it.
+    fn hold_for_tests(&mut self, path: String, content: String, cx: &mut Context<Self>) {
+        self.set_file_sync(&path, FileSyncState::NotSent, None, cx);
+        let content: Arc<str> = content.into();
+        match self.tests_queued_for.insert(path.clone(), content.clone()) {
+            // Its tests were asked for on this very text.
+            Some(tested) if tested.as_ref() == content.as_ref() => {}
+            // They ran on an earlier text (the person fixed it by hand, or
+            // the AI wrote again): they run again on this one.
+            Some(tested) => {
+                let me = self.local_sender_id();
+                self.queue_affected_tests(me, Some(ORIGIN_AGENT.to_string()), path.clone(), tested, content, cx);
+            }
+            // An AI in the Agent panel writes without this panel hearing of
+            // each change: its tests are asked for here.
+            None => {
+                let team_version = self.team_versions.get(&path).cloned();
+                self.note_local_save(&path, &content, team_version, Some(ORIGIN_AGENT.to_string()), cx);
+            }
+        }
+        self.waiting_for_tests.insert(path);
+        self.tests_hold_check = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TESTS_HOLD_CHECK).await;
+            this.update(cx, |panel, cx| panel.release_work_waiting_for_tests(cx)).ok();
+        }));
+    }
+
+    /// The proof goes with the work: "Tests passed (…). Sent to the team: …"
+    /// on the AI's run, where teammates see it in Team activity.
+    fn say_tests_proof(&mut self, cx: &mut Context<Self>) {
+        let Some((test_files, seconds)) = self.tests_proof_pending.take() else {
+            return;
+        };
+        let mut sent = std::mem::take(&mut self.tests_sent_paths);
+        if sent.is_empty() {
+            return;
+        }
+        sent.sort();
+        sent.dedup();
+        let proof = tests_proof(&test_files, seconds, &sent);
+        let own_run = self
+            .agent_runs
+            .iter()
+            .rev()
+            .find(|run| run.user_id == LOCAL_SENDER_ID)
+            .map(|run| (run.agent.clone(), run.run_id.clone()));
+        if let Some((agent, run_id)) = own_run {
+            let share = self.may_share_agent_work();
+            self.record_agent_step(&agent, Some(&run_id), StepKind::Result, &proof, None, share, cx);
+        }
+        self.show_toast(NoticeTone::Files, "Tests passed. Your AI's work went to the team.".into(), cx);
+    }
+
+    /// "When the tests pass": the AI's files that were waiting go to the team
+    /// once the tests their change touches have passed, or none cover it.
+    /// While those tests fail they stay here, and their owner is told once.
+    fn release_work_waiting_for_tests(&mut self, cx: &mut Context<Self>) {
+        if self.waiting_for_tests.is_empty() || self.connection != ConnectionState::Connected || self.sharing_paused {
+            return;
+        }
+        let tests_running = self.pending_tests.is_some()
+            || self.tests_starting > 0
+            || self.test_runs.iter().any(|run| run.state == TestRunState::Running);
+        // The newest result that counts: a run of every test, or one after
+        // this person's own change (their AI's, or their fix of it).
+        let newest_run = self.test_runs.iter().rev().find(|run| run.gate || self.is_own_sender(&run.sender)).cloned();
+        // Tests a teammate's change had already broken don't keep this
+        // person's work back: it goes, without a "tests passed" line.
+        let newest = newest_run
+            .as_ref()
+            .filter(|run| run.state != TestRunState::Failed || self.is_own_sender(&run.sender))
+            .map(|run| run.state);
+        match tests_verdict(self.ai_replies_pending > 0, tests_running, newest) {
+            TestsVerdict::Wait => {}
+            TestsVerdict::Hold => {
+                if !self.tests_hold_told {
+                    self.tests_hold_told = true;
+                    self.show_toast(
+                        NoticeTone::Problem,
+                        "Held back: the tests fail, so your AI's change stays with you. Fix it, or press sync on a file to send it anyway."
+                            .into(),
+                        cx,
+                    );
+                }
+            }
+            TestsVerdict::Send => {
+                let mut paths: Vec<String> = self.waiting_for_tests.drain().collect();
+                paths.sort();
+                self.tests_hold_told = false;
+                let tested = std::mem::take(&mut self.tests_queued_for);
+                self.tests_passed_for = if newest == Some(TestRunState::Passed) { tested } else { HashMap::default() };
+                // Each file passes the hold once, when its turn comes.
+                self.tests_cleared.extend(paths.iter().cloned());
+                // The proof is said once files have really gone out: one
+                // put back to what the team has is nothing to send.
+                self.tests_sent_paths.clear();
+                self.tests_proof_pending =
+                    newest_run.filter(|run| run.state == TestRunState::Passed).map(|run| (run.files, run.seconds));
+                self.share_files_from_disk(paths, true, cx);
+            }
         }
     }
 
@@ -15107,11 +15343,16 @@ impl BlueprintPanel {
                     let item = open.await?;
                     if let Some(editor) = item.downcast::<Editor>() {
                         editor.update_in(cx, |editor, window, cx| {
-                            editor.go_to_singleton_buffer_range(
-                                text::Point::new(row, 0)..text::Point::new(row + rows - 1, u32::MAX / 2),
-                                window,
-                                cx,
-                            )
+                            // Never past the end of the file or of a line:
+                            // the AI's line numbers can be off.
+                            let buffer = editor.buffer().read(cx).snapshot(cx);
+                            let last_row = buffer.max_point().row;
+                            let start = text::Point::new(row.min(last_row), 0);
+                            let end = buffer.clip_point(
+                                text::Point::new((row + rows - 1).min(last_row), u32::MAX / 2),
+                                text::Bias::Left,
+                            );
+                            editor.go_to_singleton_buffer_range(start..end, window, cx)
                         })?;
                     }
                     Ok(())
@@ -15777,6 +16018,17 @@ impl BlueprintPanel {
                 }
             }
         }
+        if self.share_mode == Some(ShareMode::TestsPass) {
+            // Written again while it waits for its tests (a fix, or the AI
+            // taking its change back): they run again on this text, even
+            // when it is what the team already has.
+            if let Some(tested) = self.tests_queued_for.insert(path.to_string(), content.clone())
+                && tested.as_ref() != content.as_ref()
+            {
+                let me = self.local_sender_id();
+                self.queue_affected_tests(me, Some(ORIGIN_AGENT.to_string()), path.to_string(), tested, content.clone(), cx);
+            }
+        }
         self.note_local_save(path, &content, team_version, Some(ORIGIN_AGENT.to_string()), cx);
     }
 
@@ -15986,6 +16238,10 @@ impl BlueprintPanel {
         if !self.auto_tests || !team_code::is_source_path(&path) {
             return;
         }
+        // This text's tests passed a moment ago, before it was sent.
+        if self.tests_passed_for.remove(&path).is_some_and(|passed| passed.as_ref() == after.as_ref()) {
+            return;
+        }
         let is_test = team_code::is_test_path(&path);
         let names = if is_test { Vec::new() } else { team_code::changed_functions(&before, &after) };
         // No function changed but the file did (a constant, an import, a
@@ -16029,7 +16285,9 @@ impl BlueprintPanel {
         let Some(sources) = self.load_project_sources(team_code::is_test_path, cx) else {
             return;
         };
+        self.tests_starting += 1;
         cx.spawn(async move |this, cx| {
+            let started: anyhow::Result<()> = async {
             let tests = sources.await;
             let mut files: Vec<String> = pending.test_files.clone();
             for module in pending.modules.iter().map(Some).chain(std::iter::once(None)) {
@@ -16039,11 +16297,30 @@ impl BlueprintPanel {
                     }
                 }
             }
+            // "When the tests pass": what decides for an AI's waiting work is
+            // every test, not only those that name what changed. A change
+            // often breaks tests that never mention it (seen on 2026-12-22:
+            // a tax rate's own tests passed while seven others failed).
+            let gate = this.read_with(cx, |panel, _| {
+                panel.share_mode == Some(ShareMode::TestsPass)
+                    && (!panel.waiting_for_tests.is_empty()
+                        || (pending.origin.as_deref() == Some(ORIGIN_AGENT) && panel.is_own_sender(&pending.sender)))
+            })? && tests.len() <= WHOLE_SUITE_MAX_FILES;
+            if gate {
+                for (file, _) in &tests {
+                    if !files.contains(file) {
+                        files.push(file.clone());
+                    }
+                }
+            }
             if files.is_empty() {
+                // No test covers the change: nothing to wait for.
+                this.update(cx, |panel, cx| panel.release_work_waiting_for_tests(cx))?;
                 return Ok(());
             }
             let package_json = std::fs::read_to_string(root.join("package.json")).ok();
             let Some(command) = team_code::test_command(&files, |path| root.join(path).exists(), package_json.as_deref()) else {
+                this.update(cx, |panel, cx| panel.release_work_waiting_for_tests(cx))?;
                 return Ok(());
             };
             let id = this.update(cx, |panel, cx| {
@@ -16061,6 +16338,7 @@ impl BlueprintPanel {
                     excerpt: String::new(),
                     failures: Vec::new(),
                     seconds: 0.,
+                    gate,
                 });
                 if panel.test_runs.len() > 3 {
                     panel.test_runs.remove(0);
@@ -16082,6 +16360,16 @@ impl BlueprintPanel {
                     this.update(cx, |panel, cx| panel.finish_test_run(id, !result.is_error, &result.output, seconds, cx)).ok();
                 }));
             })
+            }
+            .await;
+            // The start is over, with a run going or with none to run: work
+            // that waits for the tests is looked at again.
+            this.update(cx, |panel, cx| {
+                panel.tests_starting = panel.tests_starting.saturating_sub(1);
+                panel.release_work_waiting_for_tests(cx);
+            })
+            .ok();
+            started
         })
         .detach_and_log_err(cx);
     }
@@ -16109,6 +16397,7 @@ impl BlueprintPanel {
         // nothing to report, least of all a failure.
         if !passed && team_code::ran_no_tests(output) {
             self.test_runs.retain(|run| run.id != id);
+            self.release_work_waiting_for_tests(cx);
             cx.notify();
             return;
         }
@@ -16138,6 +16427,7 @@ impl BlueprintPanel {
                         cx,
                     );
                 }
+                self.release_work_waiting_for_tests(cx);
                 cx.notify();
                 return;
             }
@@ -16162,6 +16452,11 @@ impl BlueprintPanel {
             run.paths = paths;
         }
         let run = run.clone();
+        // They pass now: a "fix that" suggestion still in the box is out of date.
+        if passed && self.next_messages.get(&self.active_chat).map(String::as_str) == Some(FIX_TESTS_MESSAGE) {
+            self.next_messages.remove(&self.active_chat);
+            self.refresh_composer_hint_soon(cx);
+        }
         // This result replaces older ones for the same tests.
         self.test_runs.retain(|older| older.id == run.id || !superseded_by(older, &run));
         self.step_seq += 1;
@@ -16172,9 +16467,11 @@ impl BlueprintPanel {
             // This person's own AI broke them: one key asks it to put that
             // right. Nothing is sent until they take the suggestion.
             if !still && run.origin.as_deref() == Some(ORIGIN_AGENT) && self.is_own_sender(&run.sender) {
-                self.next_messages.entry(self.active_chat.clone()).or_insert_with(|| FIX_TESTS_MESSAGE.to_string());
+                self.next_messages.insert(self.active_chat.clone(), FIX_TESTS_MESSAGE.to_string());
+                self.refresh_composer_hint_soon(cx);
             }
         }
+        self.release_work_waiting_for_tests(cx);
         cx.notify();
     }
 
@@ -23721,6 +24018,12 @@ impl BlueprintPanel {
                         .filter(|step| step.user_id == run.user_id && step.run_id.as_deref() == Some(run.run_id.as_str()))
                         .collect()
                 };
+                // Its work waited for the tests and went out when they passed.
+                let proof = steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.kind == "result" && step.text.starts_with(TESTS_PROOF_START))
+                    .map(|step| step.text.clone());
                 let toggle_key = key.clone();
                 let tip = format!(
                     "{status_label}: {}{}",
@@ -23747,6 +24050,15 @@ impl BlueprintPanel {
                                         .truncate(),
                                 ),
                             )
+                            .when_some(proof, |this, proof| {
+                                this.child(
+                                    div()
+                                        .id(id("tested"))
+                                        .flex_none()
+                                        .child(Label::new("tested").size(LabelSize::XSmall).color(Color::Success))
+                                        .tooltip(Tooltip::text(proof)),
+                                )
+                            })
                             // Teammates' verdicts on your run. On a teammate's run
                             // your own two thumbs show your choice, so a second
                             // green thumb beside them would only repeat it.
@@ -24484,6 +24796,11 @@ impl BlueprintPanel {
                     Some(FileSyncState::ToReview) => {
                         ("to review", PillTone::Working, "A teammate's version is waiting. Your copy is unchanged until you take it.")
                     }
+                    Some(FileSyncState::NotSent) if self.waiting_for_tests.contains(path.as_str()) => (
+                        "waits for tests",
+                        PillTone::Busy,
+                        "Your AI changed this. It goes to the team when its tests pass. Press sync to send it now.",
+                    ),
                     Some(FileSyncState::NotSent) => {
                         ("not sent", PillTone::Busy, "You saved changes the team doesn't have yet.")
                     }
@@ -24561,6 +24878,7 @@ impl BlueprintPanel {
                                     "conflict" => (IconName::Warning, Color::Error),
                                     "to review" => (IconName::Eye, Color::Warning),
                                     "not sent" => (IconName::ArrowUp, Color::Accent),
+                                    "waits for tests" => (IconName::LoadCircle, Color::Warning),
                                     "private" => (IconName::Lock, Color::Muted),
                                     "in sync" => (IconName::Check, Color::Success),
                                     "coming" => (IconName::LoadCircle, Color::Accent),
@@ -25679,7 +25997,7 @@ impl BlueprintPanel {
                     let weak_panel = weak_panel.clone();
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
                         menu = menu.header("I send");
-                        for mode in [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual] {
+                        for mode in ShareMode::ALL {
                             let weak_panel = weak_panel.clone();
                             menu = menu.toggleable_entry(
                                 mode.label(),
@@ -28112,6 +28430,52 @@ fn hold_for_agent_task(
 
 /// Whether `newer`'s result replaces `older`'s card: it ran the same tests
 /// (or more), and `older` isn't still running.
+/// With more test files than this, only the tests that name what changed
+/// are run before an AI's work goes out: a whole run would take too long.
+const WHOLE_SUITE_MAX_FILES: usize = 300;
+
+/// How long an AI's file waits before a look at whether any test covers it.
+const TESTS_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// What happens to an AI's work that waits for its tests.
+#[derive(Debug, PartialEq)]
+enum TestsVerdict {
+    /// The AI is still working, or the tests are still running.
+    Wait,
+    /// The tests its change touches fail.
+    Hold,
+    /// They passed, or none cover the change.
+    Send,
+}
+
+/// The line teammates read with an AI's work that waited for its tests:
+/// which tests passed, how long they took, and what went out.
+const TESTS_PROOF_START: &str = "Tests passed (";
+
+fn tests_proof(test_files: &[String], seconds: f32, sent: &[String]) -> String {
+    let names = |paths: &[String]| {
+        let mut names: Vec<&str> = paths.iter().take(3).map(|path| path.rsplit('/').next().unwrap_or(path)).collect();
+        if paths.len() > 3 {
+            names.push("…");
+        }
+        names.join(", ")
+    };
+    let took = if seconds < 1. { "under a second".to_string() } else { format!("{} s", seconds.round() as u32) };
+    let tests = if test_files.len() > 3 { format!("{} test files", test_files.len()) } else { names(test_files) };
+    format!("{TESTS_PROOF_START}{tests}, {took}). Sent to the team: {}.", names(sent))
+}
+
+fn tests_verdict(ai_working: bool, tests_running: bool, newest_run_of_own_ai: Option<TestRunState>) -> TestsVerdict {
+    if ai_working || tests_running {
+        return TestsVerdict::Wait;
+    }
+    match newest_run_of_own_ai {
+        Some(TestRunState::Running) => TestsVerdict::Wait,
+        Some(TestRunState::Failed) => TestsVerdict::Hold,
+        Some(TestRunState::Passed) | None => TestsVerdict::Send,
+    }
+}
+
 /// Whose change these failing tests go back to, when an earlier run (not
 /// `id`) already had every one of them failing: its sender, origin and files.
 fn already_failing(
@@ -31563,6 +31927,12 @@ mod tests {
         assert!(out_of_credit_text("Your credit balance is too low to access the Anthropic API.").is_some());
         assert!(out_of_credit_text("Error code 429: insufficient_quota").is_some());
         assert!(out_of_credit_text("connection reset by peer").is_none());
+        // GitHub's free Copilot limit (seen on 2026-12-22), and any other provider's.
+        let copilot = out_of_credit_text(
+            "Failed to connect to API: 429 Too Many Requests {\"error\":{\"message\":\"Sorry, you've exceeded your rate limit for utility models.\",\"code\":\"user_global_rate_limited:free\"}}",
+        );
+        assert!(copilot.is_some_and(|text| text.starts_with("GitHub Copilot's free limit")));
+        assert!(out_of_credit_text("429 Too Many Requests").is_some_and(|text| text.starts_with("The AI is getting too many")));
     }
 
     #[test]
@@ -32842,6 +33212,7 @@ mod tests {
             excerpt: String::new(),
             failures: Vec::new(),
             seconds: 0.2,
+            gate: false,
         };
         let failed = run(1, TestRunState::Failed, &["tests/test_invoice.py"]);
         let passed = run(2, TestRunState::Passed, &["tests/test_invoice.py", "tests/test_payments.py"]);
@@ -32962,6 +33333,29 @@ mod tests {
         panel.update(cx, |panel, _| assert!(matches!(panel.auth, AuthState::LoggedOut), "signed out"));
     }
 
+    /// "When the tests pass": an AI's work waits while it works or the tests
+    /// run, stays here while they fail, and goes once they pass or when no
+    /// test covers the change.
+    #[test]
+    fn an_ais_work_goes_to_the_team_only_when_its_tests_pass() {
+        assert_eq!(tests_verdict(true, false, Some(TestRunState::Passed)), TestsVerdict::Wait, "the AI is still writing");
+        assert_eq!(tests_verdict(false, true, Some(TestRunState::Passed)), TestsVerdict::Wait, "newer tests are running");
+        assert_eq!(tests_verdict(false, false, Some(TestRunState::Running)), TestsVerdict::Wait);
+        assert_eq!(tests_verdict(false, false, Some(TestRunState::Failed)), TestsVerdict::Hold);
+        assert_eq!(tests_verdict(false, false, Some(TestRunState::Passed)), TestsVerdict::Send);
+        assert_eq!(tests_verdict(false, false, None), TestsVerdict::Send, "no test covers the change");
+        assert_eq!(ShareMode::from_key("tests_pass"), Some(ShareMode::TestsPass));
+        let paths = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            tests_proof(&paths(&["tests/test_cart.py"]), 0.4, &paths(&["shop/cart.py", "shop/pricing.py"])),
+            "Tests passed (test_cart.py, under a second). Sent to the team: cart.py, pricing.py."
+        );
+        assert_eq!(
+            tests_proof(&paths(&["a/t1.py", "t2.py", "t3.py", "t4.py"]), 12.6, &paths(&["x.py"])),
+            "Tests passed (4 test files, 13 s). Sent to the team: x.py."
+        );
+    }
+
     /// Tests a teammate's AI already broke are not blamed on the next change
     /// that leaves them failing; new failures are.
     #[test]
@@ -32977,6 +33371,7 @@ mod tests {
             excerpt: String::new(),
             failures,
             seconds: 0.2,
+            gate: false,
         };
         let runs = vec![
             run(1, "alice", TestRunState::Failed, vec![failure("test_refund_rate"), failure("test_average_order_value")]),
@@ -33689,6 +34084,12 @@ mod tests {
         }
         assert_eq!(shown_while_writing("Use a\n<nav> element"), "Use a\n<nav> element");
         assert_eq!(shown_while_writing("Use a\n<n"), "Use a\n");
+        // At the end of the last sentence instead of on a line of its own
+        // (GPT-4o, 2026-12-22): read all the same, and never shown.
+        let (said, next) = split_next_message("Nothing else was changed. <next>Run the tests.</next>");
+        assert_eq!((said, next.as_deref()), ("Nothing else was changed.", Some("Run the tests.")));
+        assert_eq!(shown_while_writing("Nothing else was changed. <ne"), "Nothing else was changed. ");
+        assert_eq!(shown_while_writing("if a < b"), "if a < b");
     }
 
     #[test]
