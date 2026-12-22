@@ -3559,6 +3559,13 @@ impl ChatMode {
                    read all the files you need at once, write all the files of a change at once, \
                    and run the tests in the same step as the last edit (tools run in the order you \
                    call them).\n\
+                 - When the project has tests, a code change isn't done until you have run them \
+                   yourself with run_command and read the result. If they fail because of your \
+                   change, fix it and run them again. Never say tests are running, will run or \
+                   should pass: nobody runs them for you, so say what you saw.\n\
+                 - Asked to fix failing tests: run them first and read the failure before you \
+                   change anything. If the code was changed on purpose, bring the tests' expected \
+                   values up to date; don't rewrite working code to suit an outdated test.\n\
                  - After using tools, give a brief summary of what you did.\n\
                  - If you genuinely need clarification before acting (ambiguous path, \
                    destructive operation), ask one short question only.\n\
@@ -11321,6 +11328,10 @@ impl BlueprintPanel {
                     }
                     if turn + 1 == AGENT_MAX_TURNS {
                         full_reply.push_str("(Stopped after the maximum number of tool steps — ask me to continue.)");
+                        // One key carries on: the message box offers it.
+                        this.update(cx, |panel, _| {
+                            panel.next_messages.insert(panel.active_chat.clone(), CONTINUE_MESSAGE.to_string());
+                        })?;
                         break;
                     }
 
@@ -16131,24 +16142,38 @@ impl BlueprintPanel {
                 return;
             }
         }
+        let failures = if passed { Vec::new() } else { team_code::test_failures(output, 6) };
+        // Tests that were failing before this change stay with the change
+        // that broke them: a later change that leaves them as they were is
+        // not to blame (seen on 2026-12-22: Bob's AI was named for three
+        // tests Alice's AI had broken).
+        let broken_earlier = already_failing(&self.test_runs, id, &failures);
         let Some(run) = self.test_runs.iter_mut().find(|run| run.id == id) else {
             return;
         };
         run.state = if passed { TestRunState::Passed } else { TestRunState::Failed };
         run.seconds = seconds;
         run.excerpt = if passed { String::new() } else { team_code::failure_excerpt(output, 6) };
-        run.failures = if passed { Vec::new() } else { team_code::test_failures(output, 6) };
+        run.failures = failures;
+        let still = broken_earlier.is_some();
+        if let Some((sender, origin, paths)) = broken_earlier {
+            run.sender = sender;
+            run.origin = origin;
+            run.paths = paths;
+        }
         let run = run.clone();
         // This result replaces older ones for the same tests.
         self.test_runs.retain(|older| older.id == run.id || !superseded_by(older, &run));
         self.step_seq += 1;
         if !passed {
             let change = self.change_by_in_sentence(&run.sender, run.origin.as_deref());
-            self.show_toast(
-                NoticeTone::Problem,
-                format!("Tests fail after {change} to {}. See Team activity.", run.paths.join(", ")).into(),
-                cx,
-            );
+            let fail = if still { "Tests still fail" } else { "Tests fail" };
+            self.show_toast(NoticeTone::Problem, format!("{fail} after {change} to {}. See Team activity.", run.paths.join(", ")).into(), cx);
+            // This person's own AI broke them: one key asks it to put that
+            // right. Nothing is sent until they take the suggestion.
+            if !still && run.origin.as_deref() == Some(ORIGIN_AGENT) && self.is_own_sender(&run.sender) {
+                self.next_messages.entry(self.active_chat.clone()).or_insert_with(|| FIX_TESTS_MESSAGE.to_string());
+            }
         }
         cx.notify();
     }
@@ -16202,7 +16227,14 @@ impl BlueprintPanel {
         if lines.is_empty() {
             return String::new();
         }
-        format!("Tests run automatically after changes (your user's and teammates'):\n{}", lines.join("\n"))
+        // Said so the AI doesn't take these for a check of the change it is
+        // making now: asked to change code, GPT-4o answered "tests are
+        // running automatically" and stopped without running any.
+        format!(
+            "Results of earlier test runs on this computer, after changes that had already landed (your user's and teammates'). \
+             They say nothing about the change you are making now: run the tests yourself before you finish.\n{}",
+            lines.join("\n")
+        )
     }
 
     fn toggle_auto_tests(&mut self, cx: &mut Context<Self>) {
@@ -26544,6 +26576,10 @@ const AGENT_TOOL_OUTPUT_LIMIT: usize = 20_000;
 const AGENT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 // Real building work (read, write, test, fix) needs room; 12 ran out in testing.
 const AGENT_MAX_TURNS: usize = 40;
+/// Offered in the message box when a run stops at that limit.
+const CONTINUE_MESSAGE: &str = "Continue where you stopped.";
+/// Offered in the message box when the tests fail after this person's AI's change.
+const FIX_TESTS_MESSAGE: &str = "The tests fail after your change. Fix that.";
 
 struct AgentToolResult {
     output: String,
@@ -28076,6 +28112,25 @@ fn hold_for_agent_task(
 
 /// Whether `newer`'s result replaces `older`'s card: it ran the same tests
 /// (or more), and `older` isn't still running.
+/// Whose change these failing tests go back to, when an earlier run (not
+/// `id`) already had every one of them failing: its sender, origin and files.
+fn already_failing(
+    runs: &[TestRun],
+    id: u64,
+    failures: &[team_code::TestFailure],
+) -> Option<(String, Option<String>, Vec<String>)> {
+    if failures.is_empty() {
+        return None;
+    }
+    runs.iter()
+        .find(|older| {
+            older.id != id
+                && older.state == TestRunState::Failed
+                && failures.iter().all(|failure| older.failures.iter().any(|earlier| earlier.name == failure.name))
+        })
+        .map(|older| (older.sender.clone(), older.origin.clone(), older.paths.clone()))
+}
+
 fn superseded_by(older: &TestRun, newer: &TestRun) -> bool {
     older.id != newer.id && older.state != TestRunState::Running && older.files.iter().all(|file| newer.files.contains(file))
 }
@@ -32905,6 +32960,35 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| log_out_from_window(workspace, window, cx));
         cx.run_until_parked();
         panel.update(cx, |panel, _| assert!(matches!(panel.auth, AuthState::LoggedOut), "signed out"));
+    }
+
+    /// Tests a teammate's AI already broke are not blamed on the next change
+    /// that leaves them failing; new failures are.
+    #[test]
+    fn failing_tests_stay_with_the_change_that_broke_them() {
+        let failure = |name: &str| team_code::TestFailure { name: name.to_string(), file: None, line: None };
+        let run = |id: u64, sender: &str, state: TestRunState, failures: Vec<team_code::TestFailure>| TestRun {
+            id,
+            sender: sender.to_string(),
+            origin: Some(ORIGIN_AGENT.to_string()),
+            paths: vec![format!("shop/{sender}.py")],
+            files: vec!["tests/test_reports.py".to_string()],
+            state,
+            excerpt: String::new(),
+            failures,
+            seconds: 0.2,
+        };
+        let runs = vec![
+            run(1, "alice", TestRunState::Failed, vec![failure("test_refund_rate"), failure("test_average_order_value")]),
+            run(2, "bob", TestRunState::Running, Vec::new()),
+        ];
+        let same = [failure("test_refund_rate"), failure("test_average_order_value")];
+        let (sender, _, paths) = already_failing(&runs, 2, &same).expect("the same tests were failing before");
+        assert_eq!((sender.as_str(), paths), ("alice", vec!["shop/alice.py".to_string()]));
+        let one_more = [failure("test_refund_rate"), failure("test_gift_note")];
+        assert_eq!(already_failing(&runs, 2, &one_more), None, "a test that passed before is the new change's");
+        assert_eq!(already_failing(&runs, 2, &[]), None);
+        assert_eq!(already_failing(&runs, 1, &same), None, "a run isn't its own earlier one");
     }
 
     /// The home screen's name for whoever is signed in outlived the sign-in

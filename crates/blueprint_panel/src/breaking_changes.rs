@@ -239,12 +239,36 @@ fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
+/// How a method is called on the caller's own object.
+const OWN_RECEIVERS: &[&str] = &["self.", "cls."];
+
+/// Whether `content` defines a method called `name`: a function whose first
+/// parameter is the object itself (`def name(self`, `fn name(&mut self`).
+fn defines_own_method(content: &str, name: &str) -> bool {
+    content.lines().any(|line| {
+        ["def ", "fn "].iter().any(|keyword| {
+            let Some(at) = line.find(&format!("{keyword}{name}(")) else {
+                return false;
+            };
+            let first = line[at + keyword.len() + name.len() + 1..].trim_start().trim_start_matches('&').trim_start();
+            let first = first.strip_prefix("mut ").unwrap_or(first);
+            ["self", "cls"].iter().any(|receiver| {
+                first.strip_prefix(receiver).is_some_and(|rest| rest.chars().next().is_none_or(|c| !is_identifier_char(c)))
+            })
+        })
+    })
+}
+
 /// The lines in `content` that call any of `names`, skipping definitions,
 /// comment lines, and calls a test expects to fail (inside
 /// `with self.assertRaises(...)` / `with pytest.raises(...)`, or on a line
 /// checked with `toThrow` / `assert.throws`).
 pub fn find_calls(path: &str, content: &str, names: &[String]) -> Vec<CallSite> {
     let mut calls = Vec::new();
+    // Names this file also gives to a method of its own (`def quote(self, ...)`
+    // in a test class, beside the module's `quote()`): `self.quote()` there
+    // calls that method, not the changed function.
+    let own_methods: Vec<&String> = names.iter().filter(|name| defines_own_method(content, name)).collect();
     // Indentation of the `with ...raises(...)` line we are inside, if any.
     let mut expects_error_at: Option<usize> = None;
     for (index, line) in content.lines().enumerate() {
@@ -277,9 +301,11 @@ pub fn find_calls(path: &str, content: &str, names: &[String]) -> Vec<CallSite> 
         }
         let calls_one = names.iter().any(|name| {
             line.match_indices(name.as_str()).any(|(at, _)| {
-                let before_ok = line[..at].chars().next_back().is_none_or(|c| !is_identifier_char(c));
+                let before = &line[..at];
+                let before_ok = before.chars().next_back().is_none_or(|c| !is_identifier_char(c));
                 let after = line[at + name.len()..].trim_start();
-                before_ok && after.starts_with('(')
+                let own_method = own_methods.contains(&name) && OWN_RECEIVERS.iter().any(|receiver| before.ends_with(receiver));
+                before_ok && after.starts_with('(') && !own_method
             })
         });
         if calls_one {
@@ -573,6 +599,23 @@ mod tests {
 
     fn change(old: &str, new: &str) -> SignatureChange {
         SignatureChange { name: old.split('(').next().unwrap().to_string(), old: old.into(), new: Some(new.into()) }
+    }
+
+    /// Found in the demo on 2026-12-22: a test class had its own helper
+    /// `quote(self)`, and every `self.quote()` was listed as a call to the
+    /// module's `quote()` after its signature changed.
+    #[test]
+    fn a_files_own_method_of_the_same_name_is_not_a_call() {
+        let test = "from shop.pricing import quote\n\nclass QuoteTest(unittest.TestCase):\n    def quote(self, express=False):\n        return quote(self.cart, self.ada, TODAY)\n\n    def test_plain(self):\n        q = self.quote()\n        self.assertEqual(quote(cart, self.ada, TODAY).discount, ZERO)\n";
+        let lines: Vec<usize> = find_calls("tests/test_pricing.py", test, &["quote".to_string()]).iter().map(|call| call.line).collect();
+        assert_eq!(lines, vec![5, 9], "the two real calls, not `self.quote()` on line 8");
+        // Without a method of its own by that name, `self.quote()` may be an
+        // imported function kept on the object: it still counts.
+        let other = "class T:\n    def test_plain(self):\n        q = self.quote()\n";
+        assert_eq!(find_calls("tests/test_other.py", other, &["quote".to_string()]).len(), 1);
+        // A method on another object is still a call to it.
+        let orders = "class Orders:\n    def total(self):\n        return 0\n\n    def report(self, cart):\n        return cart.total() + self.total()\n";
+        assert_eq!(find_calls("shop/orders.py", orders, &["total".to_string()]).len(), 1);
     }
 
     #[test]
