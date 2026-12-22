@@ -190,7 +190,10 @@ fn handle(message: &Value, tools: &[Value], sender: &mpsc::UnboundedSender<ToolC
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": action_log::team_context::MCP_SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
                 "instructions": "Editor use from the I editor: exact references, definitions, renames and diagnostics \
-                                 from its language servers, and a search of the team's code. Prefer these over text search."
+                                 from its language servers, and a search of the team's code. Prefer these over text search. \
+                                 Other people and their AIs may be working in this project at the same time: call \
+                                 start_change before you edit a file and finish_change when you are done, and act on \
+                                 what finish_change says about broken calls and failing tests."
             })
         }
         "ping" => json!({}),
@@ -254,6 +257,7 @@ mod tests {
         let reply: Value = serde_json::from_str(&body).unwrap();
         let names: Vec<&str> = reply["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"find_references") && names.contains(&"find_code"));
+        assert!(names.contains(&"start_change") && names.contains(&"finish_change"));
 
         // A tool call goes to the editor and its answer comes back.
         let (url, token) = (server.url.clone(), server.token.clone());

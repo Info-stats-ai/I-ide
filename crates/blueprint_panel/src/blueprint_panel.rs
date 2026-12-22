@@ -2138,6 +2138,7 @@ struct TestRun {
     // Every test file ran: this result decides whether an AI's waiting work
     // goes to the team ("When the tests pass").
     gate: bool,
+    started: std::time::Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4124,6 +4125,11 @@ pub struct BlueprintPanel {
     /// Test runs being started (their test files are being read): until a
     /// start is over, nobody can say whether tests cover a change.
     tests_starting: usize,
+    /// Files an AI outside I said it is changing (start_change), and when:
+    /// until it says it is done, each save of them is an AI's work.
+    outside_changes: HashMap<String, std::time::Instant>,
+    /// The run each of those files is shown under in Team activity.
+    outside_runs: HashMap<String, String>,
     tests_sent_paths: Vec<String>,
     tests_proof_task: Option<Task<()>>,
     // Branches: this person's, the session's main one, everyone's, whether
@@ -4833,6 +4839,8 @@ impl BlueprintPanel {
                 tests_hold_check: None,
                 tests_proof_pending: None,
                 tests_starting: 0,
+                outside_changes: HashMap::default(),
+                outside_runs: HashMap::default(),
                 tests_sent_paths: Vec::new(),
                 tests_proof_task: None,
                 my_branch: String::new(),
@@ -13231,6 +13239,12 @@ impl BlueprintPanel {
         if !automatic {
             file_claims::clear_unconfirmed(cx, &path);
         }
+        // An AI outside I is in the middle of changing this file: each save
+        // of it is that AI's work.
+        let outside_open = self.outside_change_open(&path);
+        if outside_open {
+            self.agent_written_paths.insert(path.clone());
+        }
         // "When the tests pass": what this person's AI changed waits for the
         // tests. A file they send themselves is theirs to send.
         if !automatic {
@@ -13305,8 +13319,11 @@ impl BlueprintPanel {
         self.held_back.remove(&path);
         self.clear_unsynced_prompt(&path, cx);
         // Either this panel's agent or the Agent panel's wrote it.
-        // Shared means done with: the file is free for the next agent.
-        file_claims::release_local(cx, &path);
+        // Shared means done with: the file is free for the next agent. An
+        // outside AI keeps its code until it says it is done.
+        if !outside_open {
+            file_claims::release_local(cx, &path);
+        }
         // Tell teammates now rather than on the next presence tick, so an
         // agent waiting on this file can go ahead right away.
         self.sync_claims(cx);
@@ -14200,7 +14217,8 @@ impl BlueprintPanel {
             .as_ref()
             .filter(|run| run.state != TestRunState::Failed || self.is_own_sender(&run.sender))
             .map(|run| run.state);
-        match tests_verdict(self.ai_replies_pending > 0, tests_running, newest) {
+        let outside_at_work = self.waiting_for_tests.iter().any(|path| self.outside_change_open(path));
+        match tests_verdict(self.ai_replies_pending > 0 || outside_at_work, tests_running, newest) {
             TestsVerdict::Wait => {}
             TestsVerdict::Hold => {
                 if !self.tests_hold_told {
@@ -14280,6 +14298,7 @@ impl BlueprintPanel {
                     let holder = match agent {
                         file_claims::LocalAgent::AgentPanel { .. } => "agent panel".to_string(),
                         file_claims::LocalAgent::TeamAgent => "I panel AI".to_string(),
+                        file_claims::LocalAgent::Outside => "AI in a terminal".to_string(),
                     };
                     panel.send_wire_message(
                         BlueprintMessage::ClaimRequest {
@@ -14326,6 +14345,7 @@ impl BlueprintPanel {
                 holder: match agent {
                     file_claims::LocalAgent::AgentPanel { .. } => "agent panel".to_string(),
                     file_claims::LocalAgent::TeamAgent => "I panel AI".to_string(),
+                    file_claims::LocalAgent::Outside => "AI in a terminal".to_string(),
                 },
                 user_id: None,
                 symbols,
@@ -14530,13 +14550,18 @@ impl BlueprintPanel {
     ) {
         let mut noted = 0;
         let mut places = 0;
+        let mut cleared = false;
         for change in changes {
             let calls = calls_for(&change, &calls);
+            // A newer change to the same function replaces the older note,
+            // and one that breaks nothing (the function is back the way
+            // this person's code calls it) clears it.
+            let had = self.breaking_changes.len();
+            self.breaking_changes.retain(|known| !(known.path == path && known.change.name == change.name));
+            cleared |= self.breaking_changes.len() != had;
             if calls.is_empty() {
                 continue;
             }
-            // A newer change to the same function replaces the older note.
-            self.breaking_changes.retain(|known| !(known.path == path && known.change.name == change.name));
             places += calls.len();
             noted += 1;
             self.next_breaking_change_id += 1;
@@ -14550,6 +14575,9 @@ impl BlueprintPanel {
             });
         }
         if noted == 0 {
+            if cleared {
+                cx.notify();
+            }
             return;
         }
         let who = self.author_label(&sender, origin.as_deref());
@@ -15277,7 +15305,240 @@ impl BlueprintPanel {
         if EDITOR_TOOLS.contains(&name) {
             return self.editor_tool(name, input, window, cx);
         }
+        match name {
+            "start_change" => return self.outside_start_change(input, cx),
+            "finish_change" => return self.outside_finish_change(input, cx),
+            _ => {}
+        }
         Task::ready(AgentToolResult::failure(format!("Unknown tool {name}"), format!("unknown tool {name}")))
+    }
+
+    /// Whether an AI outside I is in the middle of changing `path`.
+    fn outside_change_open(&self, path: &str) -> bool {
+        self.outside_changes.get(path).is_some_and(|since| since.elapsed() < OUTSIDE_CHANGE_TIMEOUT)
+    }
+
+    /// An AI outside I (Claude Code in a terminal, say) is about to change a
+    /// file. It gets the code if no other AI is on it, teammates' AIs are
+    /// told to stay out, and from here its saves of that file count as an
+    /// AI's work: named as such to the team, and held for the tests when
+    /// this person sends "when the tests pass".
+    fn outside_start_change(&mut self, input: &serde_json::Value, cx: &mut Context<Self>) -> Task<AgentToolResult> {
+        const AGENT: file_claims::LocalAgent = file_claims::LocalAgent::Outside;
+        let failure = |text: String| Task::ready(AgentToolResult::failure(text.clone(), text));
+        let Some((_, root)) = self.project_root(cx) else {
+            return failure("No project folder is open in I.".into());
+        };
+        let requested = input["path"].as_str().unwrap_or_default().trim();
+        let Ok((_, path)) = resolve_project_path(&root, requested) else {
+            return failure(format!("{requested} isn't in the project open in I."));
+        };
+        let symbols: Vec<String> = input["functions"]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str())
+                    .map(|name| name.trim().trim_end_matches("()").to_string())
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(conflict) = file_claims::find_conflict(cx, &path, &symbols, AGENT) {
+            if conflict.teammate {
+                self.send_wire_message(
+                    BlueprintMessage::AgentCollision {
+                        path: path.clone(),
+                        symbols: conflict.symbols.clone(),
+                        holder: conflict.holder.to_string(),
+                        user_id: None,
+                    },
+                    cx,
+                );
+            }
+            return failure(taken_by(&path, &conflict.describe()));
+        }
+        let answer = file_claims::confirm_claim(cx, &path, &symbols, AGENT);
+        cx.spawn(async move |this, cx| {
+            match answer.await {
+                file_claims::ClaimAnswer::Taken(conflict) => {
+                    let text = taken_by(&path, &conflict.describe());
+                    return AgentToolResult::failure(text.clone(), text);
+                }
+                file_claims::ClaimAnswer::Unconfirmed => {
+                    this.update(cx, |_, cx| file_claims::mark_unconfirmed(cx, path.clone())).ok();
+                }
+                file_claims::ClaimAnswer::Granted => {}
+            }
+            let what = if symbols.is_empty() {
+                path.clone()
+            } else {
+                format!("{} in {path}", symbols.iter().map(|symbol| format!("{symbol}()")).collect::<Vec<_>>().join(", "))
+            };
+            let in_session = this
+                .update(cx, |panel, cx| {
+                    file_claims::claim_locally_in(cx, path.clone(), symbols.clone(), AGENT);
+                    panel.outside_changes.retain(|_, since| since.elapsed() < OUTSIDE_CHANGE_TIMEOUT);
+                    panel.outside_changes.insert(path.clone(), std::time::Instant::now());
+                    if !panel.outside_runs.contains_key(&path) {
+                        let run_id = panel.start_agent_run(OUTSIDE_AGENT_NAME, &format!("Change {what}"), cx);
+                        panel.outside_runs.insert(path.clone(), run_id);
+                    }
+                    panel.note_agent_wrote(path.clone(), cx);
+                    panel.sync_claims(cx);
+                    cx.notify();
+                    panel.connection == ConnectionState::Connected
+                })
+                .unwrap_or(false);
+            let text = if in_session {
+                format!(
+                    "Yours: teammates' AIs now stay out of {what}. Make your change, then call finish_change with \
+                     the files you changed."
+                )
+            } else {
+                format!(
+                    "Go ahead with {what}. When you are done, call finish_change with the files you changed: it \
+                     says what your change breaks elsewhere and whether the tests pass."
+                )
+            };
+            AgentToolResult::success(text, format!("an AI in a terminal started on {path}"))
+        })
+    }
+
+    /// The outside AI is done with these files: the same checks this
+    /// panel's own AI gets (calls it broke elsewhere, the tests), the files
+    /// go to the team as the person's sync choice says, and the answer
+    /// tells the AI what to put right.
+    fn outside_finish_change(&mut self, input: &serde_json::Value, cx: &mut Context<Self>) -> Task<AgentToolResult> {
+        let failure = |text: String| Task::ready(AgentToolResult::failure(text.clone(), text));
+        let Some((_, root)) = self.project_root(cx) else {
+            return failure("No project folder is open in I.".into());
+        };
+        let mut requested: Vec<String> = input["paths"]
+            .as_array()
+            .map(|paths| paths.iter().filter_map(|path| path.as_str()).map(str::to_string).collect())
+            .unwrap_or_default();
+        requested.extend(input["path"].as_str().map(str::to_string));
+        let mut paths: Vec<String> = Vec::new();
+        for requested in &requested {
+            if let Ok((_, path)) = resolve_project_path(&root, requested.trim())
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty() {
+            return failure("Give the files you changed in `paths`, relative to the project root.".into());
+        }
+        let called = std::time::Instant::now();
+        let connected = self.connection == ConnectionState::Connected;
+        let mut run_ids: Vec<String> = paths.iter().filter_map(|path| self.outside_runs.remove(path)).collect();
+        run_ids.sort();
+        run_ids.dedup();
+        if run_ids.is_empty() {
+            run_ids.push(self.start_agent_run(OUTSIDE_AGENT_NAME, &format!("Change {}", paths.join(", ")), cx));
+        }
+        for path in &paths {
+            self.share_agent_step(
+                OUTSIDE_AGENT_NAME,
+                run_ids.first().map(String::as_str),
+                StepKind::Action,
+                &format!("edit_file: edited {path}"),
+                Some(path.clone()),
+                cx,
+            );
+        }
+        for path in &paths {
+            self.outside_changes.remove(path);
+            // An AI that never called start_change is an AI all the same.
+            self.note_agent_wrote(path.clone(), cx);
+        }
+        file_claims::finish_turn(cx, file_claims::LocalAgent::Outside);
+        if connected {
+            self.share_files_from_disk(paths.clone(), true, cx);
+        } else {
+            // Alone: the same checks, with nobody to send to.
+            for path in &paths {
+                if let Some(text) = self.project_file_text(path, cx) {
+                    self.agent_changed_file(path, &text, cx);
+                }
+                file_claims::release_local(cx, path);
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+                match this.update(cx, |panel, cx| panel.outside_change_report(&paths, &run_ids, called, cx)) {
+                    Ok(Some(result)) => return result,
+                    Ok(None) => {}
+                    Err(_) => {
+                        return AgentToolResult::failure("The editor closed before it could answer.".into(), "the editor closed".into());
+                    }
+                }
+            }
+        })
+    }
+
+    /// What `finish_change` answers, once the checks have had time to run:
+    /// `None` while they are still going.
+    fn outside_change_report(
+        &mut self,
+        paths: &[String],
+        run_ids: &[String],
+        called: std::time::Instant,
+        cx: &mut Context<Self>,
+    ) -> Option<AgentToolResult> {
+        let waited = called.elapsed();
+        let tests_busy = self.pending_tests.is_some()
+            || self.tests_starting > 0
+            || self.test_runs.iter().any(|run| run.state == TestRunState::Running);
+        if waited < OUTSIDE_CHECKS_SETTLE || (tests_busy && waited < OUTSIDE_CHECKS_WAIT) {
+            return None;
+        }
+        // A result from before this change says nothing about it. The save
+        // itself may have started the tests a little before this call.
+        let run = self
+            .test_runs
+            .iter()
+            .rev()
+            .find(|run| run.gate || self.is_own_sender(&run.sender))
+            .filter(|run| run.started + OUTSIDE_RUN_WINDOW >= called);
+        let report = OutsideChangeReport {
+            breaks: self
+                .outgoing_impacts
+                .iter()
+                .filter(|impact| paths.contains(&impact.path))
+                .map(|impact| {
+                    let places = impact.calls.iter().map(|call| format!("{}:{}", call.path, call.line)).collect();
+                    (impact.change.name.clone(), impact.path.clone(), places)
+                })
+                .collect(),
+            tests: match run {
+                _ if tests_busy => OutsideTests::StillRunning,
+                Some(run) if run.state == TestRunState::Failed => OutsideTests::Failed(run.excerpt.clone()),
+                Some(run) if run.state == TestRunState::Passed => OutsideTests::Passed(run.files.len(), run.seconds),
+                _ => OutsideTests::None,
+            },
+            in_session: self.connection == ConnectionState::Connected,
+            waiting: paths.iter().filter(|path| self.waiting_for_tests.contains(*path)).cloned().collect(),
+            sent: paths
+                .iter()
+                .filter(|path| self.file_sync.get(*path).is_some_and(|status| status.state == FileSyncState::InSync))
+                .cloned()
+                .collect(),
+        };
+        let text = report.text();
+        // Its run in Team activity ends as the change went.
+        let status = if report.has_problem() { RUN_FAILED } else { RUN_DONE };
+        for run_id in run_ids {
+            self.finish_agent_run(run_id, status, paths.to_vec(), Some(text.clone()), None, cx);
+        }
+        cx.notify();
+        Some(if report.has_problem() {
+            AgentToolResult::failure(text, "an AI in a terminal: its change has problems".into())
+        } else {
+            AgentToolResult::success(text, "an AI in a terminal finished a change".into())
+        })
     }
 
     /// The editor-use tools: the AI drives the editor's language
@@ -16339,6 +16600,7 @@ impl BlueprintPanel {
                     failures: Vec::new(),
                     seconds: 0.,
                     gate,
+                    started: std::time::Instant::now(),
                 });
                 if panel.test_runs.len() > 3 {
                     panel.test_runs.remove(0);
@@ -21421,8 +21683,9 @@ impl BlueprintPanel {
                     .child(heading("Other agents"))
                     .child(
                         Label::new(
-                            "Claude Code, Codex and other agents in the Agent panel get I's editor tools on their own. \
-                             For Claude Code in a terminal, copy this command and run it once.",
+                            "Claude Code, Codex and other agents in the Agent panel get I's tools on their own: they \
+                             stay out of code another AI is changing, and hear which calls their change breaks and \
+                             whether the tests pass. For Claude Code in a terminal, copy this command and run it once.",
                         )
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
@@ -28430,6 +28693,91 @@ fn hold_for_agent_task(
 
 /// Whether `newer`'s result replaces `older`'s card: it ran the same tests
 /// (or more), and `older` isn't still running.
+/// How an AI outside I is named in Team activity.
+const OUTSIDE_AGENT_NAME: &str = "AI in a terminal";
+
+/// An outside AI that said it is changing a file and never said it was done
+/// is taken to have stopped after this long.
+const OUTSIDE_CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// `finish_change` gives the checks this long to start,
+const OUTSIDE_CHECKS_SETTLE: std::time::Duration = std::time::Duration::from_millis(2600);
+/// waits this long for the tests,
+const OUTSIDE_CHECKS_WAIT: std::time::Duration = std::time::Duration::from_secs(80);
+/// and counts a test run that started up to this long before the call (the
+/// save itself starts the tests).
+const OUTSIDE_RUN_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn taken_by(path: &str, holder: &str) -> String {
+    format!(
+        "{path} is being changed right now by {holder}. Don't change that part yet: work on other functions or \
+         files first, then call start_change again."
+    )
+}
+
+#[derive(Debug, PartialEq)]
+enum OutsideTests {
+    Passed(usize, f32),
+    Failed(String),
+    StillRunning,
+    None,
+}
+
+/// What an outside AI hears when it says it is done with a change.
+#[derive(Debug, PartialEq)]
+struct OutsideChangeReport {
+    /// (function, its file, the places that call it the old way).
+    breaks: Vec<(String, String, Vec<String>)>,
+    tests: OutsideTests,
+    in_session: bool,
+    waiting: Vec<String>,
+    sent: Vec<String>,
+}
+
+impl OutsideChangeReport {
+    fn has_problem(&self) -> bool {
+        !self.breaks.is_empty() || matches!(self.tests, OutsideTests::Failed(_))
+    }
+
+    fn text(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for (name, path, places) in &self.breaks {
+            let shown: Vec<&str> = places.iter().take(8).map(String::as_str).collect();
+            lines.push(format!(
+                "Your change to {name}() in {path} breaks {} call{} elsewhere: {}{}. Fix those calls too, or keep the old way of calling it working.",
+                places.len(),
+                if places.len() == 1 { "" } else { "s" },
+                shown.join(", "),
+                if places.len() > shown.len() { ", …" } else { "" },
+            ));
+        }
+        match &self.tests {
+            OutsideTests::Passed(files, seconds) => lines.push(format!(
+                "Tests passed ({files} test file{}, {}).",
+                if *files == 1 { "" } else { "s" },
+                if *seconds < 1. { "under a second".to_string() } else { format!("{} s", seconds.round() as u32) },
+            )),
+            OutsideTests::Failed(excerpt) => lines.push(format!("Tests fail after your change:\n{excerpt}\nFix it, then call finish_change again.")),
+            OutsideTests::StillRunning => {
+                lines.push("The tests are still running. Call finish_change again in a minute to hear the result.".to_string())
+            }
+            OutsideTests::None => lines.push("No test ran for this change: none covers it, or the project has none the editor can run.".to_string()),
+        }
+        if self.in_session {
+            if !self.waiting.is_empty() {
+                lines.push(format!(
+                    "Not sent to the team yet: {} stay{} on this computer until the tests pass.",
+                    self.waiting.join(", "),
+                    if self.waiting.len() == 1 { "s" } else { "" },
+                ));
+            }
+            if !self.sent.is_empty() {
+                lines.push(format!("The team has: {}.", self.sent.join(", ")));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
 /// With more test files than this, only the tests that name what changed
 /// are run before an AI's work goes out: a whole run would take too long.
 const WHOLE_SUITE_MAX_FILES: usize = 300;
@@ -33213,6 +33561,7 @@ mod tests {
             failures: Vec::new(),
             seconds: 0.2,
             gate: false,
+            started: std::time::Instant::now(),
         };
         let failed = run(1, TestRunState::Failed, &["tests/test_invoice.py"]);
         let passed = run(2, TestRunState::Passed, &["tests/test_invoice.py", "tests/test_payments.py"]);
@@ -33356,6 +33705,39 @@ mod tests {
         );
     }
 
+    /// What an AI in a terminal hears from finish_change: the calls it broke
+    /// and failing tests come first and count as a problem to fix.
+    #[test]
+    fn an_outside_ai_hears_what_its_change_broke() {
+        let good = OutsideChangeReport {
+            breaks: Vec::new(),
+            tests: OutsideTests::Passed(8, 0.3),
+            in_session: true,
+            waiting: Vec::new(),
+            sent: vec!["shop/shipping.py".to_string()],
+        };
+        assert!(!good.has_problem());
+        assert_eq!(good.text(), "Tests passed (8 test files, under a second).\nThe team has: shop/shipping.py.");
+
+        let bad = OutsideChangeReport {
+            breaks: vec![("quote".to_string(), "shop/pricing.py".to_string(), vec!["shop/store.py:41".to_string()])],
+            tests: OutsideTests::Failed("AssertionError: 621 != 569".to_string()),
+            in_session: true,
+            waiting: vec!["shop/pricing.py".to_string()],
+            sent: Vec::new(),
+        };
+        assert!(bad.has_problem());
+        let text = bad.text();
+        assert!(text.starts_with("Your change to quote() in shop/pricing.py breaks 1 call elsewhere: shop/store.py:41."), "{text}");
+        assert!(text.contains("Tests fail after your change:\nAssertionError: 621 != 569"), "{text}");
+        assert!(text.ends_with("Not sent to the team yet: shop/pricing.py stays on this computer until the tests pass."), "{text}");
+
+        // Alone, nothing is said about a team.
+        let alone = OutsideChangeReport { breaks: Vec::new(), tests: OutsideTests::None, in_session: false, waiting: Vec::new(), sent: Vec::new() };
+        assert!(!alone.text().contains("team"));
+        assert!(taken_by("a.py", "Bob's AI").starts_with("a.py is being changed right now by Bob's AI."));
+    }
+
     /// Tests a teammate's AI already broke are not blamed on the next change
     /// that leaves them failing; new failures are.
     #[test]
@@ -33372,6 +33754,7 @@ mod tests {
             failures,
             seconds: 0.2,
             gate: false,
+            started: std::time::Instant::now(),
         };
         let runs = vec![
             run(1, "alice", TestRunState::Failed, vec![failure("test_refund_rate"), failure("test_average_order_value")]),

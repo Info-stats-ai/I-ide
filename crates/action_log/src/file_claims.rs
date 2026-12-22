@@ -21,6 +21,9 @@ pub enum LocalAgent {
     AgentPanel { thread: u64 },
     /// The collaboration panel's own agent.
     TeamAgent,
+    /// An AI outside I (Claude Code, Codex, any agent in a terminal) that
+    /// asked through I's local tools before it changed code.
+    Outside,
 }
 
 impl LocalAgent {
@@ -30,8 +33,9 @@ impl LocalAgent {
             (LocalAgent::AgentPanel { .. }, LocalAgent::AgentPanel { .. }) => {
                 "another thread in your Agent panel"
             }
-            (LocalAgent::AgentPanel { .. }, LocalAgent::TeamAgent) => "your Agent panel",
+            (LocalAgent::AgentPanel { .. }, _) => "your Agent panel",
             (LocalAgent::TeamAgent, _) => "your AI in the I panel",
+            (LocalAgent::Outside, _) => "your AI in a terminal",
         }
     }
 }

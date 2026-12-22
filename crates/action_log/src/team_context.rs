@@ -144,6 +144,26 @@ pub fn editor_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
                 "lines": {"type": "integer", "description": "How many lines to select (default 1)"}
             }, "required": ["path"]}),
         ),
+        (
+            "start_change",
+            "Call before you change a file: it tells teammates' AIs which functions you are on, so two AIs never \
+             rewrite the same code. If another AI already has them you are told whose, and you work on something \
+             else first. Instant and free.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "The file you are about to change, relative to the project root"},
+                "functions": {"type": "array", "items": {"type": "string"}, "description": "The functions or classes you will change; leave out for the whole file"}
+            }, "required": ["path"]}),
+        ),
+        (
+            "finish_change",
+            "Call after you changed files: the editor finds the calls your change breaks elsewhere, runs the \
+             project's tests, sends the files to the team (only once the tests pass, if the user chose that) and \
+             frees the functions for other AIs. The answer says what broke and whether the tests passed, so you \
+             can fix it and call this again.",
+            json!({"type": "object", "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "The files you changed, relative to the project root"}
+            }, "required": ["paths"]}),
+        ),
     ]
 }
 
