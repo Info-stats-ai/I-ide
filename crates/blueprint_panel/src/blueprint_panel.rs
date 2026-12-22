@@ -918,21 +918,17 @@ enum ShareMode {
     EverySave,
     /// The files an agent changed, when its run finishes.
     AgentsFinished,
-    /// Their own saves at once; what their AI changed only once the tests
-    /// that change touches have passed here (or none cover it).
-    TestsPass,
     /// Nothing until they press Sync.
     Manual,
 }
 
 impl ShareMode {
-    const ALL: [ShareMode; 4] = [ShareMode::EverySave, ShareMode::TestsPass, ShareMode::AgentsFinished, ShareMode::Manual];
+    const ALL: [ShareMode; 3] = [ShareMode::EverySave, ShareMode::AgentsFinished, ShareMode::Manual];
 
     fn key(self) -> &'static str {
         match self {
             ShareMode::EverySave => "every_save",
             ShareMode::AgentsFinished => "agents_finished",
-            ShareMode::TestsPass => "tests_pass",
             ShareMode::Manual => "manual",
         }
     }
@@ -945,7 +941,6 @@ impl ShareMode {
         match self {
             ShareMode::EverySave => "On every save",
             ShareMode::AgentsFinished => "When my AI is done",
-            ShareMode::TestsPass => "When the tests pass",
             ShareMode::Manual => "When I press sync",
         }
     }
@@ -2135,9 +2130,9 @@ struct TestRun {
     // On failure, each failing test and where to open it.
     failures: Vec<team_code::TestFailure>,
     seconds: f32,
-    // Every test file ran: this result decides whether an AI's waiting work
-    // goes to the team ("When the tests pass").
-    gate: bool,
+    // Every test file of the project ran, not only those that name what
+    // changed.
+    whole: bool,
     started: std::time::Instant,
 }
 
@@ -4108,23 +4103,6 @@ pub struct BlueprintPanel {
     // held until the task ends, so teammates see the change on the way, can
     // hold it, and then get it together with the AI's fixes to callers.
     agent_held_paths: HashSet<String>,
-    /// "When the tests pass": this person's AI's files that haven't gone to
-    /// the team yet, and those the tests have just cleared to go.
-    waiting_for_tests: HashSet<String>,
-    tests_cleared: HashSet<String>,
-    /// The text of each waiting file that its tests were last queued for.
-    tests_queued_for: HashMap<String, Arc<str>>,
-    /// When each waiting file last got a new text: only a test run that
-    /// started after that says anything about it.
-    tests_asked_at: HashMap<String, std::time::Instant>,
-    /// Texts whose tests have just passed: sending them doesn't run the
-    /// same tests a second time.
-    tests_passed_for: HashMap<String, Arc<str>>,
-    tests_hold_told: bool,
-    tests_hold_check: Option<Task<()>>,
-    /// The passing run (its test files, its seconds) whose proof is said
-    /// once the cleared files have really gone out, and those files.
-    tests_proof_pending: Option<(Vec<String>, f32)>,
     /// Test runs being started (their test files are being read): until a
     /// start is over, nobody can say whether tests cover a change.
     tests_starting: usize,
@@ -4137,8 +4115,9 @@ pub struct BlueprintPanel {
     outside_changes: HashMap<String, std::time::Instant>,
     /// The run each of those files is shown under in Team activity.
     outside_runs: HashMap<String, String>,
-    tests_sent_paths: Vec<String>,
-    tests_proof_task: Option<Task<()>>,
+    /// A run of every test took too long here once: from then on an AI's
+    /// change gets only the tests that name what changed.
+    whole_suite_too_slow: bool,
     // Branches: this person's, the session's main one, everyone's, whether
     // changes cross branches (their choice), and what crossed.
     my_branch: String,
@@ -4838,20 +4817,11 @@ impl BlueprintPanel {
                 intent_holds: Vec::new(),
                 announced_intents: HashSet::default(),
                 agent_held_paths: HashSet::default(),
-                waiting_for_tests: HashSet::default(),
-                tests_cleared: HashSet::default(),
-                tests_queued_for: HashMap::default(),
-                tests_asked_at: HashMap::default(),
-                tests_passed_for: HashMap::default(),
-                tests_hold_told: false,
-                tests_hold_check: None,
-                tests_proof_pending: None,
                 tests_starting: 0,
                 checks_in_flight: 0,
                 outside_changes: HashMap::default(),
                 outside_runs: HashMap::default(),
-                tests_sent_paths: Vec::new(),
-                tests_proof_task: None,
+                whole_suite_too_slow: false,
                 my_branch: String::new(),
                 main_branch: None,
                 member_branches: HashMap::default(),
@@ -7235,23 +7205,9 @@ impl BlueprintPanel {
         let message = match mode {
             ShareMode::EverySave => "Sending your files: on every save",
             ShareMode::AgentsFinished => "Sending your files: when an agent finishes",
-            ShareMode::TestsPass => "Sending your files: your saves at once, your AI's work when its tests pass",
             ShareMode::Manual => "Sending your files: when you press Sync",
         };
         self.push_notice(NoticeTone::Setting, message.into(), cx);
-        // It rests on the tests being run here after each change.
-        if mode == ShareMode::TestsPass && !self.auto_tests {
-            self.toggle_auto_tests(cx);
-        }
-        if mode != ShareMode::TestsPass && !self.waiting_for_tests.is_empty() {
-            let mut waiting: Vec<String> = self.waiting_for_tests.drain().collect();
-            waiting.sort();
-            self.tests_queued_for.clear();
-            self.tests_asked_at.clear();
-            if mode != ShareMode::Manual && self.connection == ConnectionState::Connected && !self.sharing_paused {
-                self.share_files_from_disk(waiting, true, cx);
-            }
-        }
         if mode != ShareMode::Manual {
             // What was already waiting goes now rather than on the next change.
             let waiting = std::mem::take(&mut self.unsynced_agent_paths);
@@ -7707,7 +7663,7 @@ impl BlueprintPanel {
     /// while this person shares their agents' work. Stopped and failed runs
     /// wait for Sync to team: their files may be half done.
     fn auto_sync_run_files(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
-        if !matches!(self.share_mode, Some(ShareMode::AgentsFinished | ShareMode::EverySave | ShareMode::TestsPass))
+        if !matches!(self.share_mode, Some(ShareMode::AgentsFinished | ShareMode::EverySave))
             || !self.may_share_agent_work()
         {
             return;
@@ -12825,8 +12781,6 @@ impl BlueprintPanel {
             collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Pending);
         }
         self.agent_path_chat.insert(path.clone(), self.active_chat.clone());
-        // What the tests cleared was the text before this write.
-        self.tests_cleared.remove(&path);
         self.agent_written_paths.insert(path);
     }
 
@@ -13261,30 +13215,6 @@ impl BlueprintPanel {
         if outside_open {
             self.agent_written_paths.insert(path.clone());
         }
-        // "When the tests pass": what this person's AI changed waits for the
-        // tests. A file they send themselves is theirs to send.
-        if !automatic {
-            self.waiting_for_tests.remove(&path);
-        } else if self.share_mode == Some(ShareMode::TestsPass)
-            && self.agent_written_paths.contains(&path)
-            && !self.tests_cleared.contains(&path)
-        {
-            if self.team_versions.get(&path).is_none_or(|team| team.as_ref() != content.as_str()) {
-                self.hold_for_tests(path, content, cx);
-                return;
-            }
-            // Put back to what the team has: nothing to send, and it is
-            // marked in sync below. Its tests run again, so a failure from
-            // the text that is gone doesn't stay on screen.
-            self.waiting_for_tests.remove(&path);
-            self.tests_asked_at.remove(&path);
-            if let Some(before) = self.tests_queued_for.remove(&path)
-                && before.as_ref() != content.as_str()
-            {
-                let me = self.local_sender_id();
-                self.queue_affected_tests(me, Some(ORIGIN_AGENT.to_string()), path.clone(), before, content.as_str().into(), cx);
-            }
-        }
         // This person's AI changed what code elsewhere calls, mid-task: that
         // file, and everything else the task writes, goes out when the task
         // ends, together, so teammates never get the callers' fixes without
@@ -13347,7 +13277,6 @@ impl BlueprintPanel {
         // agent waiting on this file can go ahead right away.
         self.sync_claims(cx);
         let written_by_agent = self.agent_written_paths.remove(&path);
-        let cleared_by_tests = self.tests_cleared.remove(&path);
         let written_in_chat = self.agent_path_chat.remove(&path);
         let edited_by_agent = collab_sync_indicator::take_agent_edited(cx, &path);
         let origin = (written_by_agent || edited_by_agent).then(|| ORIGIN_AGENT.to_string());
@@ -13359,15 +13288,6 @@ impl BlueprintPanel {
                 self.push_system_message(format!("{path} is already up to date for everyone.").into(), cx);
             }
             return;
-        }
-        // It waited for its tests and they passed: said once for all the
-        // files that go out together.
-        if cleared_by_tests && self.tests_proof_pending.is_some() {
-            self.tests_sent_paths.push(path.clone());
-            self.tests_proof_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
-                this.update(cx, |panel, cx| panel.say_tests_proof(cx)).ok();
-            }));
         }
         // Checked against what the team had, before the new version goes out.
         self.note_local_save(&path, &content, previous.clone(), origin.clone(), cx);
@@ -14147,7 +14067,6 @@ impl BlueprintPanel {
     fn release_agent_held_paths(&mut self, cx: &mut Context<Self>) {
         if self.ai_replies_pending == 0 {
             self.start_pending_tests_now(cx);
-            self.release_work_waiting_for_tests(cx);
         }
         if self.ai_replies_pending > 0 || self.agent_held_paths.is_empty() {
             return;
@@ -14170,137 +14089,49 @@ impl BlueprintPanel {
 
     /// Whether a saved file goes to the team without a press of Sync.
     fn sends_on_save(&self) -> bool {
-        matches!(self.share_mode, Some(ShareMode::EverySave | ShareMode::TestsPass))
+        self.share_mode == Some(ShareMode::EverySave)
     }
 
-    /// "When the tests pass": `path`, which this person's AI changed, stays
-    /// here for now. It is looked at again when the tests finish, and a
-    /// moment from now in case no test covers it.
-    fn hold_for_tests(&mut self, path: String, content: String, cx: &mut Context<Self>) {
-        self.set_file_sync(&path, FileSyncState::NotSent, None, cx);
-        let content: Arc<str> = content.into();
-        match self.tests_queued_for.insert(path.clone(), content.clone()) {
-            // Its tests were asked for on this very text.
-            Some(tested) if tested.as_ref() == content.as_ref() => {}
-            // They ran on an earlier text (the person fixed it by hand, or
-            // the AI wrote again): they run again on this one.
-            Some(tested) => {
-                self.tests_asked_at.insert(path.clone(), std::time::Instant::now());
-                let me = self.local_sender_id();
-                self.queue_affected_tests(me, Some(ORIGIN_AGENT.to_string()), path.clone(), tested, content, cx);
-            }
-            // An AI in the Agent panel writes without this panel hearing of
-            // each change: its tests are asked for here.
-            None => {
-                self.tests_asked_at.insert(path.clone(), std::time::Instant::now());
-                let team_version = self.team_versions.get(&path).cloned();
-                self.note_local_save(&path, &content, team_version, Some(ORIGIN_AGENT.to_string()), cx);
-            }
-        }
-        self.waiting_for_tests.insert(path);
-        self.tests_hold_check = Some(cx.spawn(async move |this, cx| {
-            // Looked at as soon as the change's checks have all started: a
-            // file no test covers goes without a fixed wait.
-            for _ in 0..TESTS_HOLD_LOOKS {
-                cx.background_executor().timer(TESTS_HOLD_CHECK).await;
-                let settled = this
-                    .update(cx, |panel, cx| {
-                        if panel.checks_in_flight > 0 {
-                            return false;
-                        }
-                        panel.release_work_waiting_for_tests(cx);
-                        true
+    /// The tests ran on this person's AI's change. It is with the team
+    /// already: nothing ever waits for a test. Its run in Team activity gets
+    /// the result as a line, which every screen shows on the run's row as
+    /// "tested" or "broke tests".
+    /// Whether one of this person's AI runs that touched any of `paths` is
+    /// marked "broke tests" right now.
+    fn own_run_broke_tests(&self, paths: &[String]) -> bool {
+        self.agent_runs
+            .iter()
+            .filter(|run| run.user_id == LOCAL_SENDER_ID && run.files.iter().any(|file| paths.contains(file)))
+            .any(|run| {
+                self.own_agent_steps
+                    .iter()
+                    .rev()
+                    .find(|step| {
+                        step.run_id.as_deref() == Some(run.run_id.as_str())
+                            && step.kind == "result"
+                            && (step.text.starts_with(TESTS_PROOF_START) || step.text.starts_with(TESTS_FAIL_START))
                     })
-                    .unwrap_or(true);
-                if settled {
-                    return;
-                }
-            }
-            this.update(cx, |panel, cx| panel.release_work_waiting_for_tests(cx)).ok();
-        }));
+                    .is_some_and(|step| step.text.starts_with(TESTS_FAIL_START))
+            })
     }
 
-    /// The proof goes with the work: "Tests passed (…). Sent to the team: …"
-    /// on the AI's run, where teammates see it in Team activity.
-    fn say_tests_proof(&mut self, cx: &mut Context<Self>) {
-        let Some((test_files, seconds)) = self.tests_proof_pending.take() else {
-            return;
-        };
-        let mut sent = std::mem::take(&mut self.tests_sent_paths);
-        if sent.is_empty() {
-            return;
-        }
-        sent.sort();
-        sent.dedup();
-        let proof = tests_proof(&test_files, seconds, &sent);
-        let own_run = self
+    fn mark_run_tested(&mut self, run: &TestRun, cx: &mut Context<Self>) {
+        let own = |candidate: &&AgentRunRecord| candidate.user_id == LOCAL_SENDER_ID;
+        let found = self
             .agent_runs
             .iter()
             .rev()
-            .find(|run| run.user_id == LOCAL_SENDER_ID)
-            .map(|run| (run.agent.clone(), run.run_id.clone()));
-        if let Some((agent, run_id)) = own_run {
-            let share = self.may_share_agent_work();
-            self.record_agent_step(&agent, Some(&run_id), StepKind::Result, &proof, None, share, cx);
-        }
-        self.show_toast(NoticeTone::Files, "Tests passed. Your AI's work went to the team.".into(), cx);
-    }
-
-    /// "When the tests pass": the AI's files that were waiting go to the team
-    /// once the tests their change touches have passed, or none cover it.
-    /// While those tests fail they stay here, and their owner is told once.
-    fn release_work_waiting_for_tests(&mut self, cx: &mut Context<Self>) {
-        if self.waiting_for_tests.is_empty() || self.connection != ConnectionState::Connected || self.sharing_paused {
+            .filter(own)
+            .find(|candidate| candidate.files.iter().any(|file| run.paths.contains(file)))
+            .or_else(|| self.agent_runs.iter().rev().find(own))
+            .map(|candidate| (candidate.agent.clone(), candidate.run_id.clone()));
+        let Some((agent, run_id)) = found else {
             return;
-        }
-        let tests_running = self.pending_tests.is_some()
-            || self.tests_starting > 0
-            || self.test_runs.iter().any(|run| run.state == TestRunState::Running);
-        // The newest result that counts: a run of every test, or one after
-        // this person's own change (their AI's, or their fix of it).
-        let newest_run = self.test_runs.iter().rev().find(|run| run.gate || self.is_own_sender(&run.sender)).cloned();
-        // Tests a teammate's change had already broken don't keep this
-        // person's work back: it goes, without a "tests passed" line.
-        let newest = newest_run
-            .as_ref()
-            .filter(|run| run.state != TestRunState::Failed || self.is_own_sender(&run.sender))
-            .map(|run| run.state);
-        let outside_at_work = self.waiting_for_tests.iter().any(|path| self.outside_change_open(path));
-        match tests_verdict(self.ai_replies_pending > 0 || outside_at_work, tests_running, newest) {
-            TestsVerdict::Wait => {}
-            TestsVerdict::Hold => {
-                if !self.tests_hold_told {
-                    self.tests_hold_told = true;
-                    self.show_toast(
-                        NoticeTone::Problem,
-                        "Held back: the tests fail, so your AI's change stays with you. Fix it, or press sync on a file to send it anyway."
-                            .into(),
-                        cx,
-                    );
-                }
-            }
-            TestsVerdict::Send => {
-                let mut paths: Vec<String> = self.waiting_for_tests.drain().collect();
-                paths.sort();
-                self.tests_hold_told = false;
-                let tested = std::mem::take(&mut self.tests_queued_for);
-                // "Tested" is only said of a run that started after the last
-                // of these files got its text: an earlier pass says nothing
-                // about them (a file no test covers goes without the mark).
-                let last_text_at = paths.iter().filter_map(|path| self.tests_asked_at.remove(path)).max();
-                let passed_run = newest_run
-                    .filter(|run| run.state == TestRunState::Passed)
-                    .filter(|run| last_text_at.is_none_or(|at| run.started >= at));
-                self.tests_passed_for = if passed_run.is_some() { tested } else { HashMap::default() };
-                // Each file passes the hold once, when its turn comes.
-                self.tests_cleared.extend(paths.iter().cloned());
-                // The proof is said once files have really gone out: one
-                // put back to what the team has is nothing to send.
-                self.tests_sent_paths.clear();
-                self.tests_proof_pending = passed_run.map(|run| (run.files, run.seconds));
-                self.share_files_from_disk(paths, true, cx);
-            }
-        }
+        };
+        let failing: Vec<String> = run.failures.iter().map(|failure| failure.name.clone()).collect();
+        let line = tests_mark(run.state == TestRunState::Passed, &run.files, run.whole, run.seconds, &failing);
+        let share = self.may_share_agent_work();
+        self.record_agent_step(&agent, Some(&run_id), StepKind::Result, &line, None, share, cx);
     }
 
     fn save_pending_agent_edits(&mut self, cx: &mut Context<Self>) {
@@ -15375,8 +15206,8 @@ impl BlueprintPanel {
     /// An AI outside I (Claude Code in a terminal, say) is about to change a
     /// file. It gets the code if no other AI is on it, teammates' AIs are
     /// told to stay out, and from here its saves of that file count as an
-    /// AI's work: named as such to the team, and held for the tests when
-    /// this person sends "when the tests pass".
+    /// AI's work: named as such to the team, and marked with what the tests
+    /// said.
     fn outside_start_change(&mut self, input: &serde_json::Value, cx: &mut Context<Self>) -> Task<AgentToolResult> {
         const AGENT: file_claims::LocalAgent = file_claims::LocalAgent::Outside;
         let failure = |text: String| Task::ready(AgentToolResult::failure(text.clone(), text));
@@ -15570,18 +15401,12 @@ impl BlueprintPanel {
             .test_runs
             .iter()
             .rev()
-            .find(|run| run.gate || self.is_own_sender(&run.sender))
             .filter(|run| run.started >= since)
-            .cloned();
-        // "When the tests pass": a file that is about to go (its tests
-        // passed, or none cover it) is sent before the answer, so the
-        // answer says where it is, not where it was a moment ago.
-        let failed = run.as_ref().is_some_and(|run| run.state == TestRunState::Failed);
-        if !failed && paths.iter().any(|path| self.waiting_for_tests.contains(path)) && waited < OUTSIDE_CHECKS_START {
-            self.release_work_waiting_for_tests(cx);
-            return None;
-        }
-        let run = run.as_ref();
+            .find(|run| {
+                // A failure concerns it whatever started the run; a pass
+                // only when these files were what the run was for.
+                run.state == TestRunState::Failed || run.paths.iter().any(|path| paths.contains(path))
+            });
         log::info!(
             "I-mode outside AI: finish_change for {} answered in {} ms",
             paths.join(", "),
@@ -15604,7 +15429,6 @@ impl BlueprintPanel {
                 _ => OutsideTests::None,
             },
             in_session: self.connection == ConnectionState::Connected,
-            waiting: paths.iter().filter(|path| self.waiting_for_tests.contains(*path)).cloned().collect(),
             sent: paths
                 .iter()
                 .filter(|path| self.file_sync.get(*path).is_some_and(|status| status.state == FileSyncState::InSync))
@@ -16367,21 +16191,6 @@ impl BlueprintPanel {
                 }
             }
         }
-        if self.share_mode == Some(ShareMode::TestsPass) {
-            // Written again while it waits for its tests (a fix, or the AI
-            // taking its change back): they run again on this text, even
-            // when it is what the team already has.
-            let tested = self.tests_queued_for.insert(path.to_string(), content.clone());
-            if tested.as_deref() != Some(content.as_ref()) {
-                self.tests_asked_at.insert(path.to_string(), std::time::Instant::now());
-            }
-            if let Some(tested) = tested
-                && tested.as_ref() != content.as_ref()
-            {
-                let me = self.local_sender_id();
-                self.queue_affected_tests(me, Some(ORIGIN_AGENT.to_string()), path.to_string(), tested, content.clone(), cx);
-            }
-        }
         self.note_local_save(path, &content, team_version, Some(ORIGIN_AGENT.to_string()), cx);
     }
 
@@ -16591,10 +16400,6 @@ impl BlueprintPanel {
         if !self.auto_tests || !team_code::is_source_path(&path) {
             return;
         }
-        // This text's tests passed a moment ago, before it was sent.
-        if self.tests_passed_for.remove(&path).is_some_and(|passed| passed.as_ref() == after.as_ref()) {
-            return;
-        }
         let is_test = team_code::is_test_path(&path);
         let names = if is_test { Vec::new() } else { team_code::changed_functions(&before, &after) };
         // No function changed but the file did (a constant, an import, a
@@ -16650,16 +16455,19 @@ impl BlueprintPanel {
                     }
                 }
             }
-            // "When the tests pass": what decides for an AI's waiting work is
-            // every test, not only those that name what changed. A change
-            // often breaks tests that never mention it (seen on 2026-12-22:
-            // a tax rate's own tests passed while seven others failed).
-            let gate = this.read_with(cx, |panel, _| {
-                panel.share_mode == Some(ShareMode::TestsPass)
-                    && (!panel.waiting_for_tests.is_empty()
-                        || (pending.origin.as_deref() == Some(ORIGIN_AGENT) && panel.is_own_sender(&pending.sender)))
+            // An AI's change is checked against every test, not only those
+            // that name what changed: a change often breaks tests that never
+            // mention it (seen on 2026-12-22: a tax rate's own tests passed
+            // while seven others failed). Only while the whole suite is
+            // small and quick here. Nothing waits for it either way.
+            // The same when this person fixes what their AI broke: only a
+            // run of every test can take "broke tests" off its run.
+            let whole = this.read_with(cx, |panel, _| {
+                !panel.whole_suite_too_slow
+                    && panel.is_own_sender(&pending.sender)
+                    && (pending.origin.as_deref() == Some(ORIGIN_AGENT) || panel.own_run_broke_tests(&pending.paths))
             })? && tests.len() <= WHOLE_SUITE_MAX_FILES;
-            if gate {
+            if whole {
                 for (file, _) in &tests {
                     if !files.contains(file) {
                         files.push(file.clone());
@@ -16667,13 +16475,10 @@ impl BlueprintPanel {
                 }
             }
             if files.is_empty() {
-                // No test covers the change: nothing to wait for.
-                this.update(cx, |panel, cx| panel.release_work_waiting_for_tests(cx))?;
                 return Ok(());
             }
             let package_json = std::fs::read_to_string(root.join("package.json")).ok();
             let Some(command) = team_code::test_command(&files, |path| root.join(path).exists(), package_json.as_deref()) else {
-                this.update(cx, |panel, cx| panel.release_work_waiting_for_tests(cx))?;
                 return Ok(());
             };
             let id = this.update(cx, |panel, cx| {
@@ -16691,7 +16496,7 @@ impl BlueprintPanel {
                     excerpt: String::new(),
                     failures: Vec::new(),
                     seconds: 0.,
-                    gate,
+                    whole,
                     started: std::time::Instant::now(),
                 });
                 if panel.test_runs.len() > 3 {
@@ -16716,13 +16521,8 @@ impl BlueprintPanel {
             })
             }
             .await;
-            // The start is over, with a run going or with none to run: work
-            // that waits for the tests is looked at again.
-            this.update(cx, |panel, cx| {
-                panel.tests_starting = panel.tests_starting.saturating_sub(1);
-                panel.release_work_waiting_for_tests(cx);
-            })
-            .ok();
+            // The start is over, with a run going or with none to run.
+            this.update(cx, |panel, _| panel.tests_starting = panel.tests_starting.saturating_sub(1)).ok();
             started
         })
         .detach_and_log_err(cx);
@@ -16751,7 +16551,6 @@ impl BlueprintPanel {
         // nothing to report, least of all a failure.
         if !passed && team_code::ran_no_tests(output) {
             self.test_runs.retain(|run| run.id != id);
-            self.release_work_waiting_for_tests(cx);
             cx.notify();
             return;
         }
@@ -16781,7 +16580,6 @@ impl BlueprintPanel {
                         cx,
                     );
                 }
-                self.release_work_waiting_for_tests(cx);
                 cx.notify();
                 return;
             }
@@ -16825,7 +16623,19 @@ impl BlueprintPanel {
                 self.refresh_composer_hint_soon(cx);
             }
         }
-        self.release_work_waiting_for_tests(cx);
+        // An AI's change gets its result as a mark on its run, for everyone
+        // to see. Failures an earlier change left are not its doing.
+        let own_change = self.is_own_sender(&run.sender);
+        let by_own_ai = own_change && run.origin.as_deref() == Some(ORIGIN_AGENT);
+        // ... and a run marked "broke tests" hears when every test passes
+        // again, whoever put it right.
+        let fixes_own_ai = own_change && passed && run.whole && self.own_run_broke_tests(&run.paths);
+        if !still && (by_own_ai || fixes_own_ai) {
+            self.mark_run_tested(&run, cx);
+        }
+        if run.whole && seconds > WHOLE_SUITE_MAX_SECONDS {
+            self.whole_suite_too_slow = true;
+        }
         cx.notify();
     }
 
@@ -24373,12 +24183,16 @@ impl BlueprintPanel {
                         .filter(|step| step.user_id == run.user_id && step.run_id.as_deref() == Some(run.run_id.as_str()))
                         .collect()
                 };
-                // Its work waited for the tests and went out when they passed.
-                let proof = steps
+                // What the tests said of its change, once they had run (the
+                // newest word counts): shown on the row for everyone.
+                let tests_said = steps
                     .iter()
                     .rev()
-                    .find(|step| step.kind == "result" && step.text.starts_with(TESTS_PROOF_START))
-                    .map(|step| step.text.clone());
+                    .find(|step| {
+                        step.kind == "result"
+                            && (step.text.starts_with(TESTS_PROOF_START) || step.text.starts_with(TESTS_FAIL_START))
+                    })
+                    .map(|step| (step.text.starts_with(TESTS_PROOF_START), step.text.clone()));
                 let toggle_key = key.clone();
                 let tip = format!(
                     "{status_label}: {}{}",
@@ -24405,13 +24219,17 @@ impl BlueprintPanel {
                                         .truncate(),
                                 ),
                             )
-                            .when_some(proof, |this, proof| {
+                            .when_some(tests_said, |this, (passed, line)| {
                                 this.child(
                                     div()
                                         .id(id("tested"))
                                         .flex_none()
-                                        .child(Label::new("tested").size(LabelSize::XSmall).color(Color::Success))
-                                        .tooltip(Tooltip::text(proof)),
+                                        .child(
+                                            Label::new(if passed { "tested" } else { "broke tests" })
+                                                .size(LabelSize::XSmall)
+                                                .color(if passed { Color::Success } else { Color::Error }),
+                                        )
+                                        .tooltip(Tooltip::text(line)),
                                 )
                             })
                             // Teammates' verdicts on your run. On a teammate's run
@@ -25151,11 +24969,6 @@ impl BlueprintPanel {
                     Some(FileSyncState::ToReview) => {
                         ("to review", PillTone::Working, "A teammate's version is waiting. Your copy is unchanged until you take it.")
                     }
-                    Some(FileSyncState::NotSent) if self.waiting_for_tests.contains(path.as_str()) => (
-                        "waits for tests",
-                        PillTone::Busy,
-                        "Your AI changed this. It goes to the team when its tests pass. Press sync to send it now.",
-                    ),
                     Some(FileSyncState::NotSent) => {
                         ("not sent", PillTone::Busy, "You saved changes the team doesn't have yet.")
                     }
@@ -25233,7 +25046,6 @@ impl BlueprintPanel {
                                     "conflict" => (IconName::Warning, Color::Error),
                                     "to review" => (IconName::Eye, Color::Warning),
                                     "not sent" => (IconName::ArrowUp, Color::Accent),
-                                    "waits for tests" => (IconName::LoadCircle, Color::Warning),
                                     "private" => (IconName::Lock, Color::Muted),
                                     "in sync" => (IconName::Check, Color::Success),
                                     "coming" => (IconName::LoadCircle, Color::Accent),
@@ -28823,7 +28635,6 @@ struct OutsideChangeReport {
     breaks: Vec<(String, String, Vec<String>)>,
     tests: OutsideTests,
     in_session: bool,
-    waiting: Vec<String>,
     sent: Vec<String>,
 }
 
@@ -28856,67 +28667,46 @@ impl OutsideChangeReport {
             }
             OutsideTests::None => lines.push("No test ran for this change: none covers it, or the project has none the editor can run.".to_string()),
         }
-        if self.in_session {
-            if !self.waiting.is_empty() {
-                lines.push(format!(
-                    "Not sent to the team yet: {} stay{} on this computer until the tests pass.",
-                    self.waiting.join(", "),
-                    if self.waiting.len() == 1 { "s" } else { "" },
-                ));
-            }
-            if !self.sent.is_empty() {
-                lines.push(format!("The team has: {}.", self.sent.join(", ")));
-            }
+        if self.in_session && !self.sent.is_empty() {
+            lines.push(format!("The team has: {}.", self.sent.join(", ")));
         }
         lines.join("\n")
     }
 }
 
-/// With more test files than this, only the tests that name what changed
-/// are run before an AI's work goes out: a whole run would take too long.
+/// With more test files than this, an AI's change gets only the tests that
+/// name what changed: a run of all of them would take too long.
 const WHOLE_SUITE_MAX_FILES: usize = 300;
+/// A run of every test that took longer than this is the last one here.
+const WHOLE_SUITE_MAX_SECONDS: f32 = 20.;
 
-/// How often an AI's waiting file is looked at for whether any test covers it.
-const TESTS_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
-/// At most this many looks (ten seconds) while a change's checks are starting.
-const TESTS_HOLD_LOOKS: usize = 100;
-
-/// What happens to an AI's work that waits for its tests.
-#[derive(Debug, PartialEq)]
-enum TestsVerdict {
-    /// The AI is still working, or the tests are still running.
-    Wait,
-    /// The tests its change touches fail.
-    Hold,
-    /// They passed, or none cover the change.
-    Send,
-}
-
-/// The line teammates read with an AI's work that waited for its tests:
-/// which tests passed, how long they took, and what went out.
+/// The first words of the line an AI's run gets once its change has been
+/// through the tests. Rows show them as "tested" and "broke tests".
 const TESTS_PROOF_START: &str = "Tests passed (";
+const TESTS_FAIL_START: &str = "Tests fail (";
 
-fn tests_proof(test_files: &[String], seconds: f32, sent: &[String]) -> String {
-    let names = |paths: &[String]| {
-        let mut names: Vec<&str> = paths.iter().take(3).map(|path| path.rsplit('/').next().unwrap_or(path)).collect();
-        if paths.len() > 3 {
+/// That line: which tests ran, how long they took, and the first tests that
+/// fail.
+fn tests_mark(passed: bool, test_files: &[String], whole: bool, seconds: f32, failing: &[String]) -> String {
+    let names = |items: &[String]| {
+        let mut names: Vec<&str> = items.iter().take(3).map(|item| item.rsplit('/').next().unwrap_or(item)).collect();
+        if items.len() > 3 {
             names.push("…");
         }
         names.join(", ")
     };
-    let took = if seconds < 1. { "under a second".to_string() } else { format!("{} s", seconds.round() as u32) };
-    let tests = if test_files.len() > 3 { format!("{} test files", test_files.len()) } else { names(test_files) };
-    format!("{TESTS_PROOF_START}{tests}, {took}). Sent to the team: {}.", names(sent))
-}
-
-fn tests_verdict(ai_working: bool, tests_running: bool, newest_run_of_own_ai: Option<TestRunState>) -> TestsVerdict {
-    if ai_working || tests_running {
-        return TestsVerdict::Wait;
-    }
-    match newest_run_of_own_ai {
-        Some(TestRunState::Running) => TestsVerdict::Wait,
-        Some(TestRunState::Failed) => TestsVerdict::Hold,
-        Some(TestRunState::Passed) | None => TestsVerdict::Send,
+    let tests = if whole {
+        format!("all {} test file{}", test_files.len(), if test_files.len() == 1 { "" } else { "s" })
+    } else {
+        names(test_files)
+    };
+    if passed {
+        let took = if seconds < 1. { "under a second".to_string() } else { format!("{} s", seconds.round() as u32) };
+        format!("{TESTS_PROOF_START}{tests}, {took}).")
+    } else if failing.is_empty() {
+        format!("{TESTS_FAIL_START}{tests}).")
+    } else {
+        format!("{TESTS_FAIL_START}{tests}): {}.", names(failing))
     }
 }
 
@@ -33656,7 +33446,7 @@ mod tests {
             excerpt: String::new(),
             failures: Vec::new(),
             seconds: 0.2,
-            gate: false,
+            whole: false,
             started: std::time::Instant::now(),
         };
         let failed = run(1, TestRunState::Failed, &["tests/test_invoice.py"]);
@@ -33778,27 +33568,27 @@ mod tests {
         panel.update(cx, |panel, _| assert!(matches!(panel.auth, AuthState::LoggedOut), "signed out"));
     }
 
-    /// "When the tests pass": an AI's work waits while it works or the tests
-    /// run, stays here while they fail, and goes once they pass or when no
-    /// test covers the change.
+    /// Tests never hold a change back. They run after it has gone, and the
+    /// AI's run gets the result as a line every screen shows as a mark.
     #[test]
-    fn an_ais_work_goes_to_the_team_only_when_its_tests_pass() {
-        assert_eq!(tests_verdict(true, false, Some(TestRunState::Passed)), TestsVerdict::Wait, "the AI is still writing");
-        assert_eq!(tests_verdict(false, true, Some(TestRunState::Passed)), TestsVerdict::Wait, "newer tests are running");
-        assert_eq!(tests_verdict(false, false, Some(TestRunState::Running)), TestsVerdict::Wait);
-        assert_eq!(tests_verdict(false, false, Some(TestRunState::Failed)), TestsVerdict::Hold);
-        assert_eq!(tests_verdict(false, false, Some(TestRunState::Passed)), TestsVerdict::Send);
-        assert_eq!(tests_verdict(false, false, None), TestsVerdict::Send, "no test covers the change");
-        assert_eq!(ShareMode::from_key("tests_pass"), Some(ShareMode::TestsPass));
-        let paths = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    fn an_ais_run_is_marked_with_what_its_tests_said() {
+        let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(tests_mark(true, &list(&["tests/test_cart.py"]), false, 0.4, &[]), "Tests passed (test_cart.py, under a second).");
         assert_eq!(
-            tests_proof(&paths(&["tests/test_cart.py"]), 0.4, &paths(&["shop/cart.py", "shop/pricing.py"])),
-            "Tests passed (test_cart.py, under a second). Sent to the team: cart.py, pricing.py."
+            tests_mark(true, &list(&["a/t1.py", "t2.py", "t3.py", "t4.py"]), true, 12.6, &[]),
+            "Tests passed (all 4 test files, 13 s)."
         );
         assert_eq!(
-            tests_proof(&paths(&["a/t1.py", "t2.py", "t3.py", "t4.py"]), 12.6, &paths(&["x.py"])),
-            "Tests passed (4 test files, 13 s). Sent to the team: x.py."
+            tests_mark(false, &list(&["tests/test_pricing.py"]), false, 0.2, &list(&["test_plain_order", "test_coupon"])),
+            "Tests fail (test_pricing.py): test_plain_order, test_coupon."
         );
+        assert!(tests_mark(true, &[], true, 1., &[]).starts_with(TESTS_PROOF_START));
+        assert!(tests_mark(false, &[], true, 1., &[]).starts_with(TESTS_FAIL_START));
+        // "When the tests pass" (22 December 2026) held an AI's work until
+        // its tests passed, and was taken out again: on a big project that
+        // is minutes. Whoever had picked it sends on every save, as before.
+        assert_eq!(ShareMode::from_key("tests_pass"), None);
+        assert_eq!(stored_or_default(Some("tests_pass"), ShareMode::from_key, DEFAULT_SHARE_MODE), ShareMode::EverySave);
     }
 
     /// What an AI in a terminal hears from finish_change: the calls it broke
@@ -33809,7 +33599,6 @@ mod tests {
             breaks: Vec::new(),
             tests: OutsideTests::Passed(8, 0.3),
             in_session: true,
-            waiting: Vec::new(),
             sent: vec!["shop/shipping.py".to_string()],
         };
         assert!(!good.has_problem());
@@ -33819,17 +33608,16 @@ mod tests {
             breaks: vec![("quote".to_string(), "shop/pricing.py".to_string(), vec!["shop/store.py:41".to_string()])],
             tests: OutsideTests::Failed("AssertionError: 621 != 569".to_string()),
             in_session: true,
-            waiting: vec!["shop/pricing.py".to_string()],
-            sent: Vec::new(),
+            sent: vec!["shop/pricing.py".to_string()],
         };
         assert!(bad.has_problem());
         let text = bad.text();
         assert!(text.starts_with("Your change to quote() in shop/pricing.py breaks 1 call elsewhere: shop/store.py:41."), "{text}");
         assert!(text.contains("Tests fail after your change:\nAssertionError: 621 != 569"), "{text}");
-        assert!(text.ends_with("Not sent to the team yet: shop/pricing.py stays on this computer until the tests pass."), "{text}");
+        assert!(text.ends_with("The team has: shop/pricing.py."), "{text}");
 
         // Alone, nothing is said about a team.
-        let alone = OutsideChangeReport { breaks: Vec::new(), tests: OutsideTests::None, in_session: false, waiting: Vec::new(), sent: Vec::new() };
+        let alone = OutsideChangeReport { breaks: Vec::new(), tests: OutsideTests::None, in_session: false, sent: Vec::new() };
         assert!(!alone.text().contains("team"));
         assert!(taken_by("a.py", "Bob's AI").starts_with("a.py is being changed right now by Bob's AI."));
     }
@@ -33849,7 +33637,7 @@ mod tests {
             excerpt: String::new(),
             failures,
             seconds: 0.2,
-            gate: false,
+            whole: false,
             started: std::time::Instant::now(),
         };
         let runs = vec![

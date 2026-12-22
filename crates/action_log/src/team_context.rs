@@ -157,9 +157,8 @@ pub fn editor_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
         (
             "finish_change",
             "Call after you changed files: the editor finds the calls your change breaks elsewhere, runs the \
-             project's tests, sends the files to the team (only once the tests pass, if the user chose that) and \
-             frees the functions for other AIs. The answer says what broke and whether the tests passed, so you \
-             can fix it and call this again.",
+             project's tests and frees the functions for other AIs. The answer says what broke and whether \
+             the tests passed, so you can fix it and call this again.",
             json!({"type": "object", "properties": {
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "The files you changed, relative to the project root"}
             }, "required": ["paths"]}),
