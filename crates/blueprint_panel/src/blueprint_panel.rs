@@ -4114,6 +4114,9 @@ pub struct BlueprintPanel {
     tests_cleared: HashSet<String>,
     /// The text of each waiting file that its tests were last queued for.
     tests_queued_for: HashMap<String, Arc<str>>,
+    /// When each waiting file last got a new text: only a test run that
+    /// started after that says anything about it.
+    tests_asked_at: HashMap<String, std::time::Instant>,
     /// Texts whose tests have just passed: sending them doesn't run the
     /// same tests a second time.
     tests_passed_for: HashMap<String, Arc<str>>,
@@ -4125,6 +4128,10 @@ pub struct BlueprintPanel {
     /// Test runs being started (their test files are being read): until a
     /// start is over, nobody can say whether tests cover a change.
     tests_starting: usize,
+    /// Checks of a saved change still on their way (the file being read,
+    /// its last commit looked up, its callers searched). While any is, it
+    /// is too early to say what the change breaks or whether tests cover it.
+    checks_in_flight: usize,
     /// Files an AI outside I said it is changing (start_change), and when:
     /// until it says it is done, each save of them is an AI's work.
     outside_changes: HashMap<String, std::time::Instant>,
@@ -4834,11 +4841,13 @@ impl BlueprintPanel {
                 waiting_for_tests: HashSet::default(),
                 tests_cleared: HashSet::default(),
                 tests_queued_for: HashMap::default(),
+                tests_asked_at: HashMap::default(),
                 tests_passed_for: HashMap::default(),
                 tests_hold_told: false,
                 tests_hold_check: None,
                 tests_proof_pending: None,
                 tests_starting: 0,
+                checks_in_flight: 0,
                 outside_changes: HashMap::default(),
                 outside_runs: HashMap::default(),
                 tests_sent_paths: Vec::new(),
@@ -7238,6 +7247,7 @@ impl BlueprintPanel {
             let mut waiting: Vec<String> = self.waiting_for_tests.drain().collect();
             waiting.sort();
             self.tests_queued_for.clear();
+            self.tests_asked_at.clear();
             if mode != ShareMode::Manual && self.connection == ConnectionState::Connected && !self.sharing_paused {
                 self.share_files_from_disk(waiting, true, cx);
             }
@@ -13038,7 +13048,9 @@ impl BlueprintPanel {
         let Some((fs, root)) = self.project_root(cx) else {
             return;
         };
+        self.checks_in_flight += 1;
         cx.spawn(async move |this, cx| {
+            let shared: anyhow::Result<()> = async {
             for path in paths {
                 // A document or a picture goes whole.
                 if sent_whole(&path) {
@@ -13082,6 +13094,10 @@ impl BlueprintPanel {
                 this.update(cx, |panel, cx| panel.share_file(path, content, automatic, cx))?;
             }
             anyhow::Ok(())
+            }
+            .await;
+            this.update(cx, |panel, _| panel.checks_in_flight = panel.checks_in_flight.saturating_sub(1)).ok();
+            shared
         })
         .detach_and_log_err(cx);
     }
@@ -13261,6 +13277,7 @@ impl BlueprintPanel {
             // marked in sync below. Its tests run again, so a failure from
             // the text that is gone doesn't stay on screen.
             self.waiting_for_tests.remove(&path);
+            self.tests_asked_at.remove(&path);
             if let Some(before) = self.tests_queued_for.remove(&path)
                 && before.as_ref() != content.as_str()
             {
@@ -13291,9 +13308,11 @@ impl BlueprintPanel {
             && self.first_shares_checked.insert(path.clone())
             && let Some((_, root)) = self.project_root(cx)
         {
+            self.checks_in_flight += 1;
             cx.spawn(async move |this, cx| {
                 let committed = committed_content(&root, &path, cx).await;
                 this.update(cx, |panel, cx| {
+                    panel.checks_in_flight = panel.checks_in_flight.saturating_sub(1);
                     if let Some(committed) = committed
                         && !panel.team_versions.contains_key(&path)
                         && panel.sharing_refusal(&path, Some(&committed)).is_none()
@@ -14127,6 +14146,7 @@ impl BlueprintPanel {
     /// Once no task is running, sends the files held while it ran.
     fn release_agent_held_paths(&mut self, cx: &mut Context<Self>) {
         if self.ai_replies_pending == 0 {
+            self.start_pending_tests_now(cx);
             self.release_work_waiting_for_tests(cx);
         }
         if self.ai_replies_pending > 0 || self.agent_held_paths.is_empty() {
@@ -14135,6 +14155,16 @@ impl BlueprintPanel {
         let paths: Vec<String> = self.agent_held_paths.drain().collect();
         if self.connection == ConnectionState::Connected && self.sends_on_save() && !self.sharing_paused {
             self.share_files_from_disk(paths, true, cx);
+        }
+    }
+
+    /// Someone said "done" (an AI's run ended, an outside AI called
+    /// finish_change): the tests that were waiting for more changes to
+    /// arrive start now.
+    fn start_pending_tests_now(&mut self, cx: &mut Context<Self>) {
+        if self.pending_tests.is_some() {
+            self.tests_settle_task = None;
+            self.start_affected_tests(cx);
         }
     }
 
@@ -14155,19 +14185,37 @@ impl BlueprintPanel {
             // They ran on an earlier text (the person fixed it by hand, or
             // the AI wrote again): they run again on this one.
             Some(tested) => {
+                self.tests_asked_at.insert(path.clone(), std::time::Instant::now());
                 let me = self.local_sender_id();
                 self.queue_affected_tests(me, Some(ORIGIN_AGENT.to_string()), path.clone(), tested, content, cx);
             }
             // An AI in the Agent panel writes without this panel hearing of
             // each change: its tests are asked for here.
             None => {
+                self.tests_asked_at.insert(path.clone(), std::time::Instant::now());
                 let team_version = self.team_versions.get(&path).cloned();
                 self.note_local_save(&path, &content, team_version, Some(ORIGIN_AGENT.to_string()), cx);
             }
         }
         self.waiting_for_tests.insert(path);
         self.tests_hold_check = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TESTS_HOLD_CHECK).await;
+            // Looked at as soon as the change's checks have all started: a
+            // file no test covers goes without a fixed wait.
+            for _ in 0..TESTS_HOLD_LOOKS {
+                cx.background_executor().timer(TESTS_HOLD_CHECK).await;
+                let settled = this
+                    .update(cx, |panel, cx| {
+                        if panel.checks_in_flight > 0 {
+                            return false;
+                        }
+                        panel.release_work_waiting_for_tests(cx);
+                        true
+                    })
+                    .unwrap_or(true);
+                if settled {
+                    return;
+                }
+            }
             this.update(cx, |panel, cx| panel.release_work_waiting_for_tests(cx)).ok();
         }));
     }
@@ -14236,14 +14284,20 @@ impl BlueprintPanel {
                 paths.sort();
                 self.tests_hold_told = false;
                 let tested = std::mem::take(&mut self.tests_queued_for);
-                self.tests_passed_for = if newest == Some(TestRunState::Passed) { tested } else { HashMap::default() };
+                // "Tested" is only said of a run that started after the last
+                // of these files got its text: an earlier pass says nothing
+                // about them (a file no test covers goes without the mark).
+                let last_text_at = paths.iter().filter_map(|path| self.tests_asked_at.remove(path)).max();
+                let passed_run = newest_run
+                    .filter(|run| run.state == TestRunState::Passed)
+                    .filter(|run| last_text_at.is_none_or(|at| run.started >= at));
+                self.tests_passed_for = if passed_run.is_some() { tested } else { HashMap::default() };
                 // Each file passes the hold once, when its turn comes.
                 self.tests_cleared.extend(paths.iter().cloned());
                 // The proof is said once files have really gone out: one
                 // put back to what the team has is nothing to send.
                 self.tests_sent_paths.clear();
-                self.tests_proof_pending =
-                    newest_run.filter(|run| run.state == TestRunState::Passed).map(|run| (run.files, run.seconds));
+                self.tests_proof_pending = passed_run.map(|run| (run.files, run.seconds));
                 self.share_files_from_disk(paths, true, cx);
             }
         }
@@ -15358,9 +15412,12 @@ impl BlueprintPanel {
             }
             return failure(taken_by(&path, &conflict.describe()));
         }
+        let asked = std::time::Instant::now();
         let answer = file_claims::confirm_claim(cx, &path, &symbols, AGENT);
         cx.spawn(async move |this, cx| {
-            match answer.await {
+            let answer = answer.await;
+            log::info!("I-mode outside AI: start_change for {path} answered in {} ms", asked.elapsed().as_millis());
+            match answer {
                 file_claims::ClaimAnswer::Taken(conflict) => {
                     let text = taken_by(&path, &conflict.describe());
                     return AgentToolResult::failure(text.clone(), text);
@@ -15431,6 +15488,14 @@ impl BlueprintPanel {
             return failure("Give the files you changed in `paths`, relative to the project root.".into());
         }
         let called = std::time::Instant::now();
+        // Only a test run of this change counts: one since the AI said it
+        // started, or shortly before this call when it never said so (the
+        // save itself starts the tests).
+        let since = paths
+            .iter()
+            .filter_map(|path| self.outside_changes.get(path).copied())
+            .min()
+            .unwrap_or_else(|| called.checked_sub(OUTSIDE_RUN_WINDOW).unwrap_or(called));
         let connected = self.connection == ConnectionState::Connected;
         let mut run_ids: Vec<String> = paths.iter().filter_map(|path| self.outside_runs.remove(path)).collect();
         run_ids.sort();
@@ -15467,8 +15532,8 @@ impl BlueprintPanel {
         }
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
-                match this.update(cx, |panel, cx| panel.outside_change_report(&paths, &run_ids, called, cx)) {
+                cx.background_executor().timer(OUTSIDE_LOOK_EVERY).await;
+                match this.update(cx, |panel, cx| panel.outside_change_report(&paths, &run_ids, called, since, cx)) {
                     Ok(Some(result)) => return result,
                     Ok(None) => {}
                     Err(_) => {
@@ -15486,23 +15551,42 @@ impl BlueprintPanel {
         paths: &[String],
         run_ids: &[String],
         called: std::time::Instant,
+        since: std::time::Instant,
         cx: &mut Context<Self>,
     ) -> Option<AgentToolResult> {
         let waited = called.elapsed();
+        // The AI said it is done: its tests don't wait for more changes.
+        self.start_pending_tests_now(cx);
         let tests_busy = self.pending_tests.is_some()
             || self.tests_starting > 0
             || self.test_runs.iter().any(|run| run.state == TestRunState::Running);
-        if waited < OUTSIDE_CHECKS_SETTLE || (tests_busy && waited < OUTSIDE_CHECKS_WAIT) {
+        // No fixed wait: the answer goes the moment the file is read, its
+        // callers are searched and its tests have finished.
+        if (self.checks_in_flight > 0 && waited < OUTSIDE_CHECKS_START) || (tests_busy && waited < OUTSIDE_CHECKS_WAIT) {
             return None;
         }
-        // A result from before this change says nothing about it. The save
-        // itself may have started the tests a little before this call.
+        // A result from before this change says nothing about it.
         let run = self
             .test_runs
             .iter()
             .rev()
             .find(|run| run.gate || self.is_own_sender(&run.sender))
-            .filter(|run| run.started + OUTSIDE_RUN_WINDOW >= called);
+            .filter(|run| run.started >= since)
+            .cloned();
+        // "When the tests pass": a file that is about to go (its tests
+        // passed, or none cover it) is sent before the answer, so the
+        // answer says where it is, not where it was a moment ago.
+        let failed = run.as_ref().is_some_and(|run| run.state == TestRunState::Failed);
+        if !failed && paths.iter().any(|path| self.waiting_for_tests.contains(path)) && waited < OUTSIDE_CHECKS_START {
+            self.release_work_waiting_for_tests(cx);
+            return None;
+        }
+        let run = run.as_ref();
+        log::info!(
+            "I-mode outside AI: finish_change for {} answered in {} ms",
+            paths.join(", "),
+            waited.as_millis()
+        );
         let report = OutsideChangeReport {
             breaks: self
                 .outgoing_impacts
@@ -16025,15 +16109,15 @@ impl BlueprintPanel {
                     return;
                 };
                 let (path, content) = (path.to_string(), content.clone());
+                self.checks_in_flight += 1;
                 cx.spawn(async move |this, cx| {
-                    let Some(before) = merge_base_content(&root, "", &path, cx).await else {
-                        return Ok(());
-                    };
-                    if before.as_str() == content.as_ref() {
-                        return Ok(());
-                    }
-                    let before: Arc<str> = before.into();
+                    let before = merge_base_content(&root, "", &path, cx).await;
                     this.update(cx, |panel, cx| {
+                        panel.checks_in_flight = panel.checks_in_flight.saturating_sub(1);
+                        let Some(before) = before.filter(|before| before.as_str() != content.as_ref()) else {
+                            return;
+                        };
+                        let before: Arc<str> = before.into();
                         panel.queue_affected_tests(me, origin.clone(), path.clone(), before.clone(), content.clone(), cx);
                         panel.preview_impact(path, before, content, origin, cx)
                     })
@@ -16112,10 +16196,14 @@ impl BlueprintPanel {
         else {
             return;
         };
+        self.checks_in_flight += 1;
         cx.spawn(async move |this, cx| {
             let files = sources.await;
             let calls = calls_to_changes(&files, &path, &before, &names);
-            this.update(cx, |panel, cx| panel.note_outgoing_impact(path, origin, changes, calls, cx))
+            this.update(cx, |panel, cx| {
+                panel.checks_in_flight = panel.checks_in_flight.saturating_sub(1);
+                panel.note_outgoing_impact(path, origin, changes, calls, cx)
+            })
         })
         .detach_and_log_err(cx);
     }
@@ -16283,7 +16371,11 @@ impl BlueprintPanel {
             // Written again while it waits for its tests (a fix, or the AI
             // taking its change back): they run again on this text, even
             // when it is what the team already has.
-            if let Some(tested) = self.tests_queued_for.insert(path.to_string(), content.clone())
+            let tested = self.tests_queued_for.insert(path.to_string(), content.clone());
+            if tested.as_deref() != Some(content.as_ref()) {
+                self.tests_asked_at.insert(path.to_string(), std::time::Instant::now());
+            }
+            if let Some(tested) = tested
                 && tested.as_ref() != content.as_ref()
             {
                 let me = self.local_sender_id();
@@ -28699,8 +28791,10 @@ const OUTSIDE_AGENT_NAME: &str = "AI in a terminal";
 /// An outside AI that said it is changing a file and never said it was done
 /// is taken to have stopped after this long.
 const OUTSIDE_CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-/// `finish_change` gives the checks this long to start,
-const OUTSIDE_CHECKS_SETTLE: std::time::Duration = std::time::Duration::from_millis(2600);
+/// `finish_change` looks this often whether its checks are done,
+const OUTSIDE_LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
+/// gives them at most this long to start,
+const OUTSIDE_CHECKS_START: std::time::Duration = std::time::Duration::from_secs(5);
 /// waits this long for the tests,
 const OUTSIDE_CHECKS_WAIT: std::time::Duration = std::time::Duration::from_secs(80);
 /// and counts a test run that started up to this long before the call (the
@@ -28782,8 +28876,10 @@ impl OutsideChangeReport {
 /// are run before an AI's work goes out: a whole run would take too long.
 const WHOLE_SUITE_MAX_FILES: usize = 300;
 
-/// How long an AI's file waits before a look at whether any test covers it.
-const TESTS_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(2500);
+/// How often an AI's waiting file is looked at for whether any test covers it.
+const TESTS_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
+/// At most this many looks (ten seconds) while a change's checks are starting.
+const TESTS_HOLD_LOOKS: usize = 100;
 
 /// What happens to an AI's work that waits for its tests.
 #[derive(Debug, PartialEq)]
