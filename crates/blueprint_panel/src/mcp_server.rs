@@ -193,7 +193,7 @@ fn handle(message: &Value, tools: &[Value], sender: &mpsc::UnboundedSender<ToolC
                                  from its language servers, and a search of the team's code. Prefer these over text search. \
                                  Other people and their AIs may be working in this project at the same time: call \
                                  start_change before you edit a file and finish_change when you are done, and act on \
-                                 what finish_change says about broken calls and failing tests."
+                                 what finish_change says about broken calls."
             })
         }
         "ping" => json!({}),
