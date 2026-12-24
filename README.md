@@ -1,6 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 # I-IDE
 
 I-IDE (I for short) is a code editor where you, your team and everyone's AI work on the same code at the same time.
