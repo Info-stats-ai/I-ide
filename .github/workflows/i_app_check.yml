@@ -38,10 +38,6 @@ jobs:
           [ -n "$url" ] || { echo "no Linux package is kept for $TAG"; exit 1; }
           gh api -H "Accept: application/octet-stream" "$url" > /tmp/site/download/linux
           ls -la /tmp/site/download
-      - name: What the check itself needs
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb openbox xdotool imagemagick mesa-vulkan-drivers libvulkan1
       # The one-line install from i-ide.dev, against the package fetched above
       # (served from this machine in place of the website).
       - name: Install I the way a person does
@@ -50,6 +46,21 @@ jobs:
           sleep 2
           curl -fsSL https://i-ide.dev/install.sh | I_SITE=http://127.0.0.1:8765 I_NO_OPEN=1 sh
           test -x "$HOME/.local/share/i-ide/i-ide"
+      # This machine is a server: it has no desktop. What I misses on it is
+      # worth knowing (a person on such a system can't start I), but it is not
+      # what this check is about, so it is noted and then put in place.
+      - name: Note what a machine without a desktop lacks
+        run: |
+          mkdir -p app-check
+          missing=$(ldd "$HOME/.local/share/i-ide/i-ide" | grep "not found" | awk '{print $1}' | tr '\n' ' ' || true)
+          {
+            echo "### Before a desktop's libraries were added"
+            if [ -n "$missing" ]; then echo "- note: on a machine without a desktop, I can't start. Missing: $missing"; else echo "- ok: nothing is missing"; fi
+          } | tee app-check/0-without-a-desktop.md >> "$GITHUB_STEP_SUMMARY"
+      - name: What a desktop has, and what the check itself needs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers xvfb openbox xdotool imagemagick
       - name: Open I and use it
         run: OUT="$PWD/app-check" ./script/app-check-linux
       - name: Keep the pictures and logs
