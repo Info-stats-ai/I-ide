@@ -291,6 +291,16 @@ class Person:
             run(["xdotool", "key", "ctrl+s"])
         self.sent_at = time.time()
 
+    def hide_window(self):
+        """Puts the window away, so the machine isn't busy drawing it."""
+        if WINDOWS:
+            powershell(
+                "Add-Type -Namespace SessionCheck -Name Win -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindow(System.IntPtr window, int how);';"
+                f"[void][SessionCheck.Win]::ShowWindow((Get-Process -Id {self.process.pid}).MainWindowHandle, 6)"
+            )
+        elif self.window:
+            run(["xdotool", "windowminimize", self.window])
+
     def memory_mb(self):
         if not self.process or self.process.poll() is not None:
             return None
@@ -329,6 +339,43 @@ def reaches(sender, receiver, file, text, within=30):
             return time.time() - sender.sent_at
         time.sleep(0.05)
     return None
+
+
+def speed(first, second):
+    """The app's own speed: changes back and forth with the windows put away.
+
+    A test machine has no graphics card and draws every window with its
+    processor, which is most of what it does while three apps are open. With
+    the windows away, what is left is the time the app and the server take.
+    """
+    busy = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
+    for person in (first, second):
+        person.hide_window()
+    time.sleep(8)
+    text = first.read("notes.md") or ""
+    answered, arrived = [], []
+    for turn in range(8):
+        sender, receiver = (first, second) if turn % 2 == 0 else (second, first)
+        text += f"speed {turn}\n"
+        sender.tool("start_change", {"path": "notes.md"})
+        with open(sender.path("notes.md"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        sender.sent_at = time.time()
+        sender.tool("finish_change", {"paths": ["notes.md"]})
+        answered.append(time.time() - sender.sent_at)
+        took = reaches(sender, receiver, "notes.md", text, within=20)
+        if took is None:
+            fail("with the windows away, a change didn't arrive within 20 seconds")
+            return
+        arrived.append(took)
+        time.sleep(1)
+    middle = sorted(arrived)[len(arrived) // 2]
+    quiet = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
+    note(
+        f"with the windows put away, 8 changes reached the teammate in {', '.join(f'{took:.2f}' for took in arrived)} s "
+        f"(best {min(arrived):.2f} s, typical {middle:.2f} s); the app answered its AI in {sorted(answered)[len(answered) // 2] * 1000:.0f} ms"
+        + (f"; the machine's load was {busy:.1f} with the windows drawn and {quiet:.1f} with them away, on {os.cpu_count()} processors" if busy is not None else f", on {os.cpu_count()} processors")
+    )
 
 
 def session(lead, others, name):
@@ -469,6 +516,10 @@ def small_project_round():
             alice.ai_changes("notes.md", fourth)
             took = reaches(alice, bob, "notes.md", fourth, within=60)
         check(took is not None, f"after the server came back, a change reaches Bob in {seconds(took or 0)}", "after the server came back, a change no longer reached Bob")
+
+    # How fast it is when the machine isn't busy drawing windows.
+    if alice.running() and bob.running():
+        speed(alice, bob)
 
     # Everyone ends with the same files.
     time.sleep(3)
