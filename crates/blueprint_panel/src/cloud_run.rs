@@ -2136,6 +2136,9 @@ mod tests {
         scratch
     }
 
+    // The helper is a shell script for the cloud machine, which runs Linux:
+    // it is tried where there is a shell to run it.
+    #[cfg(unix)]
     #[test]
     fn the_helper_shows_the_end_of_what_a_command_printed_and_keeps_the_rest() {
         let scratch = packed_project(&[("shop/cart.py", "total = 0\n"), ("README.md", "A shop.\n")]);
@@ -2199,6 +2202,7 @@ mod tests {
         assert!(said.contains("1 changed, 0 removed"), "{said}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_big_project_is_listed_by_folder() {
         let names: Vec<String> = (0..160).map(|n| format!("data/rows/row{n}.txt")).collect();

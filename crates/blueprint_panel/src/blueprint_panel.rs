@@ -26924,9 +26924,7 @@ fn resolve_project_path(
     anyhow::ensure!(!trimmed.is_empty(), "missing path");
     let requested = std::path::Path::new(trimmed);
     let relative = if requested.is_absolute() {
-        requested
-            .strip_prefix(root)
-            .with_context(|| format!("{trimmed} is outside the project"))?
+        rest_inside(requested, root).with_context(|| format!("{trimmed} is outside the project"))?
     } else {
         requested
     };
@@ -28725,22 +28723,26 @@ fn reads_outside_project(command: &str, root: Option<&std::path::Path>) -> bool 
     {
         return true;
     }
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // Windows writes paths with either slash, and from a drive (`C:\`).
+    let slashes: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let home = std::env::var_os("HOME")
+        .or_else(|| if cfg!(windows) { std::env::var_os("USERPROFILE") } else { None })
+        .map(std::path::PathBuf::from);
     command
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '='))
         .map(|word| word.trim_matches(|c| c == '"' || c == '\''))
         .filter(|word| !word.is_empty())
         .any(|word| {
-            let climbs = word.split('/').any(|part| part == "..");
-            let path = if word == "~" || word.starts_with("~/") {
+            let climbs = word.split(slashes).any(|part| part == "..");
+            let path = if word == "~" || word.strip_prefix('~').is_some_and(|rest| rest.starts_with(slashes)) {
                 match &home {
-                    Some(home) => home.join(word.trim_start_matches('~').trim_start_matches('/')),
+                    Some(home) => home.join(word.trim_start_matches('~').trim_start_matches(slashes)),
                     None => return true,
                 }
             } else if word.starts_with('~') {
                 // Someone else's home folder.
                 return true;
-            } else if word.starts_with('/') {
+            } else if word.starts_with('/') || (cfg!(windows) && starts_at_a_windows_drive_or_root(word)) {
                 std::path::PathBuf::from(word)
             } else if climbs {
                 match root {
@@ -28761,7 +28763,7 @@ fn reads_outside_project(command: &str, root: Option<&std::path::Path>) -> bool 
                     part => tidy.push(part),
                 }
             }
-            if root.is_some_and(|root| tidy.starts_with(root)) {
+            if root.is_some_and(|root| is_inside(&tidy, root)) {
                 return false;
             }
             // Text that only looks like a path (a search for "/api/") isn't
@@ -28774,6 +28776,35 @@ fn reads_outside_project(command: &str, root: Option<&std::path::Path>) -> bool 
                 || word.contains(['*', '?', '['])
                 || tidy.components().take(2).collect::<std::path::PathBuf>().exists()
         })
+}
+
+/// Whether a word in a command is a Windows path from a drive (`C:\x`,
+/// `C:/x`), from the top of the current one (`\x`) or from another computer
+/// (`\\server\x`).
+fn starts_at_a_windows_drive_or_root(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    word.starts_with('\\') || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes.get(2).is_none_or(|next| matches!(next, b'\\' | b'/')))
+}
+
+/// Whether `path` is `root` or under it. Windows doesn't tell `C:\Shop` from
+/// `c:\shop`, so neither does this there.
+fn is_inside(path: &std::path::Path, root: &std::path::Path) -> bool {
+    rest_inside(path, root).is_some()
+}
+
+/// What is left of `path` once the `root` it starts with is taken off;
+/// nothing when it doesn't start with it.
+fn rest_inside<'a>(path: &'a std::path::Path, root: &std::path::Path) -> Option<&'a std::path::Path> {
+    if !cfg!(windows) {
+        return path.strip_prefix(root).ok();
+    }
+    let mut rest = path.components();
+    for piece in root.components() {
+        if !rest.next().is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(piece.as_os_str())) {
+            return None;
+        }
+    }
+    Some(rest.as_path())
 }
 
 /// Commits `HEAD` has that `main` doesn't, and commits `main` has that
@@ -28869,8 +28900,11 @@ fn branch_work(root: &std::path::Path, main: &str) -> Option<BranchWork> {
 /// A path with `~` put back as the home folder.
 fn expand_home(path: &str) -> std::path::PathBuf {
     let path = path.trim();
-    match (path.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => std::path::PathBuf::from(home).join(rest.trim_start_matches('/')),
+    // Windows keeps the home folder under another name, and takes either slash.
+    let home = std::env::var_os("HOME").or_else(|| if cfg!(windows) { std::env::var_os("USERPROFILE") } else { None });
+    let slashes: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) => std::path::PathBuf::from(home).join(rest.trim_start_matches(slashes)),
         _ => std::path::PathBuf::from(path),
     }
 }
@@ -28901,7 +28935,7 @@ fn path_outside_project(path: &str, root: Option<&std::path::Path>) -> bool {
             None => return true,
         }
     };
-    !root.is_some_and(|root| tidy_path(&full).starts_with(root))
+    !root.is_some_and(|root| is_inside(&tidy_path(&full), root))
 }
 
 /// Whether this tab's file is gone from the disk while the tab stays open.
@@ -29943,6 +29977,48 @@ fn calls_for(change: &breaking_changes::SignatureChange, calls: &[breaking_chang
         .collect()
 }
 
+/// A command for Windows PowerShell 5.1, the one every Windows comes with.
+/// It knows no `&&` or `||` between commands (PowerShell 7 does), and AIs
+/// write them all the time, so a chain is spelled out here: `a && b` runs
+/// `b` when `a` went well, `a || b` when it didn't, and the whole ends with
+/// the failure's exit code. A command without a chain is left as it is.
+fn chain_for_old_powershell(command: &str) -> String {
+    // The pieces between `&&` and `||`, outside quotes.
+    let mut pieces: Vec<(Option<&str>, String)> = Vec::new();
+    let (mut piece, mut joined_by) = (String::new(), None);
+    let mut quote = None;
+    let mut characters = command.chars().peekable();
+    while let Some(character) = characters.next() {
+        match (quote, character) {
+            (Some(open), _) if character == open => quote = None,
+            (None, '"' | '\'') => quote = Some(character),
+            (None, '&' | '|') if characters.peek() == Some(&character) => {
+                characters.next();
+                pieces.push((joined_by, std::mem::take(&mut piece)));
+                joined_by = Some(if character == '&' { "&&" } else { "||" });
+                continue;
+            }
+            _ => {}
+        }
+        piece.push(character);
+    }
+    pieces.push((joined_by, piece));
+    if pieces.len() == 1 || pieces.iter().any(|(_, piece)| piece.trim().is_empty()) {
+        return command.to_string();
+    }
+    let mut spelled_out = String::new();
+    for (joined_by, piece) in &pieces {
+        let piece = piece.trim();
+        match joined_by {
+            None => spelled_out.push_str(&format!("{piece}; $iWentWell = $?")),
+            Some("&&") => spelled_out.push_str(&format!("; if ($iWentWell) {{ {piece}; $iWentWell = $? }}")),
+            Some(_) => spelled_out.push_str(&format!("; if (-not $iWentWell) {{ {piece}; $iWentWell = $? }}")),
+        }
+    }
+    spelled_out.push_str("; if (-not $iWentWell) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }");
+    spelled_out
+}
+
 async fn run_shell_command(
     command: &str,
     cwd: &std::path::Path,
@@ -29950,11 +30026,16 @@ async fn run_shell_command(
     executor: &gpui::BackgroundExecutor,
 ) -> AgentToolResult {
     let short_command: String = command.chars().take(60).collect();
-    // PowerShell on Windows, the POSIX shell elsewhere.
+    // PowerShell on Windows, the POSIX shell elsewhere. The newest PowerShell
+    // there is: the one every Windows comes with knows no `&&`, so for it a
+    // chain is spelled out.
     let (program, args) = if cfg!(windows) {
-        ("powershell.exe", vec!["-NoProfile".to_string(), "-NonInteractive".to_string(), "-Command".to_string(), command.to_string()])
+        let shell = util::shell::get_windows_system_shell();
+        let is_new = std::path::Path::new(&shell).file_stem().is_some_and(|name| name.eq_ignore_ascii_case("pwsh"));
+        let command = if is_new { command.to_string() } else { chain_for_old_powershell(command) };
+        (shell, vec!["-NoProfile".to_string(), "-NonInteractive".to_string(), "-Command".to_string(), command])
     } else {
-        ("sh", vec!["-c".to_string(), command.to_string()])
+        ("sh".to_string(), vec!["-c".to_string(), command.to_string()])
     };
     let plain = sandbox::CommandAndArgs {
         program: program.to_string(),
@@ -32163,15 +32244,20 @@ mod tests {
 
     #[test]
     fn resolve_project_path_stays_inside_the_root() {
-        let root = std::path::Path::new("/project");
+        // Each system's own way of writing a full path.
+        #[cfg(not(windows))]
+        let (root, inside, written_otherwise, outside) = ("/project", "/project/src/main.rs", "/project/a.txt", "/etc/passwd");
+        #[cfg(windows)]
+        let (root, inside, written_otherwise, outside) = ("C:\\project", "C:\\project\\src\\main.rs", "c:/Project/a.txt", "C:\\Windows\\win.ini");
+        let root = std::path::Path::new(root);
         let (absolute, relative) = resolve_project_path(root, "./src/main.rs").expect("valid path");
-        assert_eq!(absolute, std::path::Path::new("/project/src/main.rs"));
+        assert_eq!(absolute, std::path::Path::new(inside));
         assert_eq!(relative, "src/main.rs");
-        let (_, relative) = resolve_project_path(root, "/project/a.txt").expect("absolute inside root");
+        let (_, relative) = resolve_project_path(root, written_otherwise).expect("absolute inside root");
         assert_eq!(relative, "a.txt");
         assert!(resolve_project_path(root, "../etc/passwd").is_err());
         assert!(resolve_project_path(root, "src/../../x").is_err());
-        assert!(resolve_project_path(root, "/etc/passwd").is_err());
+        assert!(resolve_project_path(root, outside).is_err());
         assert!(resolve_project_path(root, "  ").is_err());
         assert!(resolve_project_path(root, ".git/hooks/pre-commit").is_err());
         assert!(resolve_project_path(root, "sub/.GIT/config").is_err());
@@ -33931,28 +34017,82 @@ mod tests {
 
     #[test]
     fn reading_outside_the_project_is_noticed_and_search_text_is_not() {
-        let root = std::path::Path::new("/tmp/project-under-test");
+        // Each system's own way of writing a full path: the project, a folder
+        // in it, a file that is really there outside it, and one with a space.
+        #[cfg(not(windows))]
+        let (root, inside, outside, spaced) = ("/tmp/project-under-test", "/tmp/project-under-test/shop", "/etc/hosts", "\"/etc/My Documents/plan.pdf\"");
+        #[cfg(windows)]
+        let (root, inside, outside, spaced) =
+            ("C:\\project-under-test", "c:\\Project-Under-Test\\shop", "C:\\Windows\\win.ini", "\"C:\\Windows\\My Documents\\plan.pdf\"");
+        let root = std::path::Path::new(root);
         // Inside the project: fine, however it's written.
         assert!(!reads_outside_project("cat shop/cart.py", Some(root)));
         assert!(!reads_outside_project("grep -rn \"/api/users\" src", Some(root)), "a search for text that looks like a path");
-        assert!(!reads_outside_project("ls /tmp/project-under-test/shop", Some(root)));
+        assert!(!reads_outside_project(&format!("ls {inside}"), Some(root)));
         assert!(!reads_outside_project("cat shop/../README.md", Some(root)), "up and back down stays inside");
         // Outside it: asked about first.
         assert!(reads_outside_project("ls /", Some(root)));
-        assert!(reads_outside_project("cat /etc/hosts", Some(root)));
+        assert!(reads_outside_project(&format!("cat {outside}"), Some(root)));
         assert!(reads_outside_project("cat ~/.ssh/id_rsa", Some(root)));
         assert!(reads_outside_project("cat ../other/secret.txt", Some(root)));
         assert!(reads_outside_project("cat $HOME/notes.txt", Some(root)));
         assert!(reads_outside_project("cat `which python3`", Some(root)));
-        assert!(reads_outside_project("cat \"/etc/My Documents/plan.pdf\"", Some(root)), "a path with a space in it");
+        assert!(reads_outside_project(&format!("cat {spaced}"), Some(root)), "a path with a space in it");
         assert!(reads_outside_project("cat shop/cart.py", None) == false, "no absolute path, nothing to notice");
-        assert!(reads_outside_project("cat /etc/hosts", None));
+        assert!(reads_outside_project(&format!("cat {outside}"), None));
+        // Windows' own slashes and drives.
+        if cfg!(windows) {
+            assert!(reads_outside_project("type ..\\other\\secret.txt", Some(root)));
+            assert!(reads_outside_project("type ~\\.ssh\\id_rsa", Some(root)));
+            assert!(reads_outside_project("type C:\\backup\\keys.txt", Some(root)));
+            assert!(!reads_outside_project("type shop\\..\\README.md", Some(root)));
+        }
+        assert!(starts_at_a_windows_drive_or_root("C:\\Users\\ana") && starts_at_a_windows_drive_or_root("d:/x") && starts_at_a_windows_drive_or_root("\\\\server\\share"));
+        assert!(!starts_at_a_windows_drive_or_root("src\\cart.py") && !starts_at_a_windows_drive_or_root("http://example.com") && !starts_at_a_windows_drive_or_root("a:b"));
 
-        assert!(path_outside_project("/etc/hosts", Some(root)));
+        assert!(path_outside_project(outside, Some(root)));
         assert!(path_outside_project("~/Documents/plan.pdf", Some(root)));
         assert!(path_outside_project("../plan.pdf", Some(root)));
         assert!(!path_outside_project("docs/plan.pdf", Some(root)));
-        assert!(!path_outside_project("/tmp/project-under-test/docs/plan.pdf", Some(root)));
+        assert!(!path_outside_project(&format!("{inside}/docs/plan.pdf"), Some(root)));
+    }
+
+    #[test]
+    fn a_chain_of_commands_is_spelled_out_for_the_powershell_every_windows_has() {
+        // Nothing to spell out: left exactly as it was.
+        for plain in ["git status", "echo \"a && b\"", "echo 'x || y'", "dir | findstr cart", "git log 2>&1"] {
+            assert_eq!(chain_for_old_powershell(plain), plain);
+        }
+        let chain = chain_for_old_powershell("cd shop && npm test || echo failed");
+        assert_eq!(
+            chain,
+            "cd shop; $iWentWell = $?; if ($iWentWell) { npm test; $iWentWell = $? }; if (-not $iWentWell) { echo failed; $iWentWell = $? }; \
+             if (-not $iWentWell) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"
+        );
+        // A chain cut short is the shell's to complain about.
+        assert_eq!(chain_for_old_powershell("npm test &&"), "npm test &&");
+    }
+
+    // The same, run for real by the PowerShell every Windows comes with.
+    #[cfg(windows)]
+    #[test]
+    fn the_powershell_every_windows_has_runs_a_spelled_out_chain() {
+        let run = |command: &str| {
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &chain_for_old_powershell(command)])
+                .output()
+                .expect("Windows PowerShell runs");
+            (output.status.code(), String::from_utf8_lossy(&output.stdout).to_string())
+        };
+        let (code, said) = run("echo one && exit 3");
+        assert_eq!(code, Some(3), "{said}");
+        assert!(said.contains("one"), "{said}");
+        let (code, said) = run("cmd /c exit 2 && echo never");
+        assert_eq!(code, Some(2), "{said}");
+        assert!(!said.contains("never"), "{said}");
+        let (code, said) = run("cmd /c exit 2 || echo rescued");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("rescued"), "{said}");
     }
 
     #[test]
