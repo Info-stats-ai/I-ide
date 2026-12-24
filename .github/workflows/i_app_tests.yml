@@ -1,0 +1,70 @@
+# Runs the app's own tests on Linux and Windows: the same set we run on the
+# Mac before a release (the team panel, the window, the title bar and the
+# AI's instructions). Started by hand from the Actions tab. It compiles the
+# app's test programs, so the first run takes an hour or more.
+name: I app tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # No debug info: quicker to build, and it fits on a standard runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: "false"
+  CARGO_PROFILE_TEST_DEBUG: "false"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    # As in "I tester builds": webrtc-sys needs a newer clang than 22.04's own.
+    env:
+      CC: clang-18
+      CXX: clang++-18
+    steps:
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: ./script/linux
+      - name: Install clang 18
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 18
+      - name: Install Rust
+        run: rustup show
+      - name: Reuse compiled parts from earlier runs
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests-${{ runner.os }}
+      - name: The team panel, the window and the title bar
+        run: cargo test -p blueprint_panel -p workspace -p telemetry -p title_bar --lib --no-fail-fast
+      - name: The AI's instructions
+        if: ${{ !cancelled() }}
+        run: cargo test -p agent --lib templates
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup show
+      - name: Reuse compiled parts from earlier runs
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests-${{ runner.os }}
+      - name: The team panel, the window and the title bar
+        run: cargo test -p blueprint_panel -p workspace -p telemetry -p title_bar --lib --no-fail-fast
+      - name: The AI's instructions
+        if: ${{ !cancelled() }}
+        run: cargo test -p agent --lib templates

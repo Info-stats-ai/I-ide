@@ -30,6 +30,8 @@ export DISPLAY=:99
 Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp >"$out/xvfb.log" 2>&1 &
 sleep 2
 openbox >/dev/null 2>&1 &
+# What a desktop has: something that puts the windows together on the screen.
+command -v xcompmgr >/dev/null && xcompmgr >/dev/null 2>&1 &
 sleep 1
 
 # The machine has no graphics card, so I draws with the software one. On a
@@ -69,7 +71,13 @@ stop() {
   [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
   pid=""
 }
+# A picture of I's own window (of the whole screen until there is one). The
+# window is asked for itself: it has its own colour depth, and a picture of
+# the screen behind it shows it black.
 picture() {
+  if [ -n "$id" ] && import -display :99 -window "$id" png:- 2>/dev/null | convert - -background black -alpha remove -alpha off "$out/$1.png" 2>/dev/null; then
+    return 0
+  fi
   import -display :99 -window root "$out/$1.png" 2>/dev/null
 }
 # A window that drew nothing is one flat colour; text and icons make thousands.
@@ -91,6 +99,7 @@ else
   fail "I didn't open a window within 90 seconds"
 fi
 stop
+id=""
 
 # 2. A project, as a signed-in person working alone.
 project="$work/shop"

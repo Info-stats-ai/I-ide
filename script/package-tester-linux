@@ -14,12 +14,28 @@ binary="${CARGO_TARGET_DIR:-target}/release/i-ide"
 name="I-${version}-linux-${arch}"
 out="target/tester"
 stage="$out/$name"
-rm -rf "$stage" && mkdir -p "$stage/bin" "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps" "$stage/share/icons/hicolor/1024x1024/apps"
+rm -rf "$stage" && mkdir -p "$stage/bin" "$stage/lib" "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps" "$stage/share/icons/hicolor/1024x1024/apps"
 
 # The GPL asks for a copy of the license with every copy of the app.
 cp LICENSE-GPL LICENSE-APACHE "$stage/"
 cp "$binary" "$stage/bin/i-ide"
 strip --strip-debug "$stage/bin/i-ide" 2>/dev/null || true
+
+# The libraries I needs travel with it, as in Zed's own Linux bundle, so it
+# starts on a system that lacks one of them (a server or a bare install has no
+# libxkbcommon-x11, for one). Never the C library or the GLib family: what the
+# system loads later is built against its own.
+ldd "$binary" | cut -d' ' -f3 |
+  grep -v '\<\(libc.so\|libgcc_s.so\|libm.so\|libpthread.so\|libdl.so\|libasound.so\)' |
+  grep -v '\<\(libglib-2.0.so\|libgobject-2.0.so\|libgio-2.0.so\|libgmodule-2.0.so\|libpcre.so\|libpcre2-8.so\|libmount.so\|libblkid.so\|libselinux.so\|libffi.so\|libresolv.so\|libz.so\)' |
+  while read -r library; do
+    if [ -n "$library" ] && [ -f "$library" ]; then cp -L "$library" "$stage/lib/"; fi
+  done
+# I looks in ../lib beside itself first, for its own needs and for theirs.
+command -v patchelf >/dev/null || { echo "patchelf is needed to package I for Linux: sudo apt-get install patchelf"; exit 1; }
+before="$(patchelf --print-rpath "$stage/bin/i-ide")"
+patchelf --force-rpath --set-rpath "\$ORIGIN/../lib${before:+:$before}" "$stage/bin/i-ide"
+echo "Libraries that travel with I: $(ls "$stage/lib" | tr '\n' ' ')"
 cp crates/zed/resources/app-icon.png "$stage/share/icons/hicolor/512x512/apps/i-ide.png"
 cp crates/zed/resources/app-icon@2x.png "$stage/share/icons/hicolor/1024x1024/apps/i-ide.png"
 
@@ -48,8 +64,15 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 prefix="${XDG_DATA_HOME:-$HOME/.local/share}"
 apps="$prefix/i-ide"
-mkdir -p "$apps" "$HOME/.local/bin" "$prefix/applications" "$prefix/icons/hicolor/512x512/apps" "$prefix/icons/hicolor/1024x1024/apps"
-cp "$here/bin/i-ide" "$apps/i-ide"
+mkdir -p "$apps/bin" "$HOME/.local/bin" "$prefix/applications" "$prefix/icons/hicolor/512x512/apps" "$prefix/icons/hicolor/1024x1024/apps"
+# The app is in bin, with its libraries beside it in lib. Its old place stays
+# as a link, for the menu entries and links that point there.
+cp "$here/bin/i-ide" "$apps/bin/i-ide.new"
+mv -f "$apps/bin/i-ide.new" "$apps/bin/i-ide"
+rm -rf "$apps/lib"
+cp -R "$here/lib" "$apps/lib"
+rm -f "$apps/i-ide"
+ln -s bin/i-ide "$apps/i-ide"
 cp "$here/LICENSE-GPL" "$here/LICENSE-APACHE" "$apps/"
 ln -sf "$apps/i-ide" "$HOME/.local/bin/i-ide"
 cp "$here/share/icons/hicolor/512x512/apps/i-ide.png" "$prefix/icons/hicolor/512x512/apps/i-ide.png"
@@ -57,7 +80,13 @@ cp "$here/share/icons/hicolor/1024x1024/apps/i-ide.png" "$prefix/icons/hicolor/1
 sed "s|^Exec=i-ide|Exec=$apps/i-ide|; s|^TryExec=i-ide|TryExec=$apps/i-ide|" "$here/share/applications/i-ide.desktop" > "$prefix/applications/i-ide.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$prefix/applications" || true
 command -v xdg-mime >/dev/null && xdg-mime default i-ide.desktop x-scheme-handler/i-ide || true
-echo "I is installed. Open it from your apps menu, or run: i-ide"
+if lacking="$(ldd "$apps/bin/i-ide" 2>/dev/null | grep "not found")"; then
+  echo "I is installed, but this system lacks something it needs to start:"
+  echo "$lacking" | sed 's/^[[:space:]]*/  /; s/ =>.*//'
+  echo "Add it with your system's package manager, then open I."
+else
+  echo "I is installed. Open it from your apps menu, or run: i-ide"
+fi
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "(Add ~/.local/bin to your PATH to run i-ide from a terminal.)";; esac
 INSTALL
 chmod +x "$stage/install.sh" "$stage/bin/i-ide"

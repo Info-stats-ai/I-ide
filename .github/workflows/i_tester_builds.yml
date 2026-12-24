@@ -86,7 +86,9 @@ jobs:
       - name: Build
         run: cargo build --release -p i-ide
       - name: Package
-        run: ./script/package-tester-linux
+        run: |
+          sudo apt-get install -y -qq patchelf
+          ./script/package-tester-linux
       - name: Keep the package in the draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -157,3 +159,13 @@ jobs:
           $command = (Get-ItemProperty "HKCU:\Software\Classes\i-ide\shell\open\command").'(default)'
           if ($command -notlike '*I.exe*') { throw "i-ide:// links don't open I" }
           Write-Host "Installed, and invite links open it: $command"
+
+  # Both packages are kept: each is now installed on a fresh machine, opened
+  # and used (see "I app check"), with pictures of the screen to look at.
+  check:
+    name: Open and use
+    needs: [linux, windows]
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/i_app_check.yml
+    with:
+      tag: ${{ github.ref_type == 'tag' && github.ref_name || format('tester-run-{0}', github.run_number) }}

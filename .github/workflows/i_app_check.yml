@@ -4,7 +4,8 @@
 # the screen and the app's logs. About ten minutes, and no build.
 #
 # Started by hand from the Actions tab, with the version tag whose packages
-# to check (they are in that tag's draft release).
+# to check (they are in that tag's draft release), and by "I tester builds"
+# for each build it makes.
 name: I app check
 
 on:
@@ -12,6 +13,11 @@ on:
     inputs:
       tag:
         description: "The version tag whose packages to check, e.g. v1.26.0-20261222e"
+        required: true
+  workflow_call:
+    inputs:
+      tag:
+        type: string
         required: true
 
 # The packages are in a draft release, which only this lets a job read.
@@ -53,6 +59,7 @@ jobs:
         run: |
           mkdir -p app-check
           missing=$(ldd "$HOME/.local/share/i-ide/i-ide" | grep "not found" | awk '{print $1}' | tr '\n' ' ' || true)
+          echo "MISSING=$missing" >> "$GITHUB_ENV"
           {
             echo "### Before a desktop's libraries were added"
             if [ -n "$missing" ]; then echo "- note: on a machine without a desktop, I can't start. Missing: $missing"; else echo "- ok: nothing is missing"; fi
@@ -60,7 +67,9 @@ jobs:
       - name: What a desktop has, and what the check itself needs
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers xvfb openbox xdotool imagemagick
+          sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers xvfb openbox xcompmgr xdotool imagemagick
+          # Only when the package didn't bring it (builds from before 24 December 2026).
+          if [ -n "$MISSING" ]; then sudo apt-get install -y -qq libxkbcommon-x11-0; fi
       - name: Open I and use it
         run: OUT="$PWD/app-check" ./script/app-check-linux
       - name: Keep the pictures and logs
