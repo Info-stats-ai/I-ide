@@ -1,0 +1,135 @@
+# People working together in I on GitHub's Linux and Windows machines: a test
+# copy of the server on the machine itself, then Alice, Bob and Carol in real
+# copies of the app, going through what we check by hand on the Mac (see
+# script/session-check.py). Takes a package that "I tester builds" has already
+# made. Started by hand from the Actions tab, with a version tag.
+name: I session check
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The version tag whose packages to check, e.g. v1.26.0-20261224"
+        required: true
+      large:
+        description: "Also on a large project (the Linux kernel on Linux, Rust's own code on Windows)"
+        type: boolean
+        default: true
+
+# The packages are in a draft release, which only this lets a job read.
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag }}
+  GH_TOKEN: ${{ github.token }}
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "false"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: script
+      # The server's code is private. It is read with a key that can do only
+      # that, and nothing of it is kept after the run: no cache, no artifact.
+      - name: Fetch the server's code
+        uses: actions/checkout@v4
+        with:
+          repository: Info-stats-ai/Blue_print_server
+          ssh-key: ${{ secrets.SERVER_DEPLOY_KEY }}
+          path: server
+          persist-credentials: false
+      - name: Build the test server
+        working-directory: server
+        run: cargo build 2>&1 | grep -v "^\s*Compiling\|^\s*Downloaded\|^\s*Downloading" | tail -5
+      - name: Fetch the package
+        run: |
+          mkdir -p /tmp/site/download
+          url=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .assets[] | select(.name | endswith(\"linux-x86_64.tar.gz\")) | .url" | head -1)
+          [ -n "$url" ] || { echo "no Linux package is kept for $TAG"; exit 1; }
+          gh api -H "Accept: application/octet-stream" "$url" > /tmp/site/download/linux
+      - name: Install I the way a person does
+        run: |
+          (cd /tmp/site && python3 -m http.server 8765 >/dev/null 2>&1 &)
+          sleep 2
+          curl -fsSL https://i-ide.dev/install.sh | I_SITE=http://127.0.0.1:8765 I_NO_OPEN=1 sh
+          test -x "$HOME/.local/share/i-ide/i-ide"
+      - name: What a desktop has, and what the check itself needs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers xvfb openbox xcompmgr xdotool imagemagick
+          # Only when the package didn't bring it (builds from before 24 December 2026).
+          if ldd "$HOME/.local/share/i-ide/i-ide" | grep -q "not found"; then sudo apt-get install -y -qq libxkbcommon-x11-0; fi
+      - name: People working together
+        env:
+          I_SERVER: ${{ github.workspace }}/server/target/debug/blueprint-server
+          LARGE_REPO: ${{ inputs.large && 'https://github.com/torvalds/linux' || '' }}
+        run: OUT="$PWD/session-check" python3 script/session-check.py
+      - name: Keep the pictures and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-check-linux
+          path: session-check
+          retention-days: 14
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: script
+      - name: Fetch the server's code
+        uses: actions/checkout@v4
+        with:
+          repository: Info-stats-ai/Blue_print_server
+          ssh-key: ${{ secrets.SERVER_DEPLOY_KEY }}
+          path: server
+          persist-credentials: false
+      - name: Build the test server
+        working-directory: server
+        shell: pwsh
+        run: |
+          cargo build 2>&1 | Where-Object { $_ -notmatch '^\s*(Compiling|Downloaded|Downloading)' } | Select-Object -Last 8
+          if (-not (Test-Path target\debug\blueprint-server.exe)) { throw "the server didn't build on Windows" }
+      - name: Fetch the setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force site\download | Out-Null
+          $url = gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == `"$env:TAG`") | .assets[] | select(.name | endswith(`"windows-x64-setup.exe`")) | .url" | Select-Object -First 1
+          if (-not $url) { throw "no Windows setup is kept for $env:TAG" }
+          # Through cmd: PowerShell's own ">" would rewrite the file's bytes as text.
+          cmd /c "gh api -H ""Accept: application/octet-stream"" $url > site\download\windows"
+          if ((Get-Item site\download\windows).Length -lt 1000000) { throw "the setup didn't download" }
+      - name: Install I the way a person does
+        shell: pwsh
+        run: |
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--directory", "site" -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          $env:I_SITE = "http://127.0.0.1:8765"; $env:I_NO_OPEN = "1"
+          Invoke-RestMethod https://i-ide.dev/install.ps1 | Invoke-Expression
+          Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\I\I.exe")) { throw "I.exe wasn't installed" }
+      - name: People working together
+        shell: pwsh
+        env:
+          I_SERVER: ${{ github.workspace }}\server\target\debug\blueprint-server.exe
+          LARGE_REPO: ${{ inputs.large && 'https://github.com/rust-lang/rust' || '' }}
+        run: |
+          $env:OUT = "$PWD\session-check"
+          python script/session-check.py
+      - name: Keep the pictures and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-check-windows
+          path: session-check
+          retention-days: 14
