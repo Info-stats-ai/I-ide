@@ -1,0 +1,101 @@
+# Opens I on GitHub's Linux and Windows machines and uses it: installs a
+# package that "I tester builds" has already made, starts the app, opens a
+# project, types, saves, runs a command in the terminal, and keeps pictures of
+# the screen and the app's logs. About ten minutes, and no build.
+#
+# Started by hand from the Actions tab, with the version tag whose packages
+# to check (they are in that tag's draft release).
+name: I app check
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The version tag whose packages to check, e.g. v1.26.0-20261222e"
+        required: true
+
+# The packages are in a draft release, which only this lets a job read.
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: script
+      - name: Fetch the package
+        run: |
+          mkdir -p /tmp/site/download
+          url=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .assets[] | select(.name | endswith(\"linux-x86_64.tar.gz\")) | .url" | head -1)
+          [ -n "$url" ] || { echo "no Linux package is kept for $TAG"; exit 1; }
+          gh api -H "Accept: application/octet-stream" "$url" > /tmp/site/download/linux
+          ls -la /tmp/site/download
+      - name: What the check itself needs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb openbox xdotool imagemagick mesa-vulkan-drivers libvulkan1
+      # The one-line install from i-ide.dev, against the package fetched above
+      # (served from this machine in place of the website).
+      - name: Install I the way a person does
+        run: |
+          (cd /tmp/site && python3 -m http.server 8765 >/dev/null 2>&1 &)
+          sleep 2
+          curl -fsSL https://i-ide.dev/install.sh | I_SITE=http://127.0.0.1:8765 I_NO_OPEN=1 sh
+          test -x "$HOME/.local/share/i-ide/i-ide"
+      - name: Open I and use it
+        run: OUT="$PWD/app-check" ./script/app-check-linux
+      - name: Keep the pictures and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-check-linux
+          path: app-check
+          retention-days: 14
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: script
+      - name: Fetch the setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force site\download | Out-Null
+          $url = gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == `"$env:TAG`") | .assets[] | select(.name | endswith(`"windows-x64-setup.exe`")) | .url" | Select-Object -First 1
+          if (-not $url) { throw "no Windows setup is kept for $env:TAG" }
+          # Through cmd: PowerShell's own ">" would rewrite the file's bytes as text.
+          cmd /c "gh api -H ""Accept: application/octet-stream"" $url > site\download\windows"
+          if ((Get-Item site\download\windows).Length -lt 1000000) { throw "the setup didn't download" }
+          Get-Item site\download\windows | Select-Object Name, Length
+      # The one-line install from i-ide.dev, against the setup fetched above
+      # (served from this machine in place of the website).
+      - name: Install I the way a person does
+        shell: pwsh
+        run: |
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--directory", "site" -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          $env:I_SITE = "http://127.0.0.1:8765"; $env:I_NO_OPEN = "1"
+          Invoke-RestMethod https://i-ide.dev/install.ps1 | Invoke-Expression
+          Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\I\I.exe")) { throw "I.exe wasn't installed" }
+      - name: Open I and use it
+        shell: powershell
+        run: ./script/app-check-windows.ps1 -Out "$PWD\app-check"
+      - name: Keep the pictures and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-check-windows
+          path: app-check
+          retention-days: 14

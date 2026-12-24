@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Opens the installed I on a Linux machine that has no screen and uses it the
+# way a person would: the first screen before sign-in, then a project, a typed
+# line, a save and a command in the terminal. Leaves pictures of the window
+# and the app's logs in $OUT, and one line per check in $OUT/result.md.
+#
+# Used by the "I app check" workflow. Needs xvfb, openbox, xdotool,
+# imagemagick and a software Vulkan driver (mesa-vulkan-drivers).
+set -uo pipefail
+
+app="${I_APP:-$HOME/.local/share/i-ide/i-ide}"
+out="${OUT:-$PWD/app-check}"
+work="$(mktemp -d)"
+mkdir -p "$out"
+: >"$out/result.md"
+failed=0
+say() { printf '%s\n' "$*" | tee -a "$out/result.md"; }
+pass() { say "- ok: $*"; }
+fail() { say "- FAILED: $*"; failed=1; }
+
+say "### I on Linux ($(. /etc/os-release && echo "$PRETTY_NAME"))"
+
+if missing=$(ldd "$app" | grep "not found"); then
+  fail "libraries I needs are missing on this machine: $(echo "$missing" | awk '{print $1}' | tr '\n' ' ')"
+else
+  pass "every library I needs is on the machine"
+fi
+
+export DISPLAY=:99
+Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp >"$out/xvfb.log" 2>&1 &
+sleep 2
+openbox >/dev/null 2>&1 &
+sleep 1
+
+# The machine has no graphics card, so I draws with the software one. On a
+# person's computer it asks first; here nobody can answer.
+export ZED_ALLOW_EMULATED_GPU=1
+# Nothing in this check may reach the real server or be counted as use.
+export BLUEPRINT_HTTP_URL=http://127.0.0.1:9 BLUEPRINT_SERVER_URL=ws://127.0.0.1:9/ws I_IDE_API_URL=http://127.0.0.1:9/api
+
+pid=""
+id=""
+# The app's window, once it is a real one and not a splash of a few pixels.
+big_window() {
+  local found
+  for found in $(xdotool search --onlyvisible --name '' 2>/dev/null); do
+    local WIDTH=0 HEIGHT=0
+    eval "$(xdotool getwindowgeometry --shell "$found" 2>/dev/null)" || continue
+    if [ "$WIDTH" -ge 600 ] && [ "$HEIGHT" -ge 400 ]; then echo "$found"; return 0; fi
+  done
+  return 1
+}
+# start <name> <arguments>: I with a data folder of its own, until its window is up.
+start() {
+  local name=$1
+  shift
+  "$app" --user-data-dir "$work/$name-data" "$@" >"$out/$name-output.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 90); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    if id=$(big_window); then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+stop() {
+  [ -n "$pid" ] && kill "$pid" 2>/dev/null
+  sleep 2
+  [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+  pid=""
+}
+picture() {
+  import -display :99 -window root "$out/$1.png" 2>/dev/null
+}
+# A window that drew nothing is one flat colour; text and icons make thousands.
+drawn() {
+  local colours
+  colours=$(identify -format '%k' "$out/$1.png" 2>/dev/null || echo 0)
+  [ "$colours" -gt 300 ]
+}
+
+# 1. Before sign-in.
+if start signed-out; then
+  pass "I starts and opens its window"
+  sleep 10
+  picture 1-before-sign-in
+  if drawn 1-before-sign-in; then pass "the first screen is drawn"; else fail "the first screen is blank"; fi
+  if kill -0 "$pid" 2>/dev/null; then pass "I is still running after 10 seconds"; else fail "I closed by itself"; fi
+else
+  picture 1-before-sign-in
+  fail "I didn't open a window within 90 seconds"
+fi
+stop
+
+# 2. A project, as a signed-in person working alone.
+project="$work/shop"
+mkdir -p "$project" "$work/project-data/config"
+printf 'def total(prices):\n    return sum(prices)\n' >"$project/cart.py"
+printf '# Notes\n\n' >"$project/notes.md"
+(cd "$project" && git init -q && git add -A && git -c user.name=check -c user.email=check@example.test commit -qm Start) >/dev/null 2>&1
+cat >"$work/project-data/config/settings.json" <<'JSON'
+{ "collab_mode": "single", "session": { "trust_all_worktrees": true } }
+JSON
+export BLUEPRINT_DEV_TOKEN=app-check BLUEPRINT_DEV_USER_ID=app-check ZED_STATELESS=1
+line="typed by the app check on Linux"
+if start project "$project" "$project/notes.md"; then
+  pass "a project opens"
+  sleep 12
+  picture 2-project
+  if drawn 2-project; then pass "the project window is drawn"; else fail "the project window is blank"; fi
+  xdotool windowactivate --sync "$id" 2>/dev/null
+  xdotool key ctrl+End
+  xdotool type --delay 40 "$line"
+  xdotool key ctrl+s
+  sleep 3
+  if ! grep -q "$line" "$project/notes.md"; then
+    # The keys went somewhere else: click into the editor and type once more.
+    eval "$(xdotool getwindowgeometry --shell "$id")"
+    xdotool mousemove $((X + WIDTH * 45 / 100)) $((Y + HEIGHT * 40 / 100)) click 1
+    xdotool key ctrl+End
+    xdotool type --delay 40 "$line"
+    xdotool key ctrl+s
+    sleep 3
+  fi
+  picture 3-typed-and-saved
+  if grep -q "$line" "$project/notes.md"; then pass "a typed line is saved to the file"; else fail "the typed line didn't reach the file"; fi
+
+  xdotool key ctrl+grave
+  sleep 5
+  xdotool type --delay 40 "echo ok > from-terminal.txt"
+  xdotool key Return
+  sleep 4
+  picture 4-terminal
+  if [ -f "$project/from-terminal.txt" ]; then pass "the terminal runs a command in the project"; else fail "the terminal didn't run the command"; fi
+  if kill -0 "$pid" 2>/dev/null; then pass "I is still running at the end"; else fail "I closed by itself while it was used"; fi
+else
+  picture 2-project
+  fail "the project didn't open within 90 seconds"
+fi
+stop
+
+# 3. What the app wrote down.
+for data in "$work"/*-data; do
+  [ -d "$data/logs" ] && cp -r "$data/logs" "$out/$(basename "$data")-logs"
+done
+logs=$(find "$out" -name '*.log' -type f)
+if grep -hq "starting zed version" $logs 2>/dev/null; then
+  pass "the log names the version: $(grep -ho 'starting zed version [^=]*' $logs | head -1 | sed 's/starting zed version //')"
+else
+  fail "the log has no version line"
+fi
+if grep -hn "panicked at" $logs 2>/dev/null | head -3 | grep -q .; then
+  fail "the app crashed inside: $(grep -h 'panicked at' $logs | head -1 | cut -c1-160)"
+else
+  pass "no crash in the logs"
+fi
+
+[ -n "${GITHUB_STEP_SUMMARY:-}" ] && cat "$out/result.md" >>"$GITHUB_STEP_SUMMARY"
+exit "$failed"
