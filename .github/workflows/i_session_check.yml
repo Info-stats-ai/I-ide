@@ -36,6 +36,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: script
+          # Beside the server's code, not around it: cargo would take the
+          # app's own Cargo.toml for the server's workspace.
+          path: app
       # The server's code is private. It is read with a key that can do only
       # that, and nothing of it is kept after the run: no cache, no artifact.
       - name: Fetch the server's code
@@ -47,7 +50,10 @@ jobs:
           persist-credentials: false
       - name: Build the test server
         working-directory: server
-        run: cargo build 2>&1 | grep -v "^\s*Compiling\|^\s*Downloaded\|^\s*Downloading" | tail -5
+        run: |
+          set -o pipefail
+          cargo build 2>&1 | grep -v "^\s*Compiling\|^\s*Downloaded\|^\s*Downloading" | tail -8
+          test -x target/debug/blueprint-server
       - name: Fetch the package
         run: |
           mkdir -p /tmp/site/download
@@ -70,7 +76,7 @@ jobs:
         env:
           I_SERVER: ${{ github.workspace }}/server/target/debug/blueprint-server
           LARGE_REPO: ${{ inputs.large && 'https://github.com/torvalds/linux' || '' }}
-        run: OUT="$PWD/session-check" python3 script/session-check.py
+        run: OUT="$PWD/session-check" python3 app/script/session-check.py
       - name: Keep the pictures and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -87,6 +93,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: script
+          # Beside the server's code, not around it: cargo would take the
+          # app's own Cargo.toml for the server's workspace.
+          path: app
       - name: Fetch the server's code
         uses: actions/checkout@v4
         with:
@@ -125,7 +134,7 @@ jobs:
           LARGE_REPO: ${{ inputs.large && 'https://github.com/rust-lang/rust' || '' }}
         run: |
           $env:OUT = "$PWD\session-check"
-          python script/session-check.py
+          python app/script/session-check.py
       - name: Keep the pictures and logs
         if: always()
         uses: actions/upload-artifact@v4
