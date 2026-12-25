@@ -100,43 +100,43 @@ impl UpdateButton {
     }
 
     pub fn checking() -> Self {
-        Self::new(IconName::LoadCircle, "Checking for I Updates…")
+        Self::new(IconName::LoadCircle, "Checking for updates…")
             .icon_animate(true)
             .disabled(true)
     }
 
     pub fn downloading(progress: Option<f32>) -> Self {
-        Self::new(IconName::Download, "Downloading I Update…")
+        Self::new(IconName::Download, "Downloading the update…")
             .progress(progress)
             .disabled(true)
     }
 
     pub fn installing(version: impl Into<SharedString>) -> Self {
-        Self::new(IconName::LoadCircle, "Installing I Update…")
+        Self::new(IconName::LoadCircle, "Installing the update…")
             .icon_animate(true)
             .tooltip(version)
             .disabled(true)
     }
 
     pub fn up_to_date() -> Self {
-        Self::new(IconName::Check, "Up to Date").disabled(true)
+        Self::new(IconName::Check, "Up to date").disabled(true)
     }
 
     pub fn updated(version: impl Into<SharedString>) -> Self {
-        Self::new(IconName::Download, "Restart to Update")
+        Self::new(IconName::Download, "Restart to update")
             .tooltip(version)
             .with_dismiss()
     }
 
     pub fn errored(error: impl Into<SharedString>) -> Self {
-        Self::new(IconName::Warning, "Failed to Update")
+        Self::new(IconName::Warning, "Couldn't update")
             .icon_color(Color::Warning)
             .tooltip(error)
             .with_dismiss()
     }
 
     pub fn version_tooltip_message(version: impl std::fmt::Display) -> String {
-        format!("Update to Version: {version}")
+        format!("Version {version}")
     }
 
     pub fn downloading_tooltip_message(
@@ -258,7 +258,7 @@ impl Component for UpdateButton {
                             "Installing",
                             UpdateButton::installing(version).into_any_element(),
                         ),
-                        single_example("Up to Date", UpdateButton::up_to_date().into_any_element()),
+                        single_example("Up to date", UpdateButton::up_to_date().into_any_element()),
                     ],
                 ),
                 example_group_with_title(
@@ -317,7 +317,7 @@ mod tests {
                         cx.new(|_| TestTooltip { rendered }).into()
                     }),
                 )
-                .child(UpdateButton::updated("Update to Version: 1.0.0"))
+                .child(UpdateButton::updated("Version 1.0.0"))
         }
     }
 

@@ -48,55 +48,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const NIGHTLY_POLL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const REMOTE_SERVER_CACHE_LIMIT: usize = 5;
 
-#[cfg(target_os = "linux")]
-fn linux_rsync_install_hint() -> &'static str {
-    let os_release = match std::fs::read_to_string("/etc/os-release") {
-        Ok(os_release) => os_release,
-        Err(_) => return "Please install rsync using your package manager",
-    };
-
-    let mut distribution_ids = Vec::new();
-    for line in os_release.lines() {
-        let trimmed = line.trim();
-        if let Some(value) = trimmed.strip_prefix("ID=") {
-            distribution_ids.push(value.trim_matches('"').to_ascii_lowercase());
-        } else if let Some(value) = trimmed.strip_prefix("ID_LIKE=") {
-            for id in value.trim_matches('"').split_whitespace() {
-                distribution_ids.push(id.to_ascii_lowercase());
-            }
-        }
-    }
-
-    let package_manager_hint = if distribution_ids
-        .iter()
-        .any(|distribution_id| distribution_id == "arch")
-    {
-        Some("Install it with: sudo pacman -S rsync")
-    } else if distribution_ids
-        .iter()
-        .any(|distribution_id| distribution_id == "debian" || distribution_id == "ubuntu")
-    {
-        Some("Install it with: sudo apt install rsync")
-    } else if distribution_ids.iter().any(|distribution_id| {
-        distribution_id == "fedora"
-            || distribution_id == "rhel"
-            || distribution_id == "centos"
-            || distribution_id == "rocky"
-            || distribution_id == "almalinux"
-    }) {
-        Some("Install it with: sudo dnf install rsync")
-    } else if distribution_ids
-        .iter()
-        .any(|distribution_id| distribution_id == "nixos")
-    {
-        Some("Install pkgs.rsync from nixpkgs")
-    } else {
-        None
-    };
-
-    package_manager_hint.unwrap_or("Please install rsync using your package manager")
-}
-
 actions!(
     auto_update,
     [
@@ -398,7 +349,7 @@ impl InstallerDir {
     async fn new() -> Result<Self> {
         let installer_dir = std::env::current_exe()?
             .parent()
-            .context("No parent dir for Zed.exe")?
+            .context("No parent dir for I.exe")?
             .join("updates");
         if smol::fs::metadata(&installer_dir).await.is_ok() {
             smol::fs::remove_dir_all(&installer_dir).await?;
@@ -685,16 +636,6 @@ impl AutoUpdater {
     ) -> Result<ReleaseAsset> {
         let client = this.read_with(cx, |this, _| this.client.clone());
 
-        let (system_id, metrics_id, is_staff) = if client.telemetry().metrics_enabled() {
-            (
-                client.telemetry().system_id(),
-                client.telemetry().metrics_id(),
-                client.telemetry().is_staff(),
-            )
-        } else {
-            (None, None, None)
-        };
-
         let version = if let Some(mut version) = version {
             version.pre = semver::Prerelease::EMPTY;
             version.build = semver::BuildMetadata::EMPTY;
@@ -704,18 +645,11 @@ impl AutoUpdater {
         };
         let http_client = client.http_client();
 
+        // I's own site answers this (i-ide.dev/api, or `I_IDE_API_URL` for a
+        // test). The question says which system is asking and nothing about
+        // the person.
         let path = format!("/releases/{}/{}/asset", release_channel.dev_name(), version,);
-        let url = http_client.build_zed_cloud_url_with_query(
-            &path,
-            AssetQuery {
-                os,
-                arch,
-                asset,
-                metrics_id: metrics_id.as_deref(),
-                system_id: system_id.as_deref(),
-                is_staff,
-            },
-        )?;
+        let url = http_client.build_zed_api_url(&path, &[("os", os), ("arch", arch), ("asset", asset)])?;
 
         let mut response = http_client
             .get(url.as_str(), Default::default(), true)
@@ -902,15 +836,7 @@ impl AutoUpdater {
     }
 
     fn check_dependencies() -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if which::which("rsync").is_err() {
-            let install_hint = linux_rsync_install_hint();
-            return Err(MissingDependencyError(format!(
-                "rsync is required for auto-updates but is not installed. {install_hint}"
-            ))
-            .into());
-        }
-
+        // On Linux the package's own installer does the work: nothing to have.
         #[cfg(target_os = "macos")]
         anyhow::ensure!(
             which::which("rsync").is_ok(),
@@ -922,9 +848,9 @@ impl AutoUpdater {
 
     async fn target_path(installer_dir: &InstallerDir) -> Result<PathBuf> {
         let filename = match OS {
-            "macos" => anyhow::Ok("Zed.dmg"),
-            "linux" => Ok("zed.tar.gz"),
-            "windows" => Ok("Zed.exe"),
+            "macos" => anyhow::Ok("I.dmg"),
+            "linux" => Ok("i-ide.tar.gz"),
+            "windows" => Ok("I-setup.exe"),
             unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
         }?;
 
@@ -950,7 +876,8 @@ impl AutoUpdater {
                 .await
             }
             "linux" => {
-                install_release_linux(&installer_dir, &target_path, channel, running_app_path).await
+                let _ = channel;
+                install_release_linux(&installer_dir, &target_path, running_app_path).await
             }
             "windows" => install_release_windows(&target_path).await,
             unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
@@ -1126,15 +1053,50 @@ async fn download_release(
     Ok(())
 }
 
+/// Where I's own installer (`install.sh` in the Linux package) puts the app.
+fn linux_installed_binary() -> Result<PathBuf> {
+    let data_home = match env::var("XDG_DATA_HOME") {
+        Ok(data_home) if !data_home.is_empty() => PathBuf::from(data_home),
+        _ => PathBuf::from(env::var("HOME").context("no HOME env var set")?).join(".local/share"),
+    };
+    Ok(data_home.join("i-ide").join("bin").join("i-ide"))
+}
+
+/// The folder inside an unpacked Linux package that holds `install.sh`.
+fn linux_package_folder(extracted: &Path) -> Result<PathBuf> {
+    if extracted.join("install.sh").is_file() {
+        return Ok(extracted.to_path_buf());
+    }
+    std::fs::read_dir(extracted)?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|folder| folder.join("install.sh").is_file())
+        .with_context(|| format!("the update has no installer in it ({})", extracted.display()))
+}
+
+/// Unpacks I's Linux package and runs the installer that comes in it, the
+/// same one a person runs by hand. It replaces the program by renaming, so
+/// the I that is running goes on until it restarts.
 async fn install_release_linux(
     temp_dir: &InstallerDir,
     downloaded_tar_gz: &Path,
-    channel: &str,
     running_app_path: PathBuf,
 ) -> Result<Option<PathBuf>> {
-    let home_dir = PathBuf::from(env::var("HOME").context("no HOME env var set")?);
+    let installed = linux_installed_binary()?;
+    // Only an I that its installer put in place updates itself: one run
+    // straight from an unpacked folder would otherwise install a second copy.
+    let running = std::env::current_exe().unwrap_or(running_app_path);
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    anyhow::ensure!(
+        same(&running, &installed),
+        "I is running from {}, not from where its installer puts it, so it can't update itself. Get the new version from i-ide.dev/download.",
+        running.display()
+    );
 
-    let extracted = temp_dir.path().join("zed");
+    let extracted = temp_dir.path().join("i-ide");
     fs::create_dir_all(&extracted)
         .await
         .context("failed to create directory into which to extract update")?;
@@ -1157,41 +1119,18 @@ async fn install_release_linux(
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let suffix = if channel != "stable" {
-        format!("-{}", channel)
-    } else {
-        String::default()
-    };
-    let app_folder_name = format!("zed{}.app", suffix);
-
-    let from = extracted.join(&app_folder_name);
-    let mut to = home_dir.join(".local");
-
-    let expected_suffix = format!("{}/libexec/zed-editor", app_folder_name);
-
-    if let Some(prefix) = running_app_path
-        .to_str()
-        .and_then(|str| str.strip_suffix(&expected_suffix))
-    {
-        to = PathBuf::from(prefix);
-    }
-
-    let mut cmd = new_command("rsync");
-    cmd.args(["-av", "--delete"]).arg(&from).arg(&to);
-    let output = cmd
-        .output()
-        .await
-        .with_context(|| "failed to rsync: {cmd}")?;
-
+    let package = linux_package_folder(&extracted)?;
+    let mut cmd = new_command("bash");
+    cmd.arg(package.join("install.sh"));
+    let output = cmd.output().await.context("failed to run the update's installer")?;
     anyhow::ensure!(
         output.status.success(),
-        "failed to copy I update from {:?} to {:?}: {:?}",
-        from,
-        to,
+        "the update's installer failed: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
+    log::info!("Auto Update: installed by the package's installer");
 
-    Ok(Some(to.join(expected_suffix)))
+    Ok(Some(installed))
 }
 
 async fn install_release_macos(
@@ -1200,12 +1139,10 @@ async fn install_release_macos(
     running_app_path: PathBuf,
     background_executor: &BackgroundExecutor,
 ) -> Result<Option<PathBuf>> {
-    let running_app_filename = running_app_path
-        .file_name()
-        .with_context(|| format!("invalid running app path {running_app_path:?}"))?;
-
-    let mount_path = temp_dir.path().join("Zed");
-    let mut mounted_app_path: OsString = mount_path.join(running_app_filename).into();
+    // The disk image is a volume named "I" with I.app in it, whatever the
+    // installed app's own folder is called.
+    let mount_path = temp_dir.path().join("I");
+    let mut mounted_app_path: OsString = mount_path.join("I.app").into();
 
     mounted_app_path.push("/");
     let mut cmd = new_command("hdiutil");
@@ -1296,40 +1233,96 @@ async fn cleanup_stale_installer_dirs() {
     }
 }
 
+/// What an earlier update left behind beside the program: the files the
+/// running I stepped aside from (`*.old`), and the installer it ran.
 async fn cleanup_windows() -> Result<()> {
     let parent = std::env::current_exe()?
         .parent()
-        .context("No parent dir for Zed.exe")?
+        .context("No parent dir for I.exe")?
         .to_owned();
 
-    // keep in sync with crates/auto_update_helper/src/updater.rs
-    _ = smol::fs::remove_dir(parent.join("updates")).await;
+    if let Ok(entries) = std::fs::read_dir(&parent) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".old") {
+                // One that is still in use (another window's I) stays for
+                // the next start.
+                _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    _ = smol::fs::remove_dir_all(parent.join("updates")).await;
     _ = smol::fs::remove_dir(parent.join("install")).await;
     _ = smol::fs::remove_dir(parent.join("old")).await;
 
     Ok(())
 }
 
+/// The files of an installed I that Windows holds open while I runs.
+const WINDOWS_FILES_IN_USE: &[&str] = &["conpty.dll", "OpenConsole.exe"];
+
+/// Runs I's installer over the I that is running. Windows won't let a
+/// running program be written over, but it lets it be renamed: the program
+/// and what it has loaded step aside (`I.exe.<pid>.old`), the installer puts
+/// the new files in their place, and I goes on from the old ones until it
+/// restarts. If the installer fails, the old files get their names back.
 async fn install_release_windows(downloaded_installer: &Path) -> Result<Option<PathBuf>> {
-    let mut cmd = new_command(downloaded_installer);
-    cmd.arg("/verysilent")
-        .arg("/update=true")
-        .arg("/MERGETASKS=!desktopicon");
-    let output = cmd.output().await?;
+    let program = std::env::current_exe()?;
+    let folder = program.parent().context("No parent dir for I.exe")?.to_owned();
+    let program_name = program.file_name().context("I.exe has no name")?.to_string_lossy().to_string();
+    // The installer leaves its uninstaller beside the program: without it,
+    // this I was not put here by the installer (an unpacked copy, a build).
     anyhow::ensure!(
-        output.status.success(),
-        "failed to start installer: {:?}",
-        String::from_utf8_lossy(&output.stderr)
+        folder.join("unins000.exe").exists(),
+        "I wasn't installed with its installer here, so it can't update itself. Get the new version from i-ide.dev/download."
     );
-    // We return the path to the update helper program, because it will
-    // perform the final steps of the update process, copying the new binary,
-    // deleting the old one, and launching the new binary.
-    let helper_path = std::env::current_exe()?
-        .parent()
-        .context("No parent dir for Zed.exe")?
-        .join("tools")
-        .join("auto_update_helper.exe");
-    Ok(Some(helper_path))
+
+    let mut stepped_aside: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let put_back = |stepped_aside: &[(PathBuf, PathBuf)]| {
+        for (from, to) in stepped_aside {
+            if !from.exists() {
+                _ = std::fs::rename(to, from);
+            }
+        }
+    };
+    for name in std::iter::once(program_name.as_str()).chain(WINDOWS_FILES_IN_USE.iter().copied()) {
+        let from = folder.join(name);
+        if !from.exists() {
+            continue;
+        }
+        let to = folder.join(format!("{name}.{}.old", std::process::id()));
+        _ = std::fs::remove_file(&to);
+        if let Err(error) = std::fs::rename(&from, &to) {
+            put_back(&stepped_aside);
+            anyhow::bail!("couldn't make room for the update ({name}): {error}");
+        }
+        stepped_aside.push((from, to));
+    }
+
+    let mut cmd = new_command(downloaded_installer);
+    cmd.arg("/VERYSILENT")
+        .arg("/SUPPRESSMSGBOXES")
+        .arg("/NORESTART")
+        .arg("/NOCLOSEAPPLICATIONS")
+        .arg("/NORESTARTAPPLICATIONS")
+        .arg("/MERGETASKS=!desktopicon")
+        .arg(format!("/DIR={}", folder.display()));
+    let output = cmd.output().await;
+    let installed = output.as_ref().is_ok_and(|output| output.status.success()) && program.exists();
+    if !installed {
+        put_back(&stepped_aside);
+        match output {
+            Ok(output) => anyhow::bail!(
+                "the update's installer didn't finish ({:?}): {:?}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => anyhow::bail!("couldn't start the update's installer: {error}"),
+        }
+    }
+    log::info!("Auto Update: installed by the installer; the new I starts on restart");
+
+    // The new program is where the old one was.
+    Ok(Some(program))
 }
 
 pub async fn finalize_auto_update_on_quit() {
