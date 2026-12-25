@@ -12080,11 +12080,23 @@ impl BlueprintPanel {
     /// A project file's text right now: the open editor's, else the disk's.
     /// `None`: there is no such file.
     fn project_file_text(&self, path: &str, cx: &App) -> Option<String> {
-        if let Some(editor) = self.open_editor_for(path, cx) {
-            return Some(editor.read(cx).text(cx));
+        if let Some(unsaved) = self.unsaved_text(path, cx) {
+            return Some(unsaved);
         }
-        let (_, root) = self.project_root(cx)?;
-        std::fs::read_to_string(root.join(path)).ok().map(shared_text)
+        // No unsaved edits: the file is the newest there is. An editor
+        // that is open on it can be a moment behind (a tool just wrote the
+        // file), so it only stands in when the file can't be read.
+        let from_file = self.project_root(cx).and_then(|(_, root)| std::fs::read_to_string(root.join(path)).ok().map(shared_text));
+        from_file.or_else(|| self.open_editor_for(path, cx).map(|editor| editor.read(cx).text(cx)))
+    }
+
+    /// The text of a file that is open here with edits not yet saved.
+    /// `None` when it isn't open or has none: the file on disk is then the
+    /// newest there is.
+    fn unsaved_text(&self, path: &str, cx: &App) -> Option<String> {
+        let editor = self.open_editor_for(path, cx)?;
+        let editor = editor.read(cx);
+        editor.buffer().read(cx).is_dirty(cx).then(|| editor.text(cx))
     }
 
     /// Sends one run's files to the project's remote as a branch of their
@@ -13124,12 +13136,13 @@ impl BlueprintPanel {
                     }
                     continue;
                 }
-                // An open editor may hold edits that aren't on disk yet.
-                let open_text = this.read_with(cx, |panel, cx| {
-                    panel
-                        .open_editor_for(&path, cx)
-                        .map(|editor| editor.read(cx).text(cx))
-                })?;
+                // An open editor may hold edits that aren't on disk yet: those
+                // are what goes. An editor without any is only as new as
+                // its last look at the file, and a tool or an outside AI
+                // may have written the file a moment ago, so the file
+                // itself is read. (Taken from the editor, such a change was
+                // seen as "already up to date" and never sent.)
+                let open_text = this.read_with(cx, |panel, cx| panel.unsaved_text(&path, cx))?;
                 let content = match open_text {
                     Some(text) => text,
                     None => match load_shared(&fs, &root.join(&path)).await {
@@ -34017,6 +34030,65 @@ mod tests {
             panel.handle_incoming_text(format!(r#"{{"type":"remote_ok","id":"{waiting}","allow":true}}"#), cx);
         });
         assert_eq!(later.try_recv(), Ok(None), "only this person, at the computer, can allow it");
+    }
+
+    #[gpui::test]
+    async fn a_file_written_by_another_program_goes_out_though_the_editor_still_shows_the_old_one(cx: &mut gpui::TestAppContext) {
+        // notes.md is open in the editor, with nothing unsaved. An outside
+        // AI (or a formatter, or git) writes the file. For a moment the
+        // editor still shows the old text. Sent from the editor, the change
+        // looked "already up to date" and never left; a lone save used to
+        // be rescued by the quarter-second wait before sending.
+        let (workspace, _project, fs, cx, _one_at_a_time) = window_with_panel(&["/shopfront"], cx).await;
+        let panel = workspace.update(cx, |workspace, cx| workspace.panel::<BlueprintPanel>(cx)).unwrap();
+        let (old, new) = ("# Notes\n", "# Notes\nwritten by an outside AI\n");
+        fs.insert_file("/shopfront/notes.md", old.as_bytes().to_vec()).await;
+        cx.run_until_parked();
+        let (sender, mut sent) = mpsc::unbounded();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.connection = ConnectionState::Connected;
+            panel.outgoing = Some(sender);
+            panel.share_mode = Some(ShareMode::EverySave);
+            panel.team_versions.insert("notes.md".to_string(), old.into());
+            let _ = window;
+        });
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(std::path::PathBuf::from("/shopfront/notes.md"), workspace::OpenOptions::default(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            panel.read_with(cx, |panel, cx| panel.open_editor_for("notes.md", cx).map(|editor| editor.read(cx).text(cx)))
+        };
+        assert_eq!(shown(cx).as_deref(), Some(old), "the file is open");
+        assert_eq!(panel.read_with(cx, |panel, cx| panel.unsaved_text("notes.md", cx)), None, "with nothing unsaved");
+        while sent.try_recv().is_ok() {}
+
+        {
+            use fs::Fs as _;
+            fs.write(std::path::Path::new("/shopfront/notes.md"), new.as_bytes()).await.unwrap();
+        }
+        assert_eq!(shown(cx).as_deref(), Some(old), "the editor hasn't caught up with the file yet");
+        panel.update(cx, |panel, cx| panel.share_files_from_disk(vec!["notes.md".to_string()], true, cx));
+        cx.run_until_parked();
+        let mut went_out = false;
+        while let Ok(message) = sent.try_recv() {
+            went_out |= message.contains("\"file_save\"") && message.contains("written by an outside AI");
+        }
+        assert!(went_out, "the file as it is on disk is what the team gets");
+
+        // Edits that aren't saved yet are only in the editor: those go.
+        let editor = panel.read_with(cx, |panel, cx| panel.open_editor_for("notes.md", cx)).unwrap();
+        editor.update_in(cx, |editor, window, cx| {
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            editor.insert("# Notes\ntyped and not saved\n", window, cx);
+        });
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| panel.unsaved_text("notes.md", cx)).as_deref(),
+            Some("# Notes\ntyped and not saved\n")
+        );
     }
 
     #[gpui::test]
