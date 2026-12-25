@@ -77,7 +77,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers xvfb openbox xcompmgr xdotool imagemagick
           # Only when the package didn't bring it (builds from before 24 December 2026).
-          if ldd "$HOME/.local/share/i-ide/i-ide" | grep -q "not found"; then sudo apt-get install -y -qq libxkbcommon-x11-0; fi
+          if ldd "$(readlink -f "$HOME/.local/share/i-ide/i-ide")" | grep -q "not found"; then sudo apt-get install -y -qq libxkbcommon-x11-0; fi
       - name: People working together
         env:
           I_SERVER: ${{ github.workspace }}/server/target/debug/blueprint-server

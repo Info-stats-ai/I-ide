@@ -58,7 +58,7 @@ jobs:
       - name: Note what a machine without a desktop lacks
         run: |
           mkdir -p app-check
-          missing=$(ldd "$HOME/.local/share/i-ide/i-ide" | grep "not found" | awk '{print $1}' | tr '\n' ' ' || true)
+          missing=$(ldd "$(readlink -f "$HOME/.local/share/i-ide/i-ide")" | grep "not found" | awk '{print $1}' | tr '\n' ' ' || true)
           echo "MISSING=$missing" >> "$GITHUB_ENV"
           {
             echo "### Before a desktop's libraries were added"
