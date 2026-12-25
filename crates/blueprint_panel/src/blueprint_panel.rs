@@ -3254,17 +3254,229 @@ impl FolderMismatch {
         }
     }
 
-    /// What this person is told, and what to do about it.
+    /// The team's name for this person's `path`, when the team has it.
+    fn team_path(&self, path: &str) -> Option<String> {
+        match self {
+            Self::TeamIsAbove { folder } => Some(format!("{folder}/{path}")),
+            Self::TeamIsInside { folder } => path.strip_prefix(folder.as_str())?.strip_prefix('/').map(str::to_string),
+        }
+    }
+
+    /// What this person is told, once.
     fn words(&self) -> String {
         match self {
             Self::TeamIsAbove { folder } => format!(
-                "The team has this project one folder up: they opened the folder that holds \"{folder}\". Open the same folder on every computer, then join again. Syncing is paused."
+                "The team has this project one folder up (they opened the folder that holds \"{folder}\"). I lined the two up: your files sync as usual. Files of theirs outside \"{folder}\" stay with them."
             ),
-            Self::TeamIsInside { folder } => {
-                format!("The team opened \"{folder}\", a folder inside yours. Open \"{folder}\" here, then join again. Syncing is paused.")
+            Self::TeamIsInside { folder } => format!(
+                "The team opened \"{folder}\", a folder inside yours. I lined the two up: what is in \"{folder}\" syncs, the rest of your folder stays on this computer."
+            ),
+        }
+    }
+}
+
+/// The messages that are about one file and nothing else: when that file
+/// has no name on the other side, the whole message stays where it is.
+const ONE_FILE_MESSAGES: &[&str] = &[
+    "file_open",
+    "agent_collision",
+    "file_save",
+    "file_saved",
+    "file_blob",
+    "file_blob_part",
+    "file_blob_accepted",
+    "blob_get",
+    "file_delete",
+    "file_deleted",
+    "file_delete_refused",
+    "file_patch",
+    "file_patched",
+    "file_fetch",
+    "file_resend",
+    "file_accepted",
+    "buffer_join",
+    "buffer_joined",
+    "buffer_op",
+    "cursor_moved",
+    "file_ack",
+    "file_preview",
+    "agent_intent",
+    "intent_hold",
+    "file_conflict",
+    "lane_warning",
+    "branch_file",
+];
+
+/// Rewrites every file name in a message to or from the server with `name`:
+/// this person's names into the team's on the way out, the team's into
+/// this person's on the way in. Used only while the two have the project
+/// open one folder apart (`FolderMismatch`); everything inside the app then
+/// goes by this person's own names.
+///
+/// A file without a name on the other side (`name` gives `None`) is left
+/// out of a list; a message that is about that one file is not passed on
+/// at all, and the answer is `false`. `preview_request` has a `path` too,
+/// but it is a web address, and is left alone.
+fn map_wire_paths(message: &mut serde_json::Value, name: &dyn Fn(&str) -> Option<String>) -> bool {
+    use serde_json::Value;
+    // A text holding one file name. False when it has none on the other side.
+    fn one(value: &mut Value, name: &dyn Fn(&str) -> Option<String>) -> bool {
+        match value.as_str().map(name) {
+            Some(Some(mapped)) => {
+                *value = Value::String(mapped);
+                true
+            }
+            Some(None) => false,
+            // Not there, or not a text: nothing to rename.
+            None => true,
+        }
+    }
+    // A list of file names: the ones with no name over there are left out.
+    fn names(value: &mut Value, name: &dyn Fn(&str) -> Option<String>) {
+        if let Some(list) = value.as_array_mut() {
+            list.retain_mut(|entry| one(entry, name));
+        }
+    }
+    // A list of things with a `path` each.
+    fn with_paths(value: &mut Value, name: &dyn Fn(&str) -> Option<String>) {
+        if let Some(list) = value.as_array_mut() {
+            list.retain_mut(|entry| match entry.get_mut("path") {
+                Some(path) => one(path, name),
+                None => true,
+            });
+        }
+    }
+    // What a person's own git branch holds.
+    fn work(value: &mut Value, name: &dyn Fn(&str) -> Option<String>) {
+        for list in ["committed", "staged", "changed"] {
+            if let Some(files) = value.get_mut(list) {
+                names(files, name);
             }
         }
     }
+    fn tasks(board: &mut Value, name: &dyn Fn(&str) -> Option<String>) {
+        if let Some(tasks) = board.get_mut("tasks").and_then(Value::as_array_mut) {
+            for task in tasks {
+                if let Some(files) = task.get_mut("files") {
+                    names(files, name);
+                }
+            }
+        }
+    }
+    // A step an AI took: said even when its file has no name over there.
+    fn step(step: &mut Value, name: &dyn Fn(&str) -> Option<String>) {
+        if let Some(path) = step.get_mut("path")
+            && !one(path, name)
+        {
+            *path = Value::Null;
+        }
+    }
+
+    let Some(kind) = message.get("type").and_then(Value::as_str).map(str::to_string) else {
+        return true;
+    };
+    let kind = kind.as_str();
+    if ONE_FILE_MESSAGES.contains(&kind) {
+        return match message.get_mut("path") {
+            Some(path) => one(path, name),
+            None => true,
+        };
+    }
+    match kind {
+        "set_claims" | "claims" => {
+            if let Some(claims) = message.get_mut("claims") {
+                with_paths(claims, name);
+            }
+        }
+        "claim_request" => {
+            if let Some(path) = message.get_mut("claim").and_then(|claim| claim.get_mut("path")) {
+                return one(path, name);
+            }
+        }
+        "claim_reply" => {
+            // The answer still counts when the holder's file has no name here.
+            if let Some(path) = message.get_mut("holder").and_then(|holder| holder.get_mut("path")) {
+                one(path, name);
+            }
+        }
+        "catch_up_fetch" | "catch_up_manifest" | "session_files" | "session_blobs" => {
+            if let Some(files) = message.get_mut("files") {
+                with_paths(files, name);
+            }
+        }
+        "catch_up_files" => {
+            if let Some(files) = message.get_mut("files") {
+                with_paths(files, name);
+            }
+            if let Some(missing) = message.get_mut("missing") {
+                names(missing, name);
+            }
+        }
+        "track" => {
+            if let Some(held) = message.get_mut("work") {
+                work(held, name);
+            }
+        }
+        "agent_step" => step(message, name),
+        "agent_run" => {
+            // As sent: the files beside the rest. As heard: inside `run`.
+            if let Some(files) = message.get_mut("files") {
+                names(files, name);
+            }
+            if let Some(files) = message.get_mut("run").and_then(|run| run.get_mut("files")) {
+                names(files, name);
+            }
+        }
+        "remote_ask_update" => {
+            if let Some(files) = message.get_mut("files") {
+                names(files, name);
+            }
+        }
+        "task_board" => {
+            if let Some(board) = message.get_mut("board") {
+                tasks(board, name);
+            }
+        }
+        "file_change" => {
+            if let Some(path) = message.get_mut("change").and_then(|change| change.get_mut("path")) {
+                return one(path, name);
+            }
+        }
+        // Everything a session holds, told once on joining.
+        "snapshot" => {
+            if let Some(presence) = message.get_mut("presence").and_then(Value::as_object_mut) {
+                presence.retain(|_, path| one(path, name));
+            }
+            if let Some(board) = message.get_mut("tasks") {
+                tasks(board, name);
+            }
+            if let Some(changes) = message.get_mut("changes") {
+                with_paths(changes, name);
+            }
+            if let Some(everyone) = message.get_mut("track_work").and_then(Value::as_object_mut) {
+                for held in everyone.values_mut() {
+                    work(held, name);
+                }
+            }
+            if let Some(steps) = message.get_mut("agent_steps").and_then(Value::as_array_mut) {
+                for taken in steps {
+                    step(taken, name);
+                }
+            }
+            if let Some(runs) = message.get_mut("agent_runs").and_then(Value::as_array_mut) {
+                for run in runs {
+                    if let Some(files) = run.get_mut("files") {
+                        names(files, name);
+                    }
+                }
+            }
+            if let Some(claims) = message.get_mut("claims") {
+                with_paths(claims, name);
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 /// Whether the team's files (`team_paths`) are this person's project seen
@@ -4428,10 +4640,14 @@ pub struct BlueprintPanel {
     /// The newest change to each file the team has: who made it and when.
     /// Team activity lists the files in that order, newest first.
     last_changes: HashMap<String, LastChange>,
-    /// Set while the team's folder and this person's are one level apart:
-    /// nothing is fetched or written, and a click on a team file opens this
-    /// person's own copy of it.
+    /// Set while the team's folder and this person's are one level apart.
+    /// Every file name is then rewritten where messages leave and arrive
+    /// (`map_wire_paths`), so the rest of the panel goes by this person's
+    /// own names. Kept for the session it was found in.
     folder_mismatch: Option<FolderMismatch>,
+    /// The session the folders were compared for. A first connection to a
+    /// session looks before anything else is taken in (`probe_team_folder`).
+    folder_checked_for: Option<String>,
     /// Team activity shows the newest few files in sync; this shows the rest.
     show_all_synced: bool,
     show_synced_files: bool,
@@ -5038,6 +5254,7 @@ impl BlueprintPanel {
                 show_done_tasks: false,
                 last_changes: HashMap::default(),
                 folder_mismatch: None,
+                folder_checked_for: None,
                 show_all_synced: false,
                 show_synced_files: false,
                 activity_selected: None,
@@ -8662,7 +8879,6 @@ impl BlueprintPanel {
         self.claim_replies.clear();
         self.fetch_arrivals.clear();
         self.last_changes.clear();
-        self.folder_mismatch = None;
         self.stay_awake = None;
         collab_sync_indicator::set_session_active(cx, false);
         self.current_session_id = None;
@@ -13287,6 +13503,18 @@ impl BlueprintPanel {
         // branch: the switch is looked for now, not at the next two-second
         // check, so the file doesn't go to the branch just left.
         self.check_branch(cx);
+        // The team opened a folder inside this one, and this file is
+        // outside it: it isn't part of the session. Said only when this
+        // person asked to send it.
+        if let Some(FolderMismatch::TeamIsInside { folder }) = &self.folder_mismatch
+            && self.folder_mismatch.as_ref().is_some_and(|shift| shift.team_path(&path).is_none())
+        {
+            if !automatic {
+                let reason = format!("Not shared: {path} is outside \"{folder}\", the folder the team opened.");
+                self.show_toast(NoticeTone::Info, reason.into(), cx);
+            }
+            return;
+        }
         if let Some(reason) = self.sharing_refusal(&path, Some(&content)) {
             if automatic {
                 self.note_held_back(&path, reason, cx);
@@ -13576,10 +13804,17 @@ impl BlueprintPanel {
         self.catch_up_retried.clear();
         self.catch_up_total = 0;
         self.catch_up_got = 0;
+        // In the team's names: the server compares this with its own list.
         let known: Vec<(String, String)> = self
             .team_versions
             .iter()
-            .map(|(path, content)| (path.clone(), file_patch::content_hash(content)))
+            .filter_map(|(path, content)| {
+                let named = match &self.folder_mismatch {
+                    Some(shift) => shift.team_path(path)?,
+                    None => path.clone(),
+                };
+                Some((named, file_patch::content_hash(content)))
+            })
             .collect();
         let root = (!known.is_empty()).then(|| chunks::root(known.iter().map(|(path, hash)| (path.as_str(), hash.as_str()))));
         self.send_wire_message(BlueprintMessage::CatchUpRequest { root }, cx);
@@ -13596,40 +13831,6 @@ impl BlueprintPanel {
         let Some((fs, root)) = self.project_root(cx) else {
             return;
         };
-        // The same project, opened one folder apart: fetching would build a
-        // second copy of it inside this one. It is said instead, once.
-        let mismatch = {
-            let paths: Vec<&str> =
-                entries.iter().map(|entry| entry.path.as_str()).filter(|path| !is_sensitive_path(path) && !build_leftover(path)).collect();
-            let root_name = root.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-            let top_folders: Vec<String> = std::fs::read_dir(&root)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|entry| entry.path().is_dir())
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .filter(|name| !name.starts_with('.'))
-                .take(40)
-                .collect();
-            folder_mismatch(&paths, &root_name, &top_folders, |path| root.join(path).is_file())
-        };
-        if let Some(mismatch) = mismatch {
-            if self.folder_mismatch.as_ref() != Some(&mismatch) {
-                self.push_notice(NoticeTone::Problem, mismatch.words().into(), cx);
-                self.folder_mismatch = Some(mismatch);
-                if !self.sharing_paused {
-                    self.sharing_paused = true;
-                    self.refresh_live_editing(cx);
-                }
-                cx.notify();
-            }
-            return;
-        }
-        // The folders line up (again): what was paused for it goes on.
-        if self.folder_mismatch.take().is_some() && self.sharing_paused {
-            self.sharing_paused = false;
-            self.refresh_live_editing(cx);
-        }
         let mut candidates = Vec::new();
         let skip = std::mem::take(&mut self.catch_up_skip);
         for entry in entries {
@@ -13847,11 +14048,6 @@ impl BlueprintPanel {
                 .entry(path.clone())
                 .or_insert_with(|| content.as_str().into());
             self.receive_shared_file(sender, path, content, cx);
-            return;
-        }
-        // The team's folder and this one are a level apart: written here,
-        // their file would start a second copy of the project.
-        if self.folder_mismatch.is_some() {
             return;
         }
         let Some((fs, root)) = self.project_root(cx) else {
@@ -14480,9 +14676,9 @@ impl BlueprintPanel {
         let Some((token, session_id)) = self.session_credentials() else {
             return;
         };
-        let branch = self.lane_branch();
+        let (branch, shift) = (self.lane_branch(), self.folder_mismatch.clone());
         cx.spawn(async move |this, cx| {
-            let versions = fetch_project_timeline(cx, token, session_id.clone(), branch).await?;
+            let versions = fetch_project_timeline(cx, token, session_id.clone(), branch, shift).await?;
             this.update(cx, |panel, cx| {
                 if panel.current_session_id.as_ref().map(|id| id.to_string()).as_deref() != Some(session_id.as_str()) {
                     return;
@@ -16909,8 +17105,13 @@ impl BlueprintPanel {
         // This branch's versions only: restoring one never brings in
         // another branch's code.
         let branch = self.lane_branch();
+        // The server knows the file by the team's name for it.
+        let asked = match &self.folder_mismatch {
+            Some(shift) => shift.team_path(&path).unwrap_or_else(|| path.clone()),
+            None => path.clone(),
+        };
         cx.spawn(async move |this, cx| {
-            let versions = fetch_file_versions(cx, token.clone(), session_id.clone(), path.clone(), branch).await;
+            let versions = fetch_file_versions(cx, token.clone(), session_id.clone(), asked, branch).await;
             let usage = fetch_history_usage(cx, token, session_id).await.ok();
             this.update(cx, |panel, cx| {
                 if panel.history_open.as_deref() != Some(path.as_str()) {
@@ -16940,10 +17141,10 @@ impl BlueprintPanel {
         let Some((token, session_id)) = self.session_credentials() else {
             return;
         };
-        let branch = self.lane_branch();
+        let (branch, shift) = (self.lane_branch(), self.folder_mismatch.clone());
         self.project_history_refresh = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
-            let versions = fetch_project_timeline(cx, token, session_id, branch).await;
+            let versions = fetch_project_timeline(cx, token, session_id, branch, shift).await;
             this.update(cx, |panel, cx| {
                 if panel.project_history_open
                     && let Ok(versions) = versions
@@ -16970,9 +17171,9 @@ impl BlueprintPanel {
         self.project_history_open = true;
         self.project_history = None;
         cx.notify();
-        let branch = self.lane_branch();
+        let (branch, shift) = (self.lane_branch(), self.folder_mismatch.clone());
         cx.spawn(async move |this, cx| {
-            let versions = fetch_project_timeline(cx, token, session_id, branch).await;
+            let versions = fetch_project_timeline(cx, token, session_id, branch, shift).await;
             this.update(cx, |panel, cx| {
                 if !panel.project_history_open {
                     return;
@@ -17008,9 +17209,22 @@ impl BlueprintPanel {
         let file = moment.path.rsplit('/').next().unwrap_or(&moment.path).to_string();
         let label = format!("{} · {file} · {when}", self.author_label(&moment.user_id, moment.origin.as_deref()));
         self.show_toast(NoticeTone::Info, "Putting the project back…".into(), cx);
+        let shift = self.folder_mismatch.clone();
         cx.spawn(async move |this, cx| {
             let project = match fetch_project_at(cx, token, session_id, moment.id, branch).await {
-                Ok(project) => project,
+                Ok(mut project) => {
+                    if let Some(shift) = &shift {
+                        project.files = std::mem::take(&mut project.files)
+                            .into_iter()
+                            .filter_map(|mut file| {
+                                file.path = shift.local_path(&file.path)?;
+                                Some(file)
+                            })
+                            .collect();
+                        project.newer_paths = project.newer_paths.iter().filter_map(|path| shift.local_path(path)).collect();
+                    }
+                    project
+                }
                 Err(error) => {
                     this.update(cx, |panel, cx| {
                         panel.show_toast(NoticeTone::Problem, format!("Couldn't load the project at that point: {error}").into(), cx)
@@ -17350,6 +17564,14 @@ impl BlueprintPanel {
                     .to_string(),
                 "Delete all history",
             ),
+        };
+        // The server knows the file by the team's name for it.
+        let deletion = match (deletion, &self.folder_mismatch) {
+            (HistoryDeletion::OlderThan { path, branch, version }, Some(shift)) => match shift.team_path(&path) {
+                Some(path) => HistoryDeletion::OlderThan { path, branch, version },
+                None => return,
+            },
+            (deletion, _) => deletion,
         };
         let answer = window.prompt(gpui::PromptLevel::Warning, &question, Some(&detail), &[confirm, "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -18909,8 +19131,15 @@ impl BlueprintPanel {
             self.push_system_message("You're not in a team session.".into(), cx);
             return;
         };
-        let payload = match serde_json::to_string(&message) {
-            Ok(payload) => payload,
+        // The team has the project one folder apart: it hears its own names.
+        // A file the team has no name for stays here.
+        let payload = match &self.folder_mismatch {
+            Some(shift) => serde_json::to_value(&message).map(|mut value| map_wire_paths(&mut value, &|path| shift.team_path(path)).then(|| value.to_string())),
+            None => serde_json::to_string(&message).map(Some),
+        };
+        let payload = match payload {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return,
             Err(error) => {
                 self.push_system_message(format!("Couldn't send the message: {error}").into(), cx);
                 return;
@@ -19039,7 +19268,121 @@ impl BlueprintPanel {
         );
     }
 
+    /// Looks at the team's file names (`paths`, as the team writes them) and
+    /// at this person's folder, and remembers when the two are the same
+    /// project one folder apart. Said once. Never changed back within a
+    /// session: names that were lined up stay lined up.
+    fn note_team_folder(&mut self, paths: &[&str], cx: &mut Context<Self>) {
+        if self.folder_mismatch.is_some() {
+            return;
+        }
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let paths: Vec<&str> = paths.iter().copied().filter(|path| !is_sensitive_path(path) && !build_leftover(path)).collect();
+        let root_name = root.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+        let top_folders: Vec<String> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| !name.starts_with('.'))
+            .take(40)
+            .collect();
+        let Some(shift) = folder_mismatch(&paths, &root_name, &top_folders, |path| root.join(path).is_file()) else {
+            return;
+        };
+        log::info!("blueprint: the team's folder and this one are a level apart: {shift:?}");
+        self.push_notice(NoticeTone::Info, shift.words().into(), cx);
+        self.folder_mismatch = Some(shift);
+        cx.notify();
+    }
+
+    /// The team's whole list of files, as asked for at the start of a first
+    /// connection: compares folders. False when `text` isn't that list.
+    fn note_team_folder_from(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return false;
+        };
+        if value["type"] != "catch_up_manifest" {
+            return false;
+        }
+        let paths: Vec<&str> = value["files"].as_array().into_iter().flatten().filter_map(|file| file["path"].as_str()).collect();
+        self.note_team_folder(&paths, cx);
+        true
+    }
+
+    /// A message from the server, with the team's file names turned into
+    /// this person's when the two have the project one folder apart. `None`
+    /// when it is about a file that isn't in this person's folder at all.
+    fn lined_up(&mut self, text: String, cx: &mut Context<Self>) -> Option<String> {
+        if self.folder_mismatch.is_none() {
+            // Not known to be apart. Two moments can still show it: the
+            // team's whole list on catching up, and a teammate's file that
+            // would start a folder named like this one inside it.
+            if text.contains("\"catch_up_manifest\"") {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                    && value["type"] == "catch_up_manifest"
+                {
+                    let paths: Vec<&str> =
+                        value["files"].as_array().into_iter().flatten().filter_map(|file| file["path"].as_str()).collect();
+                    self.note_team_folder(&paths, cx);
+                }
+            } else if text.contains("\"file_saved\"") || text.contains("\"file_patched\"") {
+                self.note_file_from_above(&text, cx);
+            }
+        }
+        let Some(shift) = &self.folder_mismatch else {
+            return Some(text);
+        };
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Some(text);
+        };
+        map_wire_paths(&mut value, &|path| shift.local_path(path)).then(|| value.to_string())
+    }
+
+    /// A teammate's file arrives named `<this folder's name>/…`, no folder
+    /// of that name is in this one, and the rest of the name is a file
+    /// here: the team has the project one folder up. (Seen when someone
+    /// joins before anything was shared, so there was nothing to compare.)
+    fn note_file_from_above(&mut self, text: &str, cx: &mut Context<Self>) {
+        #[derive(Deserialize)]
+        struct About<'a> {
+            #[serde(rename = "type")]
+            kind: std::borrow::Cow<'a, str>,
+            #[serde(default)]
+            path: std::borrow::Cow<'a, str>,
+        }
+        let Ok(about) = serde_json::from_str::<About>(text) else {
+            return;
+        };
+        if about.kind != "file_saved" && about.kind != "file_patched" {
+            return;
+        }
+        let Some((_, root)) = self.project_root(cx) else {
+            return;
+        };
+        let Some(root_name) = root.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(rest) = about.path.strip_prefix(root_name).and_then(|rest| rest.strip_prefix('/')) else {
+            return;
+        };
+        if root.join(root_name).exists() || !root.join(rest).is_file() {
+            return;
+        }
+        let shift = FolderMismatch::TeamIsAbove { folder: root_name.to_string() };
+        log::info!("blueprint: a teammate's file shows the team's folder is one level up: {shift:?}");
+        self.push_notice(NoticeTone::Info, shift.words().into(), cx);
+        self.folder_mismatch = Some(shift);
+        cx.notify();
+    }
+
     fn handle_incoming_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(text) = self.lined_up(text, cx) else {
+            return;
+        };
         if let Ok(notice) = serde_json::from_str::<ServerNotice>(&text) {
             match notice {
                 ServerNotice::BlueprintUpdate { content } => {
@@ -25807,20 +26150,6 @@ impl BlueprintPanel {
             self.show_toast(NoticeTone::Info, "Open a folder first, then files open from here.".into(), cx);
             return;
         };
-        // The team's folder is a level above or below this one: the file
-        // is here under its own name, or outside this folder altogether.
-        let shifted = match &self.folder_mismatch {
-            Some(mismatch) => match mismatch.local_path(path) {
-                Some(local) => Some(local),
-                None => {
-                    let file = path.rsplit('/').next().unwrap_or(path);
-                    self.show_toast(NoticeTone::Info, format!("“{file}” is outside the folder you opened.").into(), cx);
-                    return;
-                }
-            },
-            None => None,
-        };
-        let path = shifted.as_deref().unwrap_or(path);
         let abs_path = root.join(path);
         if !abs_path.exists() {
             // A teammate's version this person hasn't taken yet: shown as
@@ -30905,7 +31234,30 @@ struct ProjectAt {
 }
 
 /// The latest changes across the whole session (this branch), newest first.
-async fn fetch_project_timeline(cx: &gpui::AsyncApp, token: String, session_id: String, branch: String) -> anyhow::Result<Vec<FileVersion>> {
+/// The newest changes across the project. With `shift` (the team has the
+/// project one folder apart) each comes back under this person's own name
+/// for the file; changes to files outside their folder are left out.
+async fn fetch_project_timeline(
+    cx: &gpui::AsyncApp,
+    token: String,
+    session_id: String,
+    branch: String,
+    shift: Option<FolderMismatch>,
+) -> anyhow::Result<Vec<FileVersion>> {
+    let versions = fetch_team_timeline(cx, token, session_id, branch).await?;
+    Ok(match shift {
+        Some(shift) => versions
+            .into_iter()
+            .filter_map(|mut version| {
+                version.path = shift.local_path(&version.path)?;
+                Some(version)
+            })
+            .collect(),
+        None => versions,
+    })
+}
+
+async fn fetch_team_timeline(cx: &gpui::AsyncApp, token: String, session_id: String, branch: String) -> anyhow::Result<Vec<FileVersion>> {
     Tokio::spawn_result(cx, async move {
         let url = format!("{}/sessions/{session_id}/history", blueprint_http_base_url());
         let response = http_client()
@@ -31337,6 +31689,10 @@ async fn reject_plan_request(
     Ok(())
 }
 
+/// How long a first connection waits for the team's list of files, to
+/// compare folders, before it goes on without it.
+const FOLDER_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
 async fn run_blueprint_connection(
     session_id: String,
     token: String,
@@ -31387,6 +31743,48 @@ async fn run_blueprint_connection(
         )
         .await?;
 
+    let (mut write, mut read) = ws_stream.split();
+
+    // A first connection to this session from this window: before anything
+    // is taken in, the team's file names are compared with this folder
+    // (`FolderMismatch`). The server's first messages wait meanwhile and are
+    // handled right after, in order, already in this person's own names.
+    let mut waiting: Vec<String> = Vec::new();
+    let compares = this.update_in(cx, |panel, _window, _cx| {
+        let first = panel.folder_checked_for.as_deref() != Some(session_id.as_str());
+        if first {
+            panel.folder_checked_for = Some(session_id.clone());
+            panel.folder_mismatch = None;
+        }
+        first
+    })?;
+    if compares {
+        write.send(Message::Text(r#"{"type":"catch_up_request"}"#.into())).await?;
+        let mut give_up = futures::FutureExt::fuse(cx.background_executor().timer(FOLDER_PROBE_WAIT));
+        loop {
+            futures::select_biased! {
+                incoming = read.next() => {
+                    let text = match incoming {
+                        Some(Ok(Message::Text(text))) => text.to_string(),
+                        Some(Ok(Message::Binary(bytes))) => unframe(&bytes).context("a compressed message from the server didn't expand")?,
+                        Some(Ok(_)) => continue,
+                        Some(Err(error)) => return Err(anyhow::anyhow!(error)),
+                        None => return Ok(()),
+                    };
+                    if text.contains("\"catch_up_manifest\"") {
+                        let listed = this.update_in(cx, |panel, _window, cx| panel.note_team_folder_from(&text, cx))?;
+                        if listed {
+                            break;
+                        }
+                    }
+                    waiting.push(text);
+                }
+                // An older server, or a very slow line: go on without it.
+                _ = give_up => break,
+            }
+        }
+    }
+
     this.update_in(cx, |panel, _window, cx| {
         panel.connection = ConnectionState::Connected;
         panel.close_offered_session_form(cx);
@@ -31414,7 +31812,9 @@ async fn run_blueprint_connection(
         }
     })?;
 
-    let (mut write, mut read) = ws_stream.split();
+    for text in waiting {
+        this.update_in(cx, |panel, _window, cx| panel.handle_incoming_text(text, cx))?;
+    }
 
     loop {
         futures::select_biased! {
@@ -34496,7 +34896,9 @@ mod tests {
         assert_eq!(found.local_path("shop/backend/main.py").as_deref(), Some("backend/main.py"));
         assert_eq!(found.local_path("notes.md"), None, "a file of the folder above isn't in this one");
         assert_eq!(found.local_path("shopping/list.md"), None);
-        assert!(found.words().contains("one folder up") && found.words().contains("Syncing is paused"));
+        assert!(found.words().contains("one folder up") && found.words().contains("lined the two up"));
+        // And the other way: this person's names, as the team writes them.
+        assert_eq!(found.team_path("backend/main.py").as_deref(), Some("shop/backend/main.py"));
 
         // The other way round: this person opened the folder above, the
         // team the project itself.
@@ -34506,7 +34908,11 @@ mod tests {
         let folders = vec!["docs".to_string(), "shop".to_string()];
         let found = folder_mismatch(&team, "work", &folders, has_outer);
         assert_eq!(found, Some(FolderMismatch::TeamIsInside { folder: "shop".to_string() }));
-        assert_eq!(found.unwrap().local_path("backend/main.py").as_deref(), Some("shop/backend/main.py"));
+        let found = found.unwrap();
+        assert_eq!(found.local_path("backend/main.py").as_deref(), Some("shop/backend/main.py"));
+        assert_eq!(found.team_path("shop/backend/main.py").as_deref(), Some("backend/main.py"));
+        assert_eq!(found.team_path("notes.md"), None, "outside the folder the team opened");
+        assert_eq!(found.team_path("shopping/list.md"), None);
 
         // The folders line up: most of the team's files are here as named.
         let same = ["requirements.txt", "README.md", "backend/main.py", "frontend/index.html", "new/file.py"];
@@ -34516,6 +34922,122 @@ mod tests {
         assert_eq!(folder_mismatch(&["a.py", "b.py", "c.py", "d.py"], "shop", &folders, has), None);
         // Too few files to tell.
         assert_eq!(folder_mismatch(&["shop/README.md", "shop/requirements.txt"], "shop", &no_folders, has), None);
+    }
+
+    #[test]
+    fn file_names_are_lined_up_in_every_message_when_the_folders_are_one_apart() {
+        use serde_json::json;
+        // This person opened "shop"; the team opened the folder that holds it.
+        let shift = FolderMismatch::TeamIsAbove { folder: "shop".to_string() };
+        let out = |mut message: serde_json::Value| map_wire_paths(&mut message, &|path| shift.team_path(path)).then_some(message);
+        let back = |mut message: serde_json::Value| map_wire_paths(&mut message, &|path| shift.local_path(path)).then_some(message);
+
+        // A save goes out under the team's name, and comes in under this person's.
+        assert_eq!(
+            out(json!({"type": "file_save", "path": "backend/main.py", "content": "x"})),
+            Some(json!({"type": "file_save", "path": "shop/backend/main.py", "content": "x"}))
+        );
+        assert_eq!(
+            back(json!({"type": "file_saved", "path": "shop/backend/main.py", "sender": "u-bob", "content": "x"})),
+            Some(json!({"type": "file_saved", "path": "backend/main.py", "sender": "u-bob", "content": "x"}))
+        );
+        // A file of the folder above isn't in this person's folder: not taken in.
+        assert_eq!(back(json!({"type": "file_saved", "path": "notes.md", "sender": "u-bob", "content": "x"})), None);
+        assert_eq!(back(json!({"type": "file_patched", "path": "shopping/list.md", "sender": "u-bob"})), None);
+        // The same for every message that is about one file.
+        for kind in ONE_FILE_MESSAGES {
+            assert_eq!(
+                back(json!({"type": kind, "path": "shop/a.py"})).map(|message| message["path"].clone()),
+                Some(json!("a.py")),
+                "{kind}"
+            );
+            assert_eq!(back(json!({"type": kind, "path": "elsewhere/a.py"})), None, "{kind}");
+        }
+
+        // Lists keep what has a name here and leave the rest out.
+        assert_eq!(
+            back(json!({"type": "claims", "claims": [{"path": "shop/a.py", "holder": "x"}, {"path": "notes.md", "holder": "y"}]})),
+            Some(json!({"type": "claims", "claims": [{"path": "a.py", "holder": "x"}]}))
+        );
+        assert_eq!(
+            out(json!({"type": "claim_request", "request_id": 4, "claim": {"path": "a.py", "holder": "x"}})),
+            Some(json!({"type": "claim_request", "request_id": 4, "claim": {"path": "shop/a.py", "holder": "x"}}))
+        );
+        assert_eq!(
+            back(json!({"type": "catch_up_manifest", "up_to_date": false, "files": [{"path": "shop/a.py", "hash": "h", "size": 1}, {"path": "risks.md", "hash": "i", "size": 2}]})),
+            Some(json!({"type": "catch_up_manifest", "up_to_date": false, "files": [{"path": "a.py", "hash": "h", "size": 1}]}))
+        );
+        assert_eq!(
+            back(json!({"type": "catch_up_files", "files": [{"path": "shop/a.py", "hash": "h", "parts": []}], "missing": ["shop/old.py", "gone.md"]})),
+            Some(json!({"type": "catch_up_files", "files": [{"path": "a.py", "hash": "h", "parts": []}], "missing": ["old.py"]}))
+        );
+        assert_eq!(
+            out(json!({"type": "track", "ahead": 1, "behind": 0, "work": {"committed": ["a.py"], "staged": [], "changed": ["b/c.py"], "log": ["shop: a commit"]}})),
+            Some(json!({"type": "track", "ahead": 1, "behind": 0, "work": {"committed": ["shop/a.py"], "staged": [], "changed": ["shop/b/c.py"], "log": ["shop: a commit"]}}))
+        );
+        // An AI's step is still told when its file has no name here.
+        assert_eq!(
+            back(json!({"type": "agent_step", "user_id": "u-bob", "kind": "edit", "text": "Editing notes.md", "path": "notes.md"})),
+            Some(json!({"type": "agent_step", "user_id": "u-bob", "kind": "edit", "text": "Editing notes.md", "path": null}))
+        );
+        assert_eq!(
+            out(json!({"type": "agent_run", "run_id": "r1", "files": ["a.py"]})),
+            Some(json!({"type": "agent_run", "run_id": "r1", "files": ["shop/a.py"]}))
+        );
+        assert_eq!(
+            back(json!({"type": "agent_run", "run": {"run_id": "r1", "files": ["shop/a.py", "notes.md"]}})),
+            Some(json!({"type": "agent_run", "run": {"run_id": "r1", "files": ["a.py"]}}))
+        );
+
+        // Everything a session holds, told on joining.
+        let snapshot = json!({
+            "type": "snapshot",
+            "presence": {"u-bob": "shop/a.py", "u-carol": "notes.md"},
+            "tasks": {"summary": "", "tasks": [{"id": "t1", "title": "T", "status": "todo", "files": ["shop/a.py", "notes.md"]}]},
+            "changes": [{"path": "shop/a.py", "added": 1, "removed": 0}, {"path": "notes.md", "added": 2, "removed": 0}],
+            "track_work": {"u-bob": {"committed": ["shop/a.py"], "staged": ["notes.md"], "changed": [], "log": []}},
+            "agent_steps": [{"user_id": "u-bob", "kind": "edit", "text": "t", "path": "shop/a.py"}, {"user_id": "u-bob", "kind": "edit", "text": "t", "path": "notes.md"}],
+            "agent_runs": [{"user_id": "u-bob", "run_id": "r", "files": ["shop/a.py", "notes.md"]}],
+            "claims": [{"path": "shop/a.py", "holder": "x"}, {"path": "notes.md", "holder": "y"}],
+            "peers": ["u-bob"],
+        });
+        assert_eq!(
+            back(snapshot),
+            Some(json!({
+                "type": "snapshot",
+                "presence": {"u-bob": "a.py"},
+                "tasks": {"summary": "", "tasks": [{"id": "t1", "title": "T", "status": "todo", "files": ["a.py"]}]},
+                "changes": [{"path": "a.py", "added": 1, "removed": 0}],
+                "track_work": {"u-bob": {"committed": ["a.py"], "staged": [], "changed": [], "log": []}},
+                "agent_steps": [{"user_id": "u-bob", "kind": "edit", "text": "t", "path": "a.py"}, {"user_id": "u-bob", "kind": "edit", "text": "t", "path": null}],
+                "agent_runs": [{"user_id": "u-bob", "run_id": "r", "files": ["a.py"]}],
+                "claims": [{"path": "a.py", "holder": "x"}],
+                "peers": ["u-bob"],
+            }))
+        );
+
+        // Not file names: a web address asked of a preview, and what people say.
+        let preview = json!({"type": "preview_request", "id": 1, "method": "GET", "path": "/shop/index.html", "headers": [], "body": ""});
+        assert_eq!(back(preview.clone()), Some(preview));
+        let chat = json!({"type": "chat", "sender": "u-bob", "text": "look at shop/a.py"});
+        assert_eq!(back(chat.clone()), Some(chat.clone()));
+        assert_eq!(out(chat.clone()), Some(chat));
+
+        // The other way round: the team opened "shop", a folder inside this person's.
+        let shift = FolderMismatch::TeamIsInside { folder: "shop".to_string() };
+        let out = |mut message: serde_json::Value| map_wire_paths(&mut message, &|path| shift.team_path(path)).then_some(message);
+        let back = |mut message: serde_json::Value| map_wire_paths(&mut message, &|path| shift.local_path(path)).then_some(message);
+        assert_eq!(out(json!({"type": "file_save", "path": "shop/a.py", "content": "x"})), Some(json!({"type": "file_save", "path": "a.py", "content": "x"})));
+        assert_eq!(out(json!({"type": "file_save", "path": "notes.md", "content": "x"})), None, "outside the team's folder: it stays here");
+        assert_eq!(out(json!({"type": "file_open", "sender": "u-me", "path": "notes.md"})), None);
+        assert_eq!(
+            back(json!({"type": "file_saved", "path": "a.py", "sender": "u-bob", "content": "x"})),
+            Some(json!({"type": "file_saved", "path": "shop/a.py", "sender": "u-bob", "content": "x"}))
+        );
+        // There and back gives the same name.
+        for path in ["a.py", "backend/main.py", "docs/a b.md"] {
+            assert_eq!(shift.local_path(path).and_then(|local| shift.team_path(&local)).as_deref(), Some(path));
+        }
     }
 
     #[test]
