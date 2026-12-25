@@ -984,7 +984,8 @@ fn accept_mode_key(user_id: &str) -> String {
 
 /// Saved files larger than this aren't sent on their own; Sync still can.
 const AUTO_SHARE_MAX_BYTES: usize = 512 * 1024;
-/// How long saves settle before they're sent together.
+/// How long saves that follow one another closely settle before they're
+/// sent together. A save on its own doesn't wait.
 const SAVE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The names a file defines (functions, classes, types), so an AI told that a
@@ -3231,6 +3232,85 @@ struct TeamChange {
     seq: u64,
 }
 
+/// The team and this person have the same project open, one folder apart:
+/// one of them opened the folder that holds the project, the other the
+/// project itself. No file name lines up then, and syncing would build a
+/// second copy of the project inside the first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderMismatch {
+    /// The team opened the folder that holds this person's: their files
+    /// carry this folder's name in front.
+    TeamIsAbove { folder: String },
+    /// The team opened a folder that is inside this person's.
+    TeamIsInside { folder: String },
+}
+
+impl FolderMismatch {
+    /// Where the team's `path` is in this person's folder, when it is in it.
+    fn local_path(&self, path: &str) -> Option<String> {
+        match self {
+            Self::TeamIsAbove { folder } => path.strip_prefix(folder.as_str())?.strip_prefix('/').map(str::to_string),
+            Self::TeamIsInside { folder } => Some(format!("{folder}/{path}")),
+        }
+    }
+
+    /// What this person is told, and what to do about it.
+    fn words(&self) -> String {
+        match self {
+            Self::TeamIsAbove { folder } => format!(
+                "The team has this project one folder up: they opened the folder that holds \"{folder}\". Open the same folder on every computer, then join again. Syncing is paused."
+            ),
+            Self::TeamIsInside { folder } => {
+                format!("The team opened \"{folder}\", a folder inside yours. Open \"{folder}\" here, then join again. Syncing is paused.")
+            }
+        }
+    }
+}
+
+/// Whether the team's files (`team_paths`) are this person's project seen
+/// from one folder higher or lower. `root_name` is this person's folder,
+/// `top_folders` the folders directly inside it, and `exists` says whether
+/// a path is a file in it. `None` when at least half of the team's files
+/// are here under their own names, or when no shift explains the rest (a
+/// new teammate's empty folder, a different project).
+fn folder_mismatch(team_paths: &[&str], root_name: &str, top_folders: &[String], exists: impl Fn(&str) -> bool) -> Option<FolderMismatch> {
+    const ENOUGH_TO_TELL: usize = 4;
+    const LOOKED_AT: usize = 40;
+    let sample: Vec<&str> = team_paths.iter().take(LOOKED_AT).copied().collect();
+    if sample.len() < ENOUGH_TO_TELL {
+        return None;
+    }
+    let here = sample.iter().filter(|path| exists(path)).count();
+    if here * 2 >= sample.len() {
+        return None;
+    }
+    let most = |found: usize| found * 2 > sample.len() && found > here;
+    let in_front = format!("{root_name}/");
+    let above = sample.iter().filter(|path| path.strip_prefix(&in_front).is_some_and(|rest| exists(rest))).count();
+    if !root_name.is_empty() && most(above) {
+        return Some(FolderMismatch::TeamIsAbove { folder: root_name.to_string() });
+    }
+    top_folders
+        .iter()
+        .find(|folder| most(sample.iter().filter(|path| exists(&format!("{folder}/{path}"))).count()))
+        .map(|folder| FolderMismatch::TeamIsInside { folder: folder.clone() })
+}
+
+/// Files in the order Team activity lists them: the newest change first;
+/// files nobody is known to have changed come after, by name.
+fn newest_change_first(a: (&String, Option<&LastChange>), b: (&String, Option<&LastChange>)) -> std::cmp::Ordering {
+    b.1.map(|change| change.at).cmp(&a.1.map(|change| change.at)).then_with(|| a.0.cmp(b.0))
+}
+
+/// The newest change to a file that the team has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LastChange {
+    user_id: String,
+    origin: Option<String>,
+    /// Seconds since 1970.
+    at: u64,
+}
+
 const TEAM_CHANGE_LOG_LIMIT: usize = 40;
 const TEAM_CHANGES_IN_PROMPT: usize = 12;
 const DIFF_EXCERPT_LINES: usize = 40;
@@ -3420,7 +3500,7 @@ fn starting_run_mode(saved: &SavedAiPermissions) -> RunMode {
 }
 
 /// What someone reads the first time a command runs without a click.
-const SANDBOX_DEFAULT_NOTE: &str = "Commands run inside this project without asking. Delete and push still ask. The shield changes this.";
+const SANDBOX_DEFAULT_NOTE: &str = "Commands run inside this project without asking. Delete, commit and push still ask. The shield changes this.";
 
 /// What this person let their AI do without asking, from last time.
 fn load_ai_permissions(cx: &App) -> SavedAiPermissions {
@@ -3559,6 +3639,16 @@ impl ChatMode {
                  - Use edit_file for targeted changes to existing files.\n\
                  - Use list_files and read_file to explore before editing.\n\
                  - Use run_command for build, test, install, or shell operations.\n\
+                 - Asked to commit, push, pull, switch branch, create a repository or open a \
+                   pull request: do it yourself with run_command (git for the project, the GitHub \
+                   command line gh for GitHub itself, such as gh repo create <name> --private \
+                   --source=. --push). Never answer that you cannot reach GitHub or run such \
+                   commands, and never hand the user commands to copy: your user is asked to \
+                   allow each one. Put git and gh commands in a command of their own, not chained \
+                   with other programs. If something is really missing (gh not installed or not \
+                   signed in, no remote), say exactly that and the one command that fixes it, \
+                   such as gh auth login. Never commit a file that holds a key or password, and \
+                   ask before a force push or anything else that deletes work.\n\
                  - The web (web_search, browse) is only for what neither the project nor what you \
                    already know can answer, such as a library's current API or an error you don't \
                    recognise. Never search the web to make an ordinary change to this project's own \
@@ -4179,6 +4269,9 @@ pub struct BlueprintPanel {
     // Project files saved since the last share, sent together after a pause.
     saved_since_share: HashSet<String>,
     save_share_task: Option<Task<()>>,
+    // When a save was last taken for sending: the first one after a quiet
+    // moment goes at once, the ones right behind it go together.
+    last_save_share: Option<std::time::Instant>,
     _save_watch: Option<gpui::Subscription>,
     save_watch_pending: bool,
     // The last task status seen per terminal, so each run is reported once.
@@ -4292,6 +4385,11 @@ pub struct BlueprintPanel {
     // Questions waiting for the server: the reply channel and what was asked.
     claim_replies: HashMap<u64, (futures::channel::oneshot::Sender<file_claims::ClaimAnswer>, String, Vec<String>, file_claims::LocalAgent)>,
     next_claim_request: u64,
+    // A teammate's file asked for whole, because their small change
+    // couldn't be applied: it counts as landing until it does, so an AI
+    // given code in it waits. The number tells one fetch from the next.
+    fetch_arrivals: HashMap<String, (u64, file_claims::Arriving)>,
+    next_fetch_arrival: u64,
     session_form: Option<SessionForm>,
     /// The New session form on screen was opened by the app, not asked for.
     session_form_offered: bool,
@@ -4327,6 +4425,15 @@ pub struct BlueprintPanel {
     collapsed_sections: HashSet<String>,
     /// Finished tasks and files already in sync stay folded until asked for.
     show_done_tasks: bool,
+    /// The newest change to each file the team has: who made it and when.
+    /// Team activity lists the files in that order, newest first.
+    last_changes: HashMap<String, LastChange>,
+    /// Set while the team's folder and this person's are one level apart:
+    /// nothing is fetched or written, and a click on a team file opens this
+    /// person's own copy of it.
+    folder_mismatch: Option<FolderMismatch>,
+    /// Team activity shows the newest few files in sync; this shows the rest.
+    show_all_synced: bool,
     show_synced_files: bool,
     /// The row picked in Team activity (a task, a person, a file, a test
     /// result) and the text Copy puts on the clipboard for it.
@@ -4862,6 +4969,8 @@ impl BlueprintPanel {
                 allowed_teammate_files: HashSet::default(),
                 claim_replies: HashMap::default(),
                 next_claim_request: 1,
+                fetch_arrivals: HashMap::default(),
+                next_fetch_arrival: 1,
                 share_terminal_runs: false,
                 share_mode: Some(DEFAULT_SHARE_MODE),
                 accept_mode: Some(DEFAULT_ACCEPT_MODE),
@@ -4869,6 +4978,7 @@ impl BlueprintPanel {
                 composer_expanded: false,
                 saved_since_share: HashSet::default(),
                 save_share_task: None,
+                last_save_share: None,
                 _save_watch: None,
                 save_watch_pending: false,
                 terminal_watch: HashMap::default(),
@@ -4926,6 +5036,9 @@ impl BlueprintPanel {
                 notifications_open: false,
                 collapsed_sections: load_collapsed_sections(cx),
                 show_done_tasks: false,
+                last_changes: HashMap::default(),
+                folder_mismatch: None,
+                show_all_synced: false,
                 show_synced_files: false,
                 activity_selected: None,
                 activity_copy: None,
@@ -7329,10 +7442,16 @@ impl BlueprintPanel {
                 panel.share_whole_file_once_settled(path, cx);
             }
             if added {
+                // One save after a quiet moment goes at once: nobody waits
+                // for it. Saves right behind it (an AI writing several
+                // files) settle first and go as one send.
+                let now = cx.background_executor().now();
+                let quiet = panel.last_save_share.is_none_or(|last| now.saturating_duration_since(last) >= SAVE_SETTLE);
+                panel.last_save_share = Some(now);
                 panel.save_share_task = Some(cx.spawn(async move |this, cx| {
-                    // Long enough to take a burst of saves (an AI writing
-                    // several files) as one send, short enough not to be felt.
-                    cx.background_executor().timer(SAVE_SETTLE).await;
+                    if !quiet {
+                        cx.background_executor().timer(SAVE_SETTLE).await;
+                    }
                     this.update(cx, |panel, cx| {
                         let paths: Vec<String> = panel.saved_since_share.drain().collect();
                         if panel.connection != ConnectionState::Connected || paths.is_empty() {
@@ -8541,6 +8660,9 @@ impl BlueprintPanel {
         let owner = cx.entity_id().as_u64();
         file_claims::clear_confirmer(cx, owner);
         self.claim_replies.clear();
+        self.fetch_arrivals.clear();
+        self.last_changes.clear();
+        self.folder_mismatch = None;
         self.stay_awake = None;
         collab_sync_indicator::set_session_active(cx, false);
         self.current_session_id = None;
@@ -10381,7 +10503,9 @@ impl BlueprintPanel {
             // command, so it asks.
             // The internet is off inside the fence, so a command that needs
             // it asks first and then runs with it on.
-            RunMode::Sandbox => sandboxed && !is_risky_command(command) && !needs_internet(command),
+            // Git's own records are closed inside it too: a commit asks,
+            // and then runs outside.
+            RunMode::Sandbox => sandboxed && !is_risky_command(command) && !needs_internet(command) && !needs_git_access(command),
             RunMode::Everything => !is_risky_command(command),
         }
     }
@@ -11657,8 +11781,14 @@ impl BlueprintPanel {
                                 // A command that needs the internet was asked about (or
                                 // allowed for good): it gets it, and still writes only
                                 // inside the project.
-                                let sandbox_rules = sandbox_rules.clone().map(|mut rules| {
-                                    if name == "run_command" && input["command"].as_str().is_some_and(needs_internet) {
+                                // A commit, a push or GitHub's own command line
+                                // can't work inside at all (Git's records are
+                                // read-only there, the sign-in out of reach): allowed,
+                                // it runs as it would in this person's own terminal.
+                                let command = input["command"].as_str().filter(|_| name == "run_command");
+                                let outside = command.is_some_and(runs_outside_box_once_allowed);
+                                let sandbox_rules = sandbox_rules.clone().filter(|_| !outside).map(|mut rules| {
+                                    if command.is_some_and(needs_internet) {
                                         rules.network = sandbox::SandboxNetPolicy::Unrestricted;
                                     }
                                     rules
@@ -13245,12 +13375,13 @@ impl BlueprintPanel {
         // Either this panel's agent or the Agent panel's wrote it.
         // Shared means done with: the file is free for the next agent. An
         // outside AI keeps its code until it says it is done.
+        // Freed here, told to the team below, after the file itself has
+        // gone out: a teammate's AI that is let in next must find the new
+        // code already there (it used to hear "free" first, and on a slower
+        // line start from the old code).
         if !outside_open {
             file_claims::release_local(cx, &path);
         }
-        // Tell teammates now rather than on the next presence tick, so an
-        // agent waiting on this file can go ahead right away.
-        self.sync_claims(cx);
         let written_by_agent = self.agent_written_paths.remove(&path);
         let written_in_chat = self.agent_path_chat.remove(&path);
         let edited_by_agent = collab_sync_indicator::take_agent_edited(cx, &path);
@@ -13258,6 +13389,8 @@ impl BlueprintPanel {
         let content: Arc<str> = content.into();
         let previous = self.team_versions.insert(path.clone(), content.clone());
         if previous.as_deref() == Some(content.as_ref()) {
+            // Nothing new to send: the team already has this code.
+            self.sync_claims(cx);
             self.set_file_sync(&path, FileSyncState::InSync, None, cx);
             if !automatic {
                 self.push_system_message(format!("{path} is already up to date for everyone.").into(), cx);
@@ -13268,6 +13401,7 @@ impl BlueprintPanel {
         self.note_local_save(&path, &content, previous.clone(), origin.clone(), cx);
         self.announced_intents.retain(|(announced, _, _)| *announced != path);
         let me = self.local_sender_id();
+        self.note_last_change(&path, &me, origin.as_deref());
         self.set_file_sync(&path, FileSyncState::InSync, Some(me), cx);
         self.sent_outlines.remove(&path);
         // Sending a version settles a conflict this person was holding.
@@ -13308,6 +13442,10 @@ impl BlueprintPanel {
             },
         };
         self.send_wire_message(message, cx);
+        // The code is on its way; now the team hears that it is free. Said
+        // at once rather than on the next presence tick, so an AI waiting
+        // for this file goes ahead right away.
+        self.sync_claims(cx);
         collab_sync_indicator::set_status(cx, path.clone(), CollabSyncState::Synced);
         // What an AI wrote is reported in the chat it was asked in.
         let back = written_in_chat.as_deref().and_then(|chat| self.enter_chat(chat));
@@ -13445,6 +13583,40 @@ impl BlueprintPanel {
         let Some((fs, root)) = self.project_root(cx) else {
             return;
         };
+        // The same project, opened one folder apart: fetching would build a
+        // second copy of it inside this one. It is said instead, once.
+        let mismatch = {
+            let paths: Vec<&str> =
+                entries.iter().map(|entry| entry.path.as_str()).filter(|path| !is_sensitive_path(path) && !build_leftover(path)).collect();
+            let root_name = root.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+            let top_folders: Vec<String> = std::fs::read_dir(&root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| !name.starts_with('.'))
+                .take(40)
+                .collect();
+            folder_mismatch(&paths, &root_name, &top_folders, |path| root.join(path).is_file())
+        };
+        if let Some(mismatch) = mismatch {
+            if self.folder_mismatch.as_ref() != Some(&mismatch) {
+                self.push_notice(NoticeTone::Problem, mismatch.words().into(), cx);
+                self.folder_mismatch = Some(mismatch);
+                if !self.sharing_paused {
+                    self.sharing_paused = true;
+                    self.refresh_live_editing(cx);
+                }
+                cx.notify();
+            }
+            return;
+        }
+        // The folders line up (again): what was paused for it goes on.
+        if self.folder_mismatch.take().is_some() && self.sharing_paused {
+            self.sharing_paused = false;
+            self.refresh_live_editing(cx);
+        }
         let mut candidates = Vec::new();
         let skip = std::mem::take(&mut self.catch_up_skip);
         for entry in entries {
@@ -13664,6 +13836,11 @@ impl BlueprintPanel {
             self.receive_shared_file(sender, path, content, cx);
             return;
         }
+        // The team's folder and this one are a level apart: written here,
+        // their file would start a second copy of the project.
+        if self.folder_mismatch.is_some() {
+            return;
+        }
         let Some((fs, root)) = self.project_root(cx) else {
             return;
         };
@@ -13674,6 +13851,10 @@ impl BlueprintPanel {
                 return;
             }
         };
+        // Until this version has landed, an AI of this person's that is
+        // given code in the file waits for it.
+        let arriving = file_claims::arriving(cx, &path);
+        self.fetch_arrivals.remove(&path);
         let content: Arc<str> = content.into();
         let replaced_team_version = self.team_versions.insert(path.clone(), content.clone());
         // With a save of this person's own not yet confirmed, the team's
@@ -13741,11 +13922,22 @@ impl BlueprintPanel {
             let needs_write = !keeps_local && local.as_deref() != Some(lands.as_ref());
             // Unsaved edits live in the editor, so a merge goes there (below)
             // as an ordinary edit rather than onto disk underneath it.
-            if needs_write && !(merged.is_some() && has_unsaved_edits) {
+            let written = needs_write && !(merged.is_some() && has_unsaved_edits);
+            if written {
                 let parent = abs_path.parent().context("file path has no parent")?;
                 fs.create_dir(parent).await?;
                 write_shared(&fs, &abs_path, &lands).await?;
+                // A copy of the file that is open here shows the new version
+                // now, not when the file watcher gets to it: the next AI to
+                // change this code reads it from there.
+                let shown = this.update(cx, |panel, cx| panel.reload_open_copy(&path, cx))?;
+                if let Some(shown) = shown {
+                    shown.await;
+                }
             }
+            // Landed, or kept back for this person to look at: either way
+            // nothing more is on its way.
+            drop(arriving);
             this.update(cx, |panel, cx| {
                 if let Some(merged) = &merged {
                     if has_unsaved_edits
@@ -13819,6 +14011,7 @@ impl BlueprintPanel {
                 };
                 panel.unsent_outlines.remove(&path);
                 panel.mirror_team_version(&path, (state == FileSyncState::ToReview).then(|| content.clone()), cx);
+                panel.note_last_change(&path, &sender, origin.as_deref());
                 panel.set_file_sync(&path, state, Some(sender.clone()), cx);
                 panel.acknowledge_file(&path, state != FileSyncState::ToReview, cx);
                 panel.push_conversation(
@@ -13841,6 +14034,46 @@ impl BlueprintPanel {
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    /// How long a teammate's file that was asked for whole counts as on
+    /// its way. Past this the fetch is taken as lost.
+    const FETCH_ARRIVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A teammate's file is being fetched whole. Until it lands, an AI of
+    /// this person's that is given code in it waits (`file_claims::arriving`).
+    fn note_fetching(&mut self, path: &str, cx: &mut Context<Self>) {
+        let fetch = self.next_fetch_arrival;
+        self.next_fetch_arrival += 1;
+        let arriving = file_claims::arriving(cx, path);
+        self.fetch_arrivals.insert(path.to_string(), (fetch, arriving));
+        let path = path.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Self::FETCH_ARRIVAL_WAIT).await;
+            this.update(cx, |panel, _| {
+                if panel.fetch_arrivals.get(&path).is_some_and(|(waiting, _)| *waiting == fetch) {
+                    panel.fetch_arrivals.remove(&path);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads a file that is open here again from disk, when it has no
+    /// unsaved edits. `None` when it isn't open or holds edits of its own.
+    fn reload_open_copy(&self, path: &str, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let (_, root) = self.project_root(cx)?;
+        let project = self.workspace.read_with(cx, |workspace, _| workspace.project().clone()).ok()?;
+        let project_path = project.read(cx).find_project_path(root.join(path), cx)?;
+        let buffer = project.read(cx).get_open_buffer(&project_path, cx)?;
+        if buffer.read(cx).is_dirty() {
+            return None;
+        }
+        let reloaded = buffer.update(cx, |buffer, cx| buffer.reload(cx));
+        Some(cx.background_spawn(async move {
+            reloaded.await.ok();
+        }))
     }
 
     /// Mirrors who is changing which file into the project panel's chips:
@@ -14218,6 +14451,44 @@ impl BlueprintPanel {
         self.team_claims = claims;
         self.refresh_file_editors(cx);
         cx.notify();
+    }
+
+    /// A new version of `path` reached the team just now, from `user_id`.
+    fn note_last_change(&mut self, path: &str, user_id: &str, origin: Option<&str>) {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
+        self.last_changes
+            .insert(path.to_string(), LastChange { user_id: user_id.to_string(), origin: origin.map(str::to_string), at });
+    }
+
+    /// On joining: who changed which file last, and when, from the session's
+    /// own history, so the files are in order from the first moment. Asked
+    /// once; every change after that is noted as it happens.
+    fn seed_last_changes(&mut self, cx: &mut Context<Self>) {
+        let Some((token, session_id)) = self.session_credentials() else {
+            return;
+        };
+        let branch = self.lane_branch();
+        cx.spawn(async move |this, cx| {
+            let versions = fetch_project_timeline(cx, token, session_id.clone(), branch).await?;
+            this.update(cx, |panel, cx| {
+                if panel.current_session_id.as_ref().map(|id| id.to_string()).as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                // Newest first: the first one met for a file is its newest.
+                // What was noted here meanwhile is newer still, and stays.
+                for version in versions {
+                    let Some(at) = epoch_seconds(&version.created_at) else {
+                        continue;
+                    };
+                    panel
+                        .last_changes
+                        .entry(version.path)
+                        .or_insert(LastChange { user_id: version.user_id, origin: version.origin, at });
+                }
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     fn record_team_change(&mut self, mut change: TeamChange) {
@@ -19240,14 +19511,19 @@ impl BlueprintPanel {
                             .filter(|content| file_patch::content_hash(content) == hash);
                         match content {
                             Some(content) => self.receive_team_file(sender, origin, path, content, cx),
-                            None => self.send_wire_message(
-                                BlueprintMessage::FileFetch {
-                                    path,
-                                    sender: Some(sender),
-                                    origin,
-                                },
-                                cx,
-                            ),
+                            None => {
+                                // Their new code comes whole instead: it is
+                                // on its way from this moment.
+                                self.note_fetching(&path, cx);
+                                self.send_wire_message(
+                                    BlueprintMessage::FileFetch {
+                                        path,
+                                        sender: Some(sender),
+                                        origin,
+                                    },
+                                    cx,
+                                )
+                            }
                         }
                     }
                 }
@@ -22995,6 +23271,8 @@ impl BlueprintPanel {
         // left is the work of people who have gone.
         items.extend(self.feed_runs(None, cx));
         items.push(self.render_files_section(true, cx).into_any_element());
+        // Then the files the team has, in the order they were changed.
+        items.extend(self.feed_synced_files(cx));
         if everyone || self.test_runs.last().is_some_and(|run| self.in_focus(&run.sender)) {
             items.extend(self.feed_tests(cx));
         }
@@ -23009,7 +23287,7 @@ impl BlueprintPanel {
         if everyone {
             items.extend(self.render_branches(cx));
             items.extend(self.render_decisions(cx));
-            items.push(self.feed_finished(cx));
+            items.extend(self.feed_finished(cx));
             items.extend(self.feed_reading(window, cx));
         }
         v_flex()
@@ -23551,9 +23829,9 @@ impl BlueprintPanel {
         let weak_panel = cx.weak_entity();
         let task_row = |task: &TeamTask, can_update: bool| {
             let (icon, color, now, next, next_label) = match task.status.as_str() {
-                "done" => (IconName::Check, Color::Success, "Done", "todo", "reopen"),
-                "in_progress" => (IconName::LoadCircle, Color::Accent, "Doing", "done", "mark done"),
-                _ => (IconName::Circle, Color::Muted, "To do", "in_progress", "start"),
+                "done" => (IconName::Check, Color::Success, "Done", "todo", "Reopen"),
+                "in_progress" => (IconName::LoadCircle, Color::Accent, "Doing", "done", "Mark done"),
+                _ => (IconName::Circle, Color::Muted, "To do", "in_progress", "Start"),
             };
             let id = task.id.clone();
             let row = Self::board_row(icon, color, task.title.clone(), task.status == "done")
@@ -23561,7 +23839,8 @@ impl BlueprintPanel {
             let row = if can_update {
                 row.cursor_pointer()
                     .hover(|style| style.bg(colors.ghost_element_hover))
-                    .tooltip(Tooltip::text(format!("{now} · click to {next_label}")))
+                    // The hover names what a click does, in a word or two.
+                    .tooltip(Tooltip::text(next_label))
                     .on_click(cx.listener(move |panel, _, _, cx| panel.set_task_status(id.clone(), next, cx)))
             } else {
                 row.tooltip(Tooltip::text(now))
@@ -23763,7 +24042,7 @@ impl BlueprintPanel {
                         .id(SharedString::from(format!("blueprint_board_run_{}_{}", run.user_id, run.run_id)))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors.ghost_element_hover))
-                        .tooltip(Tooltip::text(format!("{label} · see steps")))
+                        .tooltip(Tooltip::text(format!("{label} · steps")))
                         .on_click(cx.listener(move |panel, _, _, cx| {
                             panel.focused_person = Some(focus_id.clone());
                             cx.notify();
@@ -24267,96 +24546,168 @@ impl BlueprintPanel {
         )
     }
 
-    /// The last item: what's finished and what's in sync, folded; opening
-    /// it lists them as branches.
-    fn feed_finished(&self, cx: &Context<Self>) -> AnyElement {
+    /// The files the team has, newest change first, each with who changed
+    /// it and when (the owner of I, 2026-12-24: "it shall be in the
+    /// sequence", not a list by name at the bottom). The newest few show;
+    /// the rest are one click away.
+    fn feed_synced_files(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        const SHOWN: usize = 8;
         let colors = cx.theme().colors();
-        let done: Vec<&TeamTask> = self.task_board.tasks.iter().filter(|task| task.status == "done").collect();
-        let mut synced: Vec<&String> = self
+        let mut synced: Vec<(&String, Option<&LastChange>)> = self
             .file_sync
             .iter()
             .filter(|(path, status)| status.state == FileSyncState::InSync && !self.conflicts.contains_key(*path))
-            .map(|(path, _)| path)
+            .filter(|(path, status)| self.focused_person.as_deref().is_none_or(|person| self.file_is_persons(path, Some(status), person)))
+            .map(|(path, _)| (path, self.last_changes.get(path)))
             .collect();
-        synced.sort();
+        if synced.is_empty() {
+            return None;
+        }
+        synced.sort_by(|(path, change), (other_path, other)| newest_change_first((path, *change), (other_path, *other)));
+        let total = synced.len();
+        let all = self.show_all_synced;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
+        let line = colors.border_variant;
+        let rows: Vec<AnyElement> = synced
+            .iter()
+            .take(if all { total } else { SHOWN })
+            .map(|(path, change)| {
+                let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                let label = match change {
+                    Some(change) => {
+                        format!("{name} · {} · {}", self.author_label(&change.user_id, change.origin.as_deref()), time_ago(now.saturating_sub(change.at)))
+                    }
+                    None => name,
+                };
+                let versions_open = self.history_open.as_deref() == Some(path.as_str());
+                let (open_path, history_path) = (path.to_string(), path.to_string());
+                v_flex()
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("blueprint_synced_file_{path}")))
+                            .ml_1()
+                            .py_0p5()
+                            .gap_1p5()
+                            .border_l_1()
+                            .border_color(line)
+                            .child(div().w(gpui::px(10.)).h(gpui::px(1.)).bg(line))
+                            // Whose change it was, in their color.
+                            .child(match change {
+                                Some(change) => Indicator::dot().color(Color::Custom(self.person_color(&change.user_id, cx))).into_any_element(),
+                                None => Icon::new(IconName::File).size(IconSize::XSmall).color(Color::Muted).into_any_element(),
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(gpui::px(0.))
+                                    .child(Label::new(label).size(LabelSize::Small).color(Color::Muted).single_line().truncate()),
+                            )
+                            .cursor_pointer()
+                            .hover(|style| style.bg(colors.ghost_element_hover))
+                            .tooltip(Tooltip::text(format!("Open {path}")))
+                            .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx)))
+                            // A file in sync still has its versions.
+                            .child(
+                                IconButton::new(SharedString::from(format!("blueprint_synced_versions_{path}")), IconName::HistoryRerun)
+                                    .icon_size(IconSize::XSmall)
+                                    .icon_color(if versions_open { Color::Accent } else { Color::Muted })
+                                    .tooltip(Tooltip::text(if versions_open { "Hide versions" } else { "Versions" }))
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        cx.stop_propagation();
+                                        panel.toggle_file_history(&history_path, cx)
+                                    })),
+                            ),
+                    )
+                    .when(versions_open, |this| this.child(div().ml_5().child(self.render_file_history(path, cx))))
+                    .into_any_element()
+            })
+            .collect();
+        let more = (total > SHOWN).then(|| {
+            feed_branch(
+                if all { IconName::ChevronUp } else { IconName::ChevronDown },
+                Color::Muted,
+                if all { "Show fewer".to_string() } else { format!("{} more", total - SHOWN) },
+                cx,
+            )
+            .id("blueprint_synced_more")
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.ghost_element_hover))
+            .on_click(cx.listener(|panel, _, _, cx| {
+                panel.show_all_synced = !panel.show_all_synced;
+                cx.notify();
+            }))
+        });
+        Some(
+            v_flex()
+                .id("blueprint_feed_synced")
+                .relative()
+                .gap_0p5()
+                .child(rail_dot(cx.theme().status().success, false, colors.panel_background))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(Icon::new(IconName::Check).size(IconSize::XSmall).color(Color::Success))
+                        .child(Label::new(format!("{total} in sync")).size(LabelSize::Small).color(Color::Muted)),
+                )
+                .children(rows)
+                .children(more)
+                .into_any_element(),
+        )
+    }
+
+    /// The last item: the tasks that are finished, folded; opening it lists
+    /// them as branches. Nothing finished: no line.
+    fn feed_finished(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let colors = cx.theme().colors();
+        let done: Vec<&TeamTask> = self.task_board.tasks.iter().filter(|task| task.status == "done").collect();
+        if done.is_empty() {
+            return None;
+        }
         let open = self.show_done_tasks;
-        let text = match (done.len(), synced.len()) {
-            (0, 0) => "Nothing yet".to_string(),
-            (d, 0) => format!("{d} done"),
-            (0, f) => format!("{f} in sync"),
-            (d, f) => format!("{d} done · {f} in sync"),
-        };
-        let has_any = !done.is_empty() || !synced.is_empty();
-        v_flex()
-            .id("blueprint_feed_finished")
-            .relative()
-            .gap_0p5()
-            .child(rail_dot(cx.theme().status().success, false, colors.panel_background))
-            .child(
-                h_flex()
-                    .id("blueprint_feed_finished_head")
-                    .gap_1p5()
-                    .when(has_any, |this| this.cursor_pointer())
-                    .child(Icon::new(IconName::Check).size(IconSize::XSmall).color(if has_any { Color::Success } else { Color::Muted }))
-                    .child(Label::new(text).size(LabelSize::Small).color(Color::Muted))
-                    .when(has_any, |this| {
-                        this.child(
+        Some(
+            v_flex()
+                .id("blueprint_feed_finished")
+                .relative()
+                .gap_0p5()
+                .child(rail_dot(cx.theme().status().success, false, colors.panel_background))
+                .child(
+                    h_flex()
+                        .id("blueprint_feed_finished_head")
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .child(Icon::new(IconName::Check).size(IconSize::XSmall).color(Color::Success))
+                        .child(Label::new(format!("{} done", done.len())).size(LabelSize::Small).color(Color::Muted))
+                        .child(
                             Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
                                 .size(IconSize::XSmall)
                                 .color(Color::Muted),
                         )
-                    })
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel.show_done_tasks = !panel.show_done_tasks;
-                        cx.notify();
-                    })),
-            )
-            .when(open, |this| {
-                let may_lead = self.may_lead();
-                // A finished task can be reopened: marking it done by mistake
-                // must not be a one-way door.
-                this.children(done.iter().map(|task| {
-                    let is_mine = task.assignee.as_deref().is_some_and(|assignee| self.is_own_sender(assignee));
-                    let can_reopen = is_mine || may_lead;
-                    let id = task.id.clone();
-                    feed_branch(IconName::Check, Color::Success, task.title.clone(), cx)
-                        .id(SharedString::from(format!("blueprint_done_task_{}", task.id)))
-                        .when(can_reopen, |row| {
-                            row.cursor_pointer()
-                                .hover(|style| style.bg(colors.ghost_element_hover))
-                                .tooltip(Tooltip::text("Reopen"))
-                                .on_click(cx.listener(move |panel, _, _, cx| panel.set_task_status(id.clone(), "todo", cx)))
-                        })
-                        .when(!can_reopen, |row| row.tooltip(Tooltip::text("Done")))
-                }))
-                // A file in sync still has its versions: the arrow opens them.
-                .children(synced.iter().map(|path| {
-                    let name = path.rsplit('/').next().unwrap_or(path).to_string();
-                    let versions_open = self.history_open.as_deref() == Some(path.as_str());
-                    let (open_path, history_path) = (path.to_string(), path.to_string());
-                    v_flex()
-                        .child(
-                            feed_branch(IconName::File, Color::Muted, name, cx)
-                                .id(SharedString::from(format!("blueprint_synced_file_{path}")))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(colors.ghost_element_hover))
-                                .tooltip(Tooltip::text(format!("Open {path}")))
-                                .on_click(cx.listener(move |panel, _, window, cx| panel.open_project_file(&open_path, window, cx)))
-                                .child(
-                                    IconButton::new(SharedString::from(format!("blueprint_synced_versions_{path}")), IconName::HistoryRerun)
-                                        .icon_size(IconSize::XSmall)
-                                        .icon_color(if versions_open { Color::Accent } else { Color::Muted })
-                                        .tooltip(Tooltip::text(if versions_open { "Hide versions" } else { "Versions" }))
-                                        .on_click(cx.listener(move |panel, _, _, cx| {
-                                            cx.stop_propagation();
-                                            panel.toggle_file_history(&history_path, cx)
-                                        })),
-                                ),
-                        )
-                        .when(versions_open, |this| this.child(div().ml_5().child(self.render_file_history(path, cx))))
-                }))
-            })
-            .into_any_element()
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.show_done_tasks = !panel.show_done_tasks;
+                            cx.notify();
+                        })),
+                )
+                .when(open, |this| {
+                    let may_lead = self.may_lead();
+                    // A finished task can be reopened: marking it done by mistake
+                    // must not be a one-way door.
+                    this.children(done.iter().map(|task| {
+                        let is_mine = task.assignee.as_deref().is_some_and(|assignee| self.is_own_sender(assignee));
+                        let can_reopen = is_mine || may_lead;
+                        let id = task.id.clone();
+                        feed_branch(IconName::Check, Color::Success, task.title.clone(), cx)
+                            .id(SharedString::from(format!("blueprint_done_task_{}", task.id)))
+                            .when(can_reopen, |row| {
+                                row.cursor_pointer()
+                                    .hover(|style| style.bg(colors.ghost_element_hover))
+                                    .tooltip(Tooltip::text("Reopen"))
+                                    .on_click(cx.listener(move |panel, _, _, cx| panel.set_task_status(id.clone(), "todo", cx)))
+                            })
+                            .when(!can_reopen, |row| row.tooltip(Tooltip::text("Done")))
+                    }))
+                })
+                .into_any_element(),
+        )
     }
 
     /// The AI-written summary and the team plan: one folded line each.
@@ -25438,8 +25789,25 @@ impl BlueprintPanel {
 
     fn open_project_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, root)) = self.project_root(cx) else {
+            // Joined with no folder open: a click that does nothing reads
+            // as broken, so it says what is missing.
+            self.show_toast(NoticeTone::Info, "Open a folder first, then files open from here.".into(), cx);
             return;
         };
+        // The team's folder is a level above or below this one: the file
+        // is here under its own name, or outside this folder altogether.
+        let shifted = match &self.folder_mismatch {
+            Some(mismatch) => match mismatch.local_path(path) {
+                Some(local) => Some(local),
+                None => {
+                    let file = path.rsplit('/').next().unwrap_or(path);
+                    self.show_toast(NoticeTone::Info, format!("“{file}” is outside the folder you opened.").into(), cx);
+                    return;
+                }
+            },
+            None => None,
+        };
+        let path = shifted.as_deref().unwrap_or(path);
         let abs_path = root.join(path);
         if !abs_path.exists() {
             // A teammate's version this person hasn't taken yet: shown as
@@ -28533,7 +28901,7 @@ fn needs_internet(command: &str) -> bool {
         let second = words.get(1).copied().unwrap_or_default();
         let third = words.get(2).copied().unwrap_or_default();
         match first {
-            "curl" | "wget" | "brew" | "apt" | "apt-get" | "npx" | "bunx" | "pipx" | "uvx" => true,
+            "curl" | "wget" | "brew" | "apt" | "apt-get" | "npx" | "bunx" | "pipx" | "uvx" | "gh" => true,
             "pip" | "pip3" | "poetry" | "conda" | "gem" | "bundle" | "composer" => {
                 matches!(second, "install" | "add" | "update" | "upgrade" | "download" | "lock" | "sync")
             }
@@ -28548,6 +28916,33 @@ fn needs_internet(command: &str) -> bool {
             _ => false,
         }
     })
+}
+
+/// A command that changes Git's own records (a commit, a branch switch, a
+/// push) or goes to GitHub through its command line. The safety box keeps
+/// the project's `.git` read-only and the person's sign-in out of reach, so
+/// such a command can't work inside it: it asks first.
+fn needs_git_access(command: &str) -> bool {
+    shell_parts(command).is_some_and(|parts| parts.iter().any(|(_, part)| is_git_or_github(part) && !is_read_only_segment(part)))
+}
+
+/// `git …` or `gh …`, by any path to the program.
+fn is_git_or_github(part: &str) -> bool {
+    part.split_whitespace().next().is_some_and(|first| matches!(first.rsplit('/').next().unwrap_or(first), "git" | "gh"))
+}
+
+/// A command that, once its person has allowed it, runs outside the safety
+/// box, as it would in their own terminal: it needs Git or GitHub, and
+/// every part of it is Git, GitHub, a change of folder or something that
+/// only reads. Chained with any other program it stays inside the box,
+/// where that program can do no harm (and the Git part is refused).
+fn runs_outside_box_once_allowed(command: &str) -> bool {
+    needs_git_access(command)
+        && shell_parts(command).is_some_and(|parts| {
+            parts.iter().all(|(_, part)| {
+                is_git_or_github(part) || part.split_whitespace().next() == Some("cd") || is_read_only_segment(part)
+            })
+        })
 }
 
 fn is_risky_command(command: &str) -> bool {
@@ -29932,12 +30327,14 @@ fn calls_for(change: &breaking_changes::SignatureChange, calls: &[breaking_chang
         .collect()
 }
 
-/// A command for Windows PowerShell 5.1, the one every Windows comes with.
-/// It knows no `&&` or `||` between commands (PowerShell 7 does), and AIs
-/// write them all the time, so a chain is spelled out here: `a && b` runs
-/// `b` when `a` went well, `a || b` when it didn't, and the whole ends with
-/// the failure's exit code. A command without a chain is left as it is.
-fn chain_for_old_powershell(command: &str) -> String {
+/// A command for PowerShell. The one every Windows comes with (5.1) knows
+/// no `&&` or `||` between commands, and the newer one (7) knows them but
+/// refuses some of what AIs write after them (`cat plan.md && exit 3`: "The
+/// term 'exit' is not recognized"). AIs write such chains all the time, so
+/// for both a chain is spelled out here: `a && b` runs `b` when `a` went
+/// well, `a || b` when it didn't, and the whole ends with the failure's
+/// exit code. A command without a chain is left as it is.
+fn chain_for_powershell(command: &str) -> String {
     // The pieces between `&&` and `||`, outside quotes.
     let mut pieces: Vec<(Option<&str>, String)> = Vec::new();
     let (mut piece, mut joined_by) = (String::new(), None);
@@ -29982,12 +30379,10 @@ async fn run_shell_command(
 ) -> AgentToolResult {
     let short_command: String = command.chars().take(60).collect();
     // PowerShell on Windows, the POSIX shell elsewhere. The newest PowerShell
-    // there is: the one every Windows comes with knows no `&&`, so for it a
-    // chain is spelled out.
+    // there is, with a chain of commands spelled out for it either way.
     let (program, args) = if cfg!(windows) {
         let shell = util::shell::get_windows_system_shell();
-        let is_new = std::path::Path::new(&shell).file_stem().is_some_and(|name| name.eq_ignore_ascii_case("pwsh"));
-        let command = if is_new { command.to_string() } else { chain_for_old_powershell(command) };
+        let command = chain_for_powershell(command);
         (shell, vec!["-NoProfile".to_string(), "-NonInteractive".to_string(), "-Command".to_string(), command])
     } else {
         ("sh".to_string(), vec!["-c".to_string(), command.to_string()])
@@ -30987,6 +31382,7 @@ async fn run_blueprint_connection(
         collab_sync_indicator::set_session_active(cx, true);
         panel.outgoing = Some(outgoing_tx);
         panel.track_all_open_files(cx);
+        panel.seed_last_changes(cx);
         // Tell the session what we're looking at right away, not only after
         // the next tab switch.
         panel.last_broadcast_path = None;
@@ -34013,41 +34409,141 @@ mod tests {
     }
 
     #[test]
+    fn the_same_project_opened_one_folder_apart_is_noticed() {
+        // What this person has on disk, by name from their own folder.
+        let mine = ["requirements.txt", "README.md", "backend/main.py", "frontend/index.html", "ml/train.py"];
+        let has = |path: &str| mine.contains(&path);
+        let no_folders: Vec<String> = Vec::new();
+
+        // The team opened the folder that holds "shop": every name of theirs
+        // has "shop/" in front, plus two files of the folder above.
+        let above = ["shop/requirements.txt", "shop/README.md", "shop/backend/main.py", "shop/frontend/index.html", "notes.md", "risks.md"];
+        let found = folder_mismatch(&above, "shop", &no_folders, has);
+        assert_eq!(found, Some(FolderMismatch::TeamIsAbove { folder: "shop".to_string() }));
+        let found = found.unwrap();
+        assert_eq!(found.local_path("shop/backend/main.py").as_deref(), Some("backend/main.py"));
+        assert_eq!(found.local_path("notes.md"), None, "a file of the folder above isn't in this one");
+        assert_eq!(found.local_path("shopping/list.md"), None);
+        assert!(found.words().contains("one folder up") && found.words().contains("Syncing is paused"));
+
+        // The other way round: this person opened the folder above, the
+        // team the project itself.
+        let outer = ["shop/requirements.txt", "shop/README.md", "shop/backend/main.py", "shop/ml/train.py", "notes.md"];
+        let has_outer = |path: &str| outer.contains(&path);
+        let team = ["requirements.txt", "README.md", "backend/main.py", "ml/train.py"];
+        let folders = vec!["docs".to_string(), "shop".to_string()];
+        let found = folder_mismatch(&team, "work", &folders, has_outer);
+        assert_eq!(found, Some(FolderMismatch::TeamIsInside { folder: "shop".to_string() }));
+        assert_eq!(found.unwrap().local_path("backend/main.py").as_deref(), Some("shop/backend/main.py"));
+
+        // The folders line up: most of the team's files are here as named.
+        let same = ["requirements.txt", "README.md", "backend/main.py", "frontend/index.html", "new/file.py"];
+        assert_eq!(folder_mismatch(&same, "shop", &no_folders, has), None);
+        // A new teammate's empty folder, or another project: nothing to say.
+        assert_eq!(folder_mismatch(&above, "shop", &no_folders, |_| false), None);
+        assert_eq!(folder_mismatch(&["a.py", "b.py", "c.py", "d.py"], "shop", &folders, has), None);
+        // Too few files to tell.
+        assert_eq!(folder_mismatch(&["shop/README.md", "shop/requirements.txt"], "shop", &no_folders, has), None);
+    }
+
+    #[test]
+    fn files_are_listed_in_the_order_they_were_changed() {
+        let change = |who: &str, at: u64| LastChange { user_id: who.to_string(), origin: None, at };
+        let (abhay, me, rishabh) = (change("u-abhay", 100), change("u-me", 200), change("u-rishabh", 300));
+        let names: Vec<String> = ["tokens.css", "main.py", "model.py", "README.md", "about.md"].iter().map(|name| name.to_string()).collect();
+        let mut files = vec![
+            (&names[3], None),
+            (&names[0], Some(&abhay)),
+            (&names[2], Some(&rishabh)),
+            (&names[4], None),
+            (&names[1], Some(&me)),
+        ];
+        files.sort_by(|a, b| newest_change_first(*a, *b));
+        let order: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        // Rishabh's was last, so it leads; then mine; then Abhay's. Files
+        // nobody is known to have changed follow, by name.
+        assert_eq!(order, ["model.py", "main.py", "tokens.css", "README.md", "about.md"]);
+    }
+
+    #[test]
+    fn a_commit_or_a_push_asks_first_and_then_runs_outside_the_box() {
+        // Only looking at Git's records works inside the box: nothing to ask.
+        for reading in ["git status", "git log --oneline | head -5", "git diff HEAD~1", "ls && git show HEAD"] {
+            assert!(!needs_git_access(reading), "{reading}");
+            assert!(!runs_outside_box_once_allowed(reading), "{reading}");
+        }
+        // Changing them, or going to GitHub, can't work inside it.
+        for writing in [
+            "git add -A",
+            "git commit -m \"first\"",
+            "git init",
+            "git checkout -b prices",
+            "git pull",
+            "git push -u origin main",
+            "/usr/bin/git commit -m x",
+            "gh repo create shop --private --source=. --push",
+            "gh auth status",
+            "cd shop && git add . && git commit -m \"prices\" && git push",
+            "git status && git add -A",
+        ] {
+            assert!(needs_git_access(writing), "{writing}");
+            assert!(runs_outside_box_once_allowed(writing), "{writing}");
+        }
+        // Chained with another program, it asks but stays inside: that
+        // program gets no way out by riding along with a commit.
+        for mixed in ["npm test && git commit -m ok", "git add . ; python3 deploy.py", "git pull && make install"] {
+            assert!(needs_git_access(mixed), "{mixed}");
+            assert!(!runs_outside_box_once_allowed(mixed), "{mixed}");
+        }
+        // Nothing to do with Git.
+        for other in ["npm test", "echo git commit", "cat .gitignore"] {
+            assert!(!needs_git_access(other), "{other}");
+        }
+        assert!(needs_internet("gh pr create --fill"));
+    }
+
+    #[test]
     fn a_chain_of_commands_is_spelled_out_for_the_powershell_every_windows_has() {
         // Nothing to spell out: left exactly as it was.
         for plain in ["git status", "echo \"a && b\"", "echo 'x || y'", "dir | findstr cart", "git log 2>&1"] {
-            assert_eq!(chain_for_old_powershell(plain), plain);
+            assert_eq!(chain_for_powershell(plain), plain);
         }
-        let chain = chain_for_old_powershell("cd shop && npm test || echo failed");
+        let chain = chain_for_powershell("cd shop && npm test || echo failed");
         assert_eq!(
             chain,
             "cd shop; $iWentWell = $?; if ($iWentWell) { npm test; $iWentWell = $? }; if (-not $iWentWell) { echo failed; $iWentWell = $? }; \
              if (-not $iWentWell) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"
         );
         // A chain cut short is the shell's to complain about.
-        assert_eq!(chain_for_old_powershell("npm test &&"), "npm test &&");
+        assert_eq!(chain_for_powershell("npm test &&"), "npm test &&");
     }
 
-    // The same, run for real by the PowerShell every Windows comes with.
+    // The same, run for real: by the PowerShell every Windows comes with,
+    // and by the newer one where it is installed.
     #[cfg(windows)]
     #[test]
-    fn the_powershell_every_windows_has_runs_a_spelled_out_chain() {
-        let run = |command: &str| {
-            let output = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &chain_for_old_powershell(command)])
-                .output()
-                .expect("Windows PowerShell runs");
-            (output.status.code(), String::from_utf8_lossy(&output.stdout).to_string())
-        };
-        let (code, said) = run("echo one && exit 3");
-        assert_eq!(code, Some(3), "{said}");
-        assert!(said.contains("one"), "{said}");
-        let (code, said) = run("cmd /c exit 2 && echo never");
-        assert_eq!(code, Some(2), "{said}");
-        assert!(!said.contains("never"), "{said}");
-        let (code, said) = run("cmd /c exit 2 || echo rescued");
-        assert_eq!(code, Some(0), "{said}");
-        assert!(said.contains("rescued"), "{said}");
+    fn every_powershell_runs_a_spelled_out_chain() {
+        for shell in ["powershell.exe", "pwsh.exe"] {
+            let run = |command: &str| {
+                std::process::Command::new(shell)
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &chain_for_powershell(command)])
+                    .output()
+                    .ok()
+                    .map(|output| (output.status.code(), String::from_utf8_lossy(&output.stdout).to_string()))
+            };
+            let Some((code, said)) = run("echo one && exit 3") else {
+                assert_ne!(shell, "powershell.exe", "Windows PowerShell runs");
+                continue;
+            };
+            assert_eq!(code, Some(3), "{shell}: {said}");
+            assert!(said.contains("one"), "{shell}: {said}");
+            let (code, said) = run("cmd /c exit 2 && echo never").expect("ran a moment ago");
+            assert_eq!(code, Some(2), "{shell}: {said}");
+            assert!(!said.contains("never"), "{shell}: {said}");
+            let (code, said) = run("cmd /c exit 2 || echo rescued").expect("ran a moment ago");
+            assert_eq!(code, Some(0), "{shell}: {said}");
+            assert!(said.contains("rescued"), "{shell}: {said}");
+        }
     }
 
     #[test]

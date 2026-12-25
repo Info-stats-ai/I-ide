@@ -11,6 +11,7 @@ use futures::{FutureExt as _, channel::oneshot, future::BoxFuture};
 use gpui::{App, Global, SharedString};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Which of this user's own agents holds a file.
@@ -167,13 +168,91 @@ pub fn confirm_claim(cx: &mut App, path: &str, symbols: &[String], agent: LocalA
     }
     let answer = confirm(cx, path.to_string(), symbols.to_vec(), agent);
     let timeout = cx.background_executor().timer(CONFIRM_TIMEOUT);
+    let arrivals = cx.default_global::<Arrivals>().0.clone();
+    let late = cx.background_executor().timer(ARRIVAL_TIMEOUT);
+    let path = path.to_string();
     async move {
-        futures::select_biased! {
+        let answer = futures::select_biased! {
             answer = answer.fuse() => answer.unwrap_or(ClaimAnswer::Unconfirmed),
             _ = timeout.fuse() => ClaimAnswer::Unconfirmed,
+        };
+        if answer != ClaimAnswer::Granted {
+            return answer;
+        }
+        // The code is free because a teammate just finished with it, and
+        // their version of the file may still be landing in this copy. The
+        // agent starts from that version, never from the one it replaces.
+        let landed = arrivals.lock().ok().and_then(|mut arrivals| {
+            let (_, waiting) = arrivals.get_mut(&path)?;
+            let (landed, wait) = oneshot::channel();
+            waiting.push(landed);
+            Some(wait)
+        });
+        let Some(landed) = landed else {
+            return ClaimAnswer::Granted;
+        };
+        futures::select_biased! {
+            _ = landed.fuse() => ClaimAnswer::Granted,
+            _ = late.fuse() => ClaimAnswer::Unconfirmed,
         }
     }
     .boxed()
+}
+
+/// How long an agent that was given some code waits for a teammate's
+/// version of that file, already on its way, to land in this copy. Landing
+/// is a merge and a write, a few milliseconds; past this something is wrong
+/// and the agent's change waits for its owner's look.
+pub const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Files a teammate's version is landing in right now: how many are on
+/// their way, and who waits for the last of them. Shared, so a wait can go
+/// on without the app in hand.
+type Landing = Arc<Mutex<HashMap<String, (usize, Vec<oneshot::Sender<()>>)>>>;
+
+#[derive(Default)]
+struct Arrivals(Landing);
+
+impl Global for Arrivals {}
+
+/// Held while a teammate's version of a file is landing in this copy.
+/// Dropping it, however the landing ended, lets waiting agents go on.
+pub struct Arriving {
+    landing: Landing,
+    path: String,
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        let Ok(mut landing) = self.landing.lock() else {
+            return;
+        };
+        if let Some((count, _)) = landing.get_mut(&self.path) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                // The waiters' senders go with the entry: each wait ends.
+                landing.remove(&self.path);
+            }
+        }
+    }
+}
+
+/// A teammate's version of `path` reached this app and is being merged and
+/// written. Until the returned guard is dropped, an agent given code in
+/// that file waits for it (see `confirm_claim`).
+pub fn arriving(cx: &mut App, path: &str) -> Arriving {
+    let landing = cx.default_global::<Arrivals>().0.clone();
+    if let Ok(mut landing) = landing.lock() {
+        landing.entry(path.to_string()).or_default().0 += 1;
+    }
+    Arriving { landing, path: path.to_string() }
+}
+
+/// Whether a teammate's version of `path` is landing right now.
+pub fn is_arriving(cx: &App, path: &str) -> bool {
+    cx.try_global::<Arrivals>()
+        .and_then(|arrivals| arrivals.0.lock().ok().map(|landing| landing.contains_key(path)))
+        .unwrap_or(false)
 }
 
 /// Records that the server gave `agent` these definitions of `path`.
@@ -455,6 +534,79 @@ pub fn clear_claims(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn an_agent_given_code_waits_for_the_teammates_version_to_land(cx: &mut gpui::TestAppContext) {
+        let agent = LocalAgent::AgentPanel { thread: 1 };
+        let symbols = vec!["Cart.checkout".to_string()];
+        let replies: Rc<std::cell::RefCell<Vec<oneshot::Sender<ClaimAnswer>>>> = Rc::default();
+        cx.update(|cx| {
+            let replies = replies.clone();
+            set_confirmer(
+                cx,
+                7,
+                Rc::new(move |_cx: &mut App, _path: String, _symbols: Vec<String>, _agent: LocalAgent| {
+                    let (reply, answer) = oneshot::channel();
+                    replies.borrow_mut().push(reply);
+                    answer
+                }),
+            )
+        });
+        let executor = cx.foreground_executor().clone();
+        let finished = |answer: BoxFuture<'static, ClaimAnswer>| {
+            let done = Rc::new(std::cell::RefCell::new(None));
+            let task = executor.spawn({
+                let done = done.clone();
+                async move { *done.borrow_mut() = Some(answer.await) }
+            });
+            (done, task)
+        };
+
+        // Alice's version of the file is landing, twice over, when the
+        // server says the function is free.
+        let (first, second) = cx.update(|cx| (arriving(cx, "cart.py"), arriving(cx, "cart.py")));
+        assert!(cx.update(|cx| is_arriving(cx, "cart.py")));
+        let (done, _task) = finished(cx.update(|cx| confirm_claim(cx, "cart.py", &symbols, agent)));
+        replies.borrow_mut().remove(0).send(ClaimAnswer::Granted).ok();
+        cx.run_until_parked();
+        assert_eq!(*done.borrow(), None, "granted by the server, but the new code isn't here yet");
+        drop(first);
+        cx.run_until_parked();
+        assert_eq!(*done.borrow(), None, "a second version is still landing");
+        drop(second);
+        cx.run_until_parked();
+        assert_eq!(*done.borrow(), Some(ClaimAnswer::Granted));
+        assert!(!cx.update(|cx| is_arriving(cx, "cart.py")));
+
+        // Another file landing holds nobody up.
+        let other = cx.update(|cx| arriving(cx, "prices.py"));
+        let (done, _task) = finished(cx.update(|cx| confirm_claim(cx, "cart.py", &["Cart.add".to_string()], agent)));
+        replies.borrow_mut().remove(0).send(ClaimAnswer::Granted).ok();
+        cx.run_until_parked();
+        assert_eq!(*done.borrow(), Some(ClaimAnswer::Granted));
+        drop(other);
+
+        // A version that never lands: the agent goes ahead, but its change
+        // waits for its owner's look.
+        let stuck = cx.update(|cx| arriving(cx, "cart.py"));
+        let (done, _task) = finished(cx.update(|cx| confirm_claim(cx, "cart.py", &["Cart.total".to_string()], agent)));
+        replies.borrow_mut().remove(0).send(ClaimAnswer::Granted).ok();
+        cx.run_until_parked();
+        assert_eq!(*done.borrow(), None);
+        cx.executor().advance_clock(ARRIVAL_TIMEOUT + Duration::from_millis(10));
+        cx.run_until_parked();
+        assert_eq!(*done.borrow(), Some(ClaimAnswer::Unconfirmed));
+        drop(stuck);
+
+        // A refusal is never held up.
+        let landing = cx.update(|cx| arriving(cx, "cart.py"));
+        let taken = Conflict { holder: "Bob's AI".into(), symbols: symbols.clone(), teammate: true };
+        let (done, _task) = finished(cx.update(|cx| confirm_claim(cx, "cart.py", &["Cart.tax".to_string()], agent)));
+        replies.borrow_mut().remove(0).send(ClaimAnswer::Taken(taken.clone())).ok();
+        cx.run_until_parked();
+        assert_eq!(*done.borrow(), Some(ClaimAnswer::Taken(taken)));
+        drop(landing);
+    }
 
     #[gpui::test]
     async fn the_server_decides_who_gets_the_code(cx: &mut gpui::TestAppContext) {

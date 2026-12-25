@@ -318,6 +318,35 @@ mod tests {
     }
 
     #[test]
+    fn an_ai_with_a_terminal_is_told_to_do_git_and_github_itself() {
+        let project = prompt_store::ProjectContext::default();
+        let render = |tool: &str, sandboxing: bool| {
+            SystemPromptTemplate {
+                project: &project,
+                available_tools: vec![tool.to_string().into()],
+                model_name: Some("test-model".to_string()),
+                date: "2026-01-01".to_string(),
+                user_agents_md: None,
+                sandboxing,
+                is_linux: false,
+                is_windows: false,
+            }
+            .render(&Templates::new())
+            .unwrap()
+        };
+        // In the sandbox it asks for the way out instead of saying it can't.
+        let boxed = render("terminal", true);
+        assert!(boxed.contains("## Git and GitHub"));
+        assert!(boxed.contains("Never answer that you cannot reach GitHub"));
+        assert!(boxed.contains("Request `unsandboxed: true` on that `terminal` call"));
+        // No sandbox: the same rule, without the way out of one.
+        let open = render("terminal", false);
+        assert!(open.contains("## Git and GitHub") && !open.contains("unsandboxed"));
+        // An AI that can't run commands isn't told to.
+        assert!(!render("echo", true).contains("## Git and GitHub"));
+    }
+
+    #[test]
     fn test_system_prompt_omits_sandbox_section_when_terminal_tool_unavailable() {
         // A profile can disable the terminal tool entirely; the prompt must not
         // describe a sandboxed `terminal` tool the model doesn't have.
