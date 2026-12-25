@@ -1525,7 +1525,7 @@ pub async fn run(
         };
     let resumed = request.resume.is_some();
     let (session, project_file) = if let Some(kept) = request.resume.clone() {
-        say("Picking up the cloud run from before…");
+        say("Picking up the cloud task from before…");
         // Ended meanwhile (from another computer, or by the service): there
         // is nothing to bring back, and the record goes.
         if let Err(error) = api.get(&format!("/sessions/{}", kept.session)).await

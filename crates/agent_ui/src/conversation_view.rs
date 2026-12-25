@@ -1809,10 +1809,10 @@ impl ConversationView {
                     format!("Upgrade {}", self.agent.agent_id()).into()
                 }
                 LoadError::FailedToInstall(_) => {
-                    format!("Failed to Install {}", self.agent.agent_id()).into()
+                    format!("Couldn't install {}", self.agent.agent_id()).into()
                 }
-                LoadError::Exited { .. } => format!("{} Exited", self.agent.agent_id()).into(),
-                LoadError::Other(_) => format!("Error Loading {}", self.agent.agent_id()).into(),
+                LoadError::Exited { .. } => format!("{} stopped", self.agent.agent_id()).into(),
+                LoadError::Other(_) => format!("Couldn't open {}", self.agent.agent_id()).into(),
             },
         }
     }
@@ -2670,7 +2670,7 @@ impl ConversationView {
         if pending_auth_method.is_some() {
             return Callout::new()
                 .icon(IconName::Info)
-                .title(format!("Authenticating to {}…", agent_display_name))
+                .title(format!("Signing in to {}…", agent_display_name))
                 .actions_slot(
                     Icon::new(IconName::ArrowCircle)
                         .size(IconSize::Small)
@@ -2683,7 +2683,7 @@ impl ConversationView {
 
         Callout::new()
             .icon(IconName::Info)
-            .title(format!("Authenticate to {}", agent_display_name))
+            .title(format!("Sign in to {}", agent_display_name))
             .when(auth_methods.len() == 1, |this| {
                 this.actions_slot(auth_buttons())
             })
@@ -2693,7 +2693,7 @@ impl ConversationView {
                     .map(|this| {
                         if show_fallback_description {
                             this.child(
-                                Label::new("Choose one of the following authentication options:")
+                                Label::new("Choose how to sign in:")
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             )
@@ -3090,7 +3090,7 @@ impl ConversationView {
             }
             LoadError::FailedToInstall(msg) => ("Failed to Install", msg.to_string()),
             LoadError::Exited { status, stderr } => {
-                let mut message = format!("Server exited with status {status}");
+                let mut message = format!("It stopped unexpectedly ({status}).");
                 if let Some(stderr) = stderr {
                     message.push_str("\n");
                     message.push_str(stderr);
@@ -3124,7 +3124,7 @@ impl ConversationView {
             .gap_1()
             .child(
                 Button::new("retry-agent-launch", "Retry")
-                    .tooltip(Tooltip::text("Try to restart the agent"))
+                    .tooltip(Tooltip::text("Restart"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.retry_connection(window, cx);
                     })),
@@ -3715,14 +3715,14 @@ fn native_available_skills(
 
 fn placeholder_text(agent_name: &str, has_commands: bool) -> String {
     if agent_name == agent::ZED_AGENT_ID.as_ref() {
-        "Message your agent — @ to add files, / for commands".to_string()
+        "Ask your AI… @ adds a file, / shows commands".to_string()
     } else if has_commands {
         format!(
-            "Message {} — @ to include context, / for commands",
+            "Message {}… @ adds a file, / shows commands",
             agent_name
         )
     } else {
-        format!("Message {} — @ to include context", agent_name)
+        format!("Message {}… @ adds a file", agent_name)
     }
 }
 
@@ -6482,7 +6482,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             placeholder,
-            Some("Message Test — @ to include context, / for commands".to_string())
+            Some("Message Test… @ adds a file, / shows commands".to_string())
         );
 
         message_editor.update_in(cx, |editor, window, cx| {
@@ -6779,7 +6779,7 @@ pub(crate) mod tests {
             let title = view.title(cx);
             assert_eq!(
                 title.as_ref(),
-                "Error Loading Codex CLI",
+                "Couldn't open Codex CLI",
                 "Tab title should show the agent name with an error prefix"
             );
             match &view.server_state {
@@ -10708,7 +10708,7 @@ pub(crate) mod tests {
             gpui::Modifiers::default(),
         );
         let copy_response = cx
-            .debug_bounds("MENU_ITEM-Copy This Agent Response")
+            .debug_bounds("MENU_ITEM-Copy answer")
             .expect("Copy This Agent Response");
         cx.simulate_click(copy_response.center(), gpui::Modifiers::default());
         let copied = cx
@@ -10829,7 +10829,7 @@ pub(crate) mod tests {
         );
         assert!(cx.debug_bounds("MENU_ITEM-Copy Link").is_none());
         assert!(
-            cx.debug_bounds("MENU_ITEM-Copy This Agent Response")
+            cx.debug_bounds("MENU_ITEM-Copy answer")
                 .is_some()
         );
     }

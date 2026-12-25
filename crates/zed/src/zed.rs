@@ -8304,7 +8304,7 @@ mod tests {
         cx.update(|cx| reload_keymaps(cx, Vec::new()));
         cx.update(|cx| {
             assert!(
-                has_view_item(cx, "Agent Panel"),
+                has_view_item(cx, "AI Chat"),
                 "expected Agent Panel in the View menu when AI is enabled"
             );
             assert!(
@@ -8325,7 +8325,7 @@ mod tests {
         });
         cx.update(|cx| {
             assert!(
-                !has_view_item(cx, "Agent Panel"),
+                !has_view_item(cx, "AI Chat"),
                 "expected Agent Panel to be removed from the View menu after disabling AI"
             );
             assert!(
@@ -8344,7 +8344,7 @@ mod tests {
         cx.update(|cx| reload_keymaps(cx, Vec::new()));
         cx.update(|cx| {
             assert!(
-                has_view_item(cx, "Agent Panel"),
+                has_view_item(cx, "AI Chat"),
                 "expected Agent Panel back in the View menu after re-enabling AI"
             );
             assert!(
@@ -8361,7 +8361,7 @@ mod tests {
         cx.update(|cx| reload_keymaps(cx, Vec::new()));
         cx.update(|cx| {
             assert!(
-                has_view_item(cx, "Agent Panel"),
+                has_view_item(cx, "AI Chat"),
                 "expected Agent Panel before disabling AI"
             );
             assert!(
@@ -8406,7 +8406,7 @@ mod tests {
 
         cx.update(|cx| {
             assert!(
-                !has_view_item(cx, "Agent Panel"),
+                !has_view_item(cx, "AI Chat"),
                 "expected Agent Panel removed even though the keymap file is malformed"
             );
             assert!(
@@ -8428,7 +8428,7 @@ mod tests {
 
         cx.update(|cx| {
             assert!(
-                has_view_item(cx, "Agent Panel"),
+                has_view_item(cx, "AI Chat"),
                 "expected Agent Panel added back even though the keymap file is malformed"
             );
             assert!(

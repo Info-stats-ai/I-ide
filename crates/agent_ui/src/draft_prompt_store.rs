@@ -181,7 +181,7 @@ pub fn empty_draft_placeholder_label(
     };
 
     if agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
-        return "New thread".into();
+        return "New chat".into();
     }
     format!("New {} Thread", agent_name).into()
 }

@@ -197,7 +197,7 @@ impl ApplicationMenu {
                         .icon_size(IconSize::Small)
                         .tab_index(0isize)
                         .aria_label("Application menu"),
-                        Tooltip::text("Open Application Menu"),
+                        Tooltip::text("Menu"),
                     )
                     .with_handle(handle),
             )
@@ -424,7 +424,7 @@ mod tests {
         let mut items = Vec::new();
         if include_agent_panel {
             items.push(MenuItem::action(
-                "Agent Panel",
+                "AI Chat",
                 OpenApplicationMenu(String::new()),
             ));
         }
@@ -443,12 +443,12 @@ mod tests {
     #[test]
     fn test_build_entries_reflects_current_menu_data() {
         let with_agent_panel =
-            ApplicationMenu::build_entries(vec![owned_menu("View", "Agent Panel")]);
-        assert!(has_item(&with_agent_panel, "View", "Agent Panel"));
+            ApplicationMenu::build_entries(vec![owned_menu("View", "AI Chat")]);
+        assert!(has_item(&with_agent_panel, "View", "AI Chat"));
 
         let without_agent_panel =
             ApplicationMenu::build_entries(vec![owned_menu("View", "Diagnostics")]);
-        assert!(!has_item(&without_agent_panel, "View", "Agent Panel"));
+        assert!(!has_item(&without_agent_panel, "View", "AI Chat"));
     }
 
     #[gpui::test]
@@ -472,7 +472,7 @@ mod tests {
         assert!(app_menu.read_with(cx, |app_menu, _| has_item(
             &app_menu.entries,
             "View",
-            "Agent Panel"
+            "AI Chat"
         )));
 
         assert!(app_menu.read_with(cx, |app_menu, _| has_item(
@@ -491,7 +491,7 @@ mod tests {
             !app_menu.read_with(cx, |app_menu, _| has_item(
                 &app_menu.entries,
                 "View",
-                "Agent Panel"
+                "AI Chat"
             )),
             "expected Agent Panel is not in the View menu"
         );
@@ -510,7 +510,7 @@ mod tests {
         assert!(app_menu.read_with(cx, |app_menu, _| has_item(
             &app_menu.entries,
             "View",
-            "Agent Panel"
+            "AI Chat"
         )));
         assert!(app_menu.read_with(cx, |app_menu, _| has_item(
             &app_menu.entries,

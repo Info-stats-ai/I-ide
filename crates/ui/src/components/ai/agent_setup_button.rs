@@ -68,7 +68,7 @@ impl Component for AgentSetupButton {
             "Default",
             AgentSetupButton::new("preview")
                 .icon(Icon::new(IconName::ZedAgent))
-                .name("I-IDE Agent")
+                .name("I's AI")
                 .into_any_element(),
         )
         .into_any_element()

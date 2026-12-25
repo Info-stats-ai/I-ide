@@ -24,7 +24,7 @@ const CALLS_AT_ONCE: usize = 4;
 const MAX_PROMPT_CHARS: usize = 400_000;
 const MAX_ANSWER_TOKENS: u64 = 4096;
 
-const USES_YOUR_KEY: &str = "In sessions you own, the team's AI (assigning tasks, summaries, triage and @agent) runs on your AI key, on its cheapest model. It stops at the session's daily limit.";
+const USES_YOUR_KEY: &str = "In your sessions, the team's AI runs on your AI account, at its cheapest setting, up to a daily limit.";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CallMessage {

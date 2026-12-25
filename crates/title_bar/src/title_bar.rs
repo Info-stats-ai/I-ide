@@ -375,7 +375,7 @@ impl Render for TitleBar {
                     IconButton::new("customize-layout", IconName::Layout)
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
-                        .tooltip(Tooltip::text("Customize layout"))
+                        .tooltip(Tooltip::text("Layout"))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(zed_actions::CustomizeLayout), cx);
                         }),
@@ -1002,9 +1002,9 @@ impl TitleBar {
                         ),
                     move |_window, cx| {
                         Tooltip::with_meta(
-                            "Worktree",
+                            "Working copy",
                             Some(&zed_actions::git::Worktree),
-                            format!("Currently In Use: {}", worktree_label),
+                            format!("{}", worktree_label),
                             cx,
                         )
                     },
@@ -1055,12 +1055,12 @@ impl TitleBar {
                     })
                     .trigger_with_tooltip(trigger, move |_window, cx| {
                         let meta = if is_detached_head {
-                            format!("Detached HEAD: {}", branch_tooltip_label)
+                            format!("Not on a branch: {}", branch_tooltip_label)
                         } else {
-                            format!("Currently Checked Out: {}", branch_tooltip_label)
+                            format!("On {}", branch_tooltip_label)
                         };
                         Tooltip::with_meta(
-                            "Branch & Stash",
+                            "Branch",
                             Some(&zed_actions::git::Branch),
                             meta,
                             cx,
@@ -1262,7 +1262,7 @@ impl TitleBar {
                         .separator()
                     })
                     .action("Settings", zed_actions::OpenSettings.boxed_clone())
-                    .action("Keymap", Box::new(zed_actions::OpenKeymap))
+                    .action("Keyboard shortcuts", Box::new(zed_actions::OpenKeymap))
                     .action(
                         "Themes…",
                         zed_actions::theme_selector::Toggle::default().boxed_clone(),
@@ -1307,7 +1307,7 @@ impl TitleBar {
                     })
                     .when(is_signed_in, |this| {
                         this.separator()
-                            .action("Sign Out", blueprint_panel::LogOut.boxed_clone())
+                            .action("Sign out", blueprint_panel::LogOut.boxed_clone())
                     })
                 })
                 .into()

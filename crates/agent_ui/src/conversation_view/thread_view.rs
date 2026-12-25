@@ -1641,7 +1641,7 @@ impl ThreadView {
                         ),
                         SubmissionState::Failed(error) => (
                             format!(
-                                "Message failed to send: {}",
+                                "Your message wasn't sent: {}",
                                 util::truncate_and_trailoff(error, 160)
                             )
                             .into(),
@@ -2256,7 +2256,7 @@ impl ThreadView {
                 ThreadError::Refusal => {
                     let model_or_agent_name = self.current_model_name(cx);
                     let message = format!(
-                        "{} refused to respond to this prompt. This can happen when a model believes the prompt violates its content policy or safety guidelines, so rephrasing it can sometimes address the issue.",
+                        "{} wouldn't answer this. Try saying it another way.",
                         model_or_agent_name
                     );
                     ("refusal", None, message.into())
@@ -2274,12 +2274,12 @@ impl ThreadView {
                 ThreadError::RateLimitExceeded { provider } => (
                     "rate_limit_exceeded",
                     None,
-                    format!("{provider}'s rate limit was reached.").into(),
+                    format!("{provider} is getting too many requests. Try again in a minute.").into(),
                 ),
                 ThreadError::ServerOverloaded { provider } => (
                     "server_overloaded",
                     None,
-                    format!("{provider}'s servers are temporarily unavailable.").into(),
+                    format!("{provider} isn't answering right now.").into(),
                 ),
                 ThreadError::PromptTooLarge => (
                     "prompt_too_large",
@@ -2289,24 +2289,24 @@ impl ThreadView {
                 ThreadError::NoCredentials { provider } => (
                     "no_api_key",
                     None,
-                    format!("No credentials configured for {provider}.").into(),
+                    format!("No key or sign-in is set up for {provider}.").into(),
                 ),
                 ThreadError::StreamError { provider } => (
                     "stream_error",
                     None,
-                    format!("Connection to {provider}'s API was interrupted.").into(),
+                    format!("The connection to {provider} dropped.").into(),
                 ),
                 ThreadError::AuthenticationFailed { provider } => (
                     "invalid_api_key",
                     None,
-                    format!("Authentication with {provider} failed.").into(),
+                    format!("{provider} didn't accept your key or sign-in.").into(),
                 ),
                 ThreadError::PermissionDenied { provider, message } => (
                     "permission_denied",
                     None,
                     message.clone().unwrap_or_else(|| {
                         format!(
-                            "{provider}'s API rejected the request due to insufficient permissions."
+                            "Your {provider} account isn't allowed to do this."
                         )
                         .into()
                     }),
@@ -2325,7 +2325,7 @@ impl ThreadView {
                 ThreadError::ApiError { provider } => (
                     "api_error",
                     None,
-                    format!("{provider}'s API returned an unexpected error.").into(),
+                    format!("{provider} answered with an error.").into(),
                 ),
                 ThreadError::Other {
                     acp_error_code,
@@ -3577,16 +3577,16 @@ impl ThreadView {
             if next_attempt_in_secs == 1 {
                 "Retrying. Next attempt in 1 second.".to_string()
             } else {
-                format!("Retrying. Next attempt in {next_attempt_in_secs} seconds.")
+                format!("Trying again in {next_attempt_in_secs} seconds.")
             }
         } else if next_attempt_in_secs == 1 {
             format!(
-                "Retrying. Next attempt in 1 second (Attempt {} of {}).",
+                "Trying again in 1 second (try {} of {}).",
                 state.attempt, state.max_attempts,
             )
         } else {
             format!(
-                "Retrying. Next attempt in {next_attempt_in_secs} seconds (Attempt {} of {}).",
+                "Trying again in {next_attempt_in_secs} seconds (try {} of {}).",
                 state.attempt, state.max_attempts,
             )
         };
@@ -4009,7 +4009,7 @@ impl ThreadView {
                     None
                 } else {
                     Some(format!(
-                        "Subagent: {} ({session_id})",
+                        "Helper: {} ({session_id})",
                         thread.title().unwrap_or_else(|| "Subagent".into())
                     ))
                 };
@@ -4196,7 +4196,7 @@ impl ThreadView {
                         .border_b_1()
                         .border_color(cx.theme().colors().border)
                         .child(
-                            Label::new("Subagents Awaiting Permission:")
+                            Label::new("Helpers waiting for your OK:")
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),
                         )
@@ -4240,7 +4240,7 @@ impl ThreadView {
                                 )
                                 .child(
                                     div().visible_on_hover(&group).child(
-                                        Label::new("Scroll to Subagent")
+                                        Label::new("Go to helper")
                                             .size(LabelSize::Small)
                                             .color(Color::Muted)
                                             .truncate(),
@@ -4299,9 +4299,9 @@ impl ThreadView {
         );
 
         let label: SharedString = if pending_count > 1 {
-            format!("Awaiting Confirmation ({pending_count})").into()
+            format!("Waiting for your OK ({pending_count})").into()
         } else {
-            "Awaiting Confirmation".into()
+            "Waiting for your OK".into()
         };
 
         let header = h_flex()
@@ -4590,11 +4590,11 @@ impl ThreadView {
 
         let id = format!("context-compaction-{entry_ix}");
         let header_label = match &compaction.status {
-            acp_thread::ContextCompactionStatus::InProgress => "Compacting Context…",
-            acp_thread::ContextCompactionStatus::Completed => "Context Compacted",
-            acp_thread::ContextCompactionStatus::Failed => "Compaction Failed",
-            acp_thread::ContextCompactionStatus::Canceled => "Compaction Canceled",
-            acp_thread::ContextCompactionStatus::Other(_) => "Context Compaction",
+            acp_thread::ContextCompactionStatus::InProgress => "Summarizing the chat so far…",
+            acp_thread::ContextCompactionStatus::Completed => "Chat summarized",
+            acp_thread::ContextCompactionStatus::Failed => "Couldn't summarize the chat",
+            acp_thread::ContextCompactionStatus::Canceled => "Summary canceled",
+            acp_thread::ContextCompactionStatus::Other(_) => "Chat summary",
         };
         let chevron_end = if is_expanded {
             IconName::ChevronUp
@@ -4957,7 +4957,7 @@ impl ThreadView {
                                         IconButton::new("stop_subagent", IconName::Stop)
                                             .icon_size(IconSize::Small)
                                             .icon_color(Color::Error)
-                                            .tooltip(Tooltip::text("Stop Subagent"))
+                                            .tooltip(Tooltip::text("Stop helper"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.cancel_thread(&thread, cx).detach();
                                             })),
@@ -4966,7 +4966,7 @@ impl ThreadView {
                                 .child(
                                     IconButton::new("minimize_subagent", IconName::Dash)
                                         .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text("Minimize Subagent"))
+                                        .tooltip(Tooltip::text("Minimize"))
                                         .on_click(move |_, window, cx| {
                                             let _ = server_view.update(cx, |server_view, cx| {
                                                 server_view.navigate_to_thread(
@@ -6106,7 +6106,7 @@ impl ThreadView {
             div()
                 .id("loading-message-content")
                 .px_1()
-                .tooltip(Tooltip::text("Loading Added Context…"))
+                .tooltip(Tooltip::text("Loading…"))
                 .child(loading_contents_spinner(IconSize::default()))
                 .into_any_element()
         } else if is_generating && is_editor_empty {
@@ -6114,7 +6114,7 @@ impl ThreadView {
                 .icon_color(Color::Error)
                 .style(ButtonStyle::Tinted(TintColor::Error))
                 .tooltip(move |_window, cx| {
-                    Tooltip::for_action("Stop Generation", &editor::actions::Cancel, cx)
+                    Tooltip::for_action("Stop", &editor::actions::Cancel, cx)
                 })
                 .on_click(cx.listener(|this, _event, _, cx| this.cancel_generation(cx)))
                 .into_any_element()
@@ -6146,7 +6146,7 @@ impl ThreadView {
                                     h_flex()
                                         .gap_2()
                                         .justify_between()
-                                        .child(Label::new("Queue and Send"))
+                                        .child(Label::new("Send after this"))
                                         .child(KeyBinding::for_action_in(&Chat, &focus_handle, cx)),
                                 )
                                 .child(
@@ -6156,7 +6156,7 @@ impl ThreadView {
                                         .justify_between()
                                         .border_t_1()
                                         .border_color(cx.theme().colors().border_variant)
-                                        .child(Label::new("Send Immediately"))
+                                        .child(Label::new("Send now"))
                                         .child(KeyBinding::for_action_in(
                                             &SendImmediately,
                                             &focus_handle,
@@ -6166,7 +6166,7 @@ impl ThreadView {
                                 .into_any_element()
                         })(_window, cx)
                     } else {
-                        Tooltip::for_action("Send Message", &Chat, cx)
+                        Tooltip::for_action("Send", &Chat, cx)
                     }
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -6188,7 +6188,7 @@ impl ThreadView {
                 {
                     move |_window, cx| {
                         Tooltip::for_action_in(
-                            "Add Context",
+                            "Add",
                             &OpenAddContextMenu,
                             &focus_handle,
                             cx,
@@ -6245,7 +6245,7 @@ impl ThreadView {
         ContextMenu::build(window, cx, move |menu, _window, _cx| {
             menu.key_context("AddContextMenu")
                 .item(
-                    ContextMenuEntry::new("Files & Directories")
+                    ContextMenuEntry::new("Files and folders")
                         .icon(IconName::File)
                         .icon_color(Color::Muted)
                         .icon_size(IconSize::XSmall)
@@ -6260,7 +6260,7 @@ impl ThreadView {
                         }),
                 )
                 .item(
-                    ContextMenuEntry::new("Symbols")
+                    ContextMenuEntry::new("Functions and classes")
                         .icon(IconName::Code)
                         .icon_color(Color::Muted)
                         .icon_size(IconSize::XSmall)
@@ -6275,7 +6275,7 @@ impl ThreadView {
                         }),
                 )
                 .item(
-                    ContextMenuEntry::new("Threads")
+                    ContextMenuEntry::new("Earlier chats")
                         .icon(IconName::Thread)
                         .icon_color(Color::Muted)
                         .icon_size(IconSize::XSmall)
@@ -6319,7 +6319,7 @@ impl ThreadView {
                         }),
                 )
                 .item(
-                    ContextMenuEntry::new("Selection")
+                    ContextMenuEntry::new("Selected text")
                         .icon(IconName::CursorIBeam)
                         .icon_color(Color::Muted)
                         .icon_size(IconSize::XSmall)
@@ -6334,7 +6334,7 @@ impl ThreadView {
                         }),
                 )
                 .item(
-                    ContextMenuEntry::new("Branch Diff")
+                    ContextMenuEntry::new("Changes on this branch")
                         .icon(IconName::GitBranch)
                         .icon_color(Color::Muted)
                         .icon_size(IconSize::XSmall)
@@ -6382,7 +6382,7 @@ impl ThreadView {
         IconButton::new("toggle-collab-session", IconName::Person)
             .icon_size(IconSize::Small)
             .icon_color(Color::Muted)
-            .tooltip(Tooltip::text("Interactive Session"))
+            .tooltip(Tooltip::text("Team"))
             .on_click(|_, window, cx| {
                 window.dispatch_action(workspace::ToggleCollabSession.boxed_clone(), cx);
             })
@@ -6552,7 +6552,7 @@ impl Render for TokenUsageTooltip {
                             .child(
                                 h_flex()
                                     .gap_0p5()
-                                    .child(Label::new("Input:").color(Color::Muted).mr_0p5())
+                                    .child(Label::new("Read:").color(Color::Muted).mr_0p5())
                                     .child(Label::new(input_tokens))
                                     .child(Label::new("/").color(separator_color))
                                     .child(Label::new(input_max).color(Color::Muted)),
@@ -6560,7 +6560,7 @@ impl Render for TokenUsageTooltip {
                             .child(
                                 h_flex()
                                     .gap_0p5()
-                                    .child(Label::new("Output:").color(Color::Muted).mr_0p5())
+                                    .child(Label::new("Written:").color(Color::Muted).mr_0p5())
                                     .child(Label::new(output_tokens))
                                     .child(Label::new("/").color(separator_color))
                                     .child(Label::new(output_max).color(Color::Muted)),
@@ -6608,7 +6608,7 @@ impl Render for TokenUsageTooltip {
                                                 this.child(
                                                     Button::new(
                                                         "open-global-agents-md",
-                                                        "1 global rule",
+                                                        "1 rule of mine",
                                                     )
                                                     .end_icon(
                                                         Icon::new(IconName::ArrowUpRight)
@@ -6983,11 +6983,11 @@ impl ThreadView {
                                 .gap_2()
                                 .child(Divider::horizontal())
                                 .child(
-                                    Button::new("restore-checkpoint", "Restore Checkpoint")
+                                    Button::new("restore-checkpoint", "Go back to here")
                                         .start_icon(Icon::new(IconName::Undo).size(IconSize::XSmall).color(Color::Muted))
                                         .label_size(LabelSize::XSmall)
                                         .color(Color::Muted)
-                                        .tooltip(Tooltip::text("Restores all files in the project to the content they had at this point in the conversation."))
+                                        .tooltip(Tooltip::text("Files go back too"))
                                         .on_click(cx.listener(move |this, _, _window, cx| {
                                             this.restore_checkpoint(&client_id, cx);
                                         }))
@@ -7059,7 +7059,7 @@ impl ThreadView {
                                                 if is_loading_contents {
                                                     div()
                                                         .id("loading-edited-message-content")
-                                                        .tooltip(Tooltip::text("Loading Added Context…"))
+                                                        .tooltip(Tooltip::text("Loading…"))
                                                         .child(loading_contents_spinner(IconSize::XSmall))
                                                         .into_any_element()
                                                 } else {
@@ -7067,7 +7067,7 @@ impl ThreadView {
                                                         .icon_color(Color::Muted)
                                                         .icon_size(IconSize::XSmall)
                                                         .tooltip(Tooltip::text(
-                                                            "Editing will restart the thread from this point."
+                                                            "Restarts from here"
                                                         ))
                                                         .on_click(cx.listener({
                                                             let editor = editor.clone();
@@ -7275,13 +7275,13 @@ impl ThreadView {
                                         .size(IconSize::Small),
                                 )
                                 .child(
-                                    Label::new("Subagent Output")
+                                    Label::new("Helper's answer")
                                         .size(LabelSize::Custom(self.tool_name_font_size()))
                                         .color(Color::Muted),
                                 ),
                         )
                         .child(Divider::horizontal())
-                        .tooltip(Tooltip::text("Everything below this line was sent as output from this subagent to the main agent.")),
+                        .tooltip(Tooltip::text("From the helper")),
                 )
                 .child(primary)
                 .into_any_element()
@@ -7587,7 +7587,7 @@ impl ThreadView {
             IconButton::new(("copy_agent_response", entry_ix), IconName::Copy)
                 .icon_size(IconSize::Small)
                 .icon_color(Color::Muted)
-                .tooltip(Tooltip::text("Copy This Agent Response"))
+                .tooltip(Tooltip::text("Copy answer"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let entries = this.thread.read(cx).entries();
                     if let Some(text) = Self::get_agent_message_content(entries, response_index, cx)
@@ -7667,7 +7667,7 @@ impl ThreadView {
                                         Tooltip::text("Thanks for your feedback!")(window, cx)
                                     }
                                     _ => Tooltip::with_meta(
-                                        "Helpful Response",
+                                        "Helpful",
                                         None,
                                         tooltip_meta,
                                         cx,
@@ -7691,7 +7691,7 @@ impl ThreadView {
                                         window, cx
                                     ),
                                     _ => Tooltip::with_meta(
-                                        "Not Helpful Response",
+                                        "Not helpful",
                                         None,
                                         tooltip_meta,
                                         cx,
@@ -8161,7 +8161,7 @@ impl ThreadView {
                     )
                     .child(
                         div().min_w(rems(8.)).child(
-                            LoadingLabel::new("Awaiting Confirmation")
+                            LoadingLabel::new("Waiting for your OK")
                                 .size(LabelSize::Small)
                                 .color(Color::Muted)
                                 .single_line(),
@@ -8405,7 +8405,7 @@ impl ThreadView {
                         .and_then(|markdown| markdown.context_menu_selected_markdown().cloned());
 
                     let copy_this_agent_response =
-                        ContextMenuEntry::new("Copy This Agent Response").handler({
+                        ContextMenuEntry::new("Copy answer").handler({
                             let entity = entity.clone();
                             move |_, cx| {
                                 entity.update(cx, |this, cx| {
@@ -8439,7 +8439,7 @@ impl ThreadView {
                         })
                     };
 
-                    let open_thread_as_markdown = ContextMenuEntry::new("Open Thread as Markdown")
+                    let open_thread_as_markdown = ContextMenuEntry::new("Open as text")
                         .handler({
                             let entity = entity.clone();
                             let workspace = workspace.clone();
@@ -11598,7 +11598,7 @@ impl ThreadView {
                             cx.theme().colors().icon_disabled.opacity(0.5),
                         )),
                 )
-                .tooltip(Tooltip::text("Subagent Cancelled"))
+                .tooltip(Tooltip::text("Helper stopped"))
                 .into_any_element()
         } else if is_failed {
             div()
@@ -11608,7 +11608,7 @@ impl ThreadView {
                         .size(IconSize::Small)
                         .color(Color::Error),
                 )
-                .tooltip(Tooltip::text("Subagent Failed"))
+                .tooltip(Tooltip::text("Helper failed"))
                 .into_any_element()
         } else {
             Icon::new(IconName::Check)
@@ -11694,7 +11694,7 @@ impl ThreadView {
                                                 .gap_1p5()
                                                 .child(
                                                     Label::new(format!(
-                                                        "— {} {} changed",
+                                                        "· {} {} changed",
                                                         files_changed,
                                                         if files_changed == 1 {
                                                             "file"
@@ -11764,7 +11764,7 @@ impl ThreadView {
                             IconButton::new(format!("stop-subagent-{}", entry_ix), IconName::Stop)
                                 .icon_size(IconSize::Small)
                                 .icon_color(Color::Error)
-                                .tooltip(Tooltip::text("Stop Subagent"))
+                                .tooltip(Tooltip::text("Stop helper"))
                                 .when_some(
                                     thread_view
                                         .as_ref()
@@ -11806,7 +11806,7 @@ impl ThreadView {
                             .color(Color::Muted)
                             .size(IconSize::Small),
                     )
-                    .tooltip(Tooltip::text("Make Subagent Full Screen"))
+                    .tooltip(Tooltip::text("Full screen"))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         telemetry::event!("Subagent Maximized");
                         this.server_view
@@ -12018,7 +12018,7 @@ impl ThreadView {
             ThreadError::RateLimitExceeded { provider } => self.render_error_callout(
                 "Rate Limit Reached",
                 format!(
-                    "{provider}'s rate limit was reached. I will retry automatically. \
+                    "{provider} is getting too many requests. I will retry automatically. \
                     You can also wait a moment and try again."
                 )
                 .into(),
@@ -12029,7 +12029,7 @@ impl ThreadView {
             ThreadError::ServerOverloaded { provider } => self.render_error_callout(
                 "Provider Unavailable",
                 format!(
-                    "{provider}'s servers are temporarily unavailable. I will retry \
+                    "{provider} isn't answering right now. I will retry \
                     automatically. If the problem persists, check the provider's status page."
                 )
                 .into(),
@@ -12042,14 +12042,14 @@ impl ThreadView {
                 let message = Self::provider_by_name(provider, cx)
                     .map(|provider| provider.missing_credentials_error_message())
                     .unwrap_or_else(|| {
-                        format!("No credentials are configured for {provider}.").into()
+                        format!("No key or sign-in is set up for {provider}.").into()
                     });
                 self.render_error_callout("Credentials Missing", message, false, true, cx)
             }
             ThreadError::StreamError { provider } => self.render_error_callout(
                 "Connection Interrupted",
                 format!(
-                    "The connection to {provider}'s API was interrupted. I will retry \
+                    "The connection to {provider} dropped. I will retry \
                     automatically. If the problem persists, check your network connection."
                 )
                 .into(),
@@ -12060,12 +12060,12 @@ impl ThreadView {
             ThreadError::AuthenticationFailed { provider } => {
                 let message = Self::provider_by_name(provider, cx)
                     .map(|provider| provider.authentication_error_message())
-                    .unwrap_or_else(|| format!("Could not authenticate with {provider}.").into());
+                    .unwrap_or_else(|| format!("{provider} didn't accept your key or sign-in.").into());
                 self.render_error_callout("Authentication Failed", message, false, false, cx)
             }
             ThreadError::PermissionDenied { provider, message } => {
                 let message: SharedString = message.clone().unwrap_or_else(|| {
-                    format!("{provider} rejected the request due to insufficient permissions.")
+                    format!("Your {provider} account isn't allowed to do this.")
                         .into()
                 });
 
@@ -12098,7 +12098,7 @@ impl ThreadView {
             ThreadError::ApiError { provider } => self.render_error_callout(
                 "API Error",
                 format!(
-                    "{provider}'s API returned an unexpected error. \
+                    "{provider} answered with an error. \
                     If the problem persists, try switching models or restarting I."
                 )
                 .into(),
@@ -12211,20 +12211,20 @@ impl ThreadView {
                     {
                         if !provider.is_authenticated(cx) {
                             (
-                                format!("Failed to authenticate with {} provider", provider.name())
+                                format!("Couldn't sign in to {}", provider.name())
                                     .into(),
                                 "Open the settings to configure the selected provider".into(),
                             )
                         } else {
                             (
-                                format!("Model {} was not found", selected_model.model.0).into(),
+                                format!("The AI {} wasn't found", selected_model.model.0).into(),
                                 "You may need to reconfigure authentication for this provider"
                                     .into(),
                             )
                         }
                     } else {
                         (
-                            format!("Provider {} was not found", selected_model.provider).into(),
+                            format!("{} wasn't found", selected_model.provider).into(),
                             "Open the settings to configure providers".into(),
                         )
                     }
@@ -12264,7 +12264,7 @@ impl ThreadView {
     }
 
     fn open_llm_providers_settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Button::new("configure-llm-provider", "Configure Provider")
+        Button::new("configure-llm-provider", "Set up this AI")
             .label_size(LabelSize::Small)
             .style(ButtonStyle::Filled)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -12280,7 +12280,7 @@ impl ThreadView {
     }
 
     fn open_model_selector_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Button::new("open-model-selector", "Select Model")
+        Button::new("open-model-selector", "Choose an AI")
             .label_size(LabelSize::Small)
             .style(ButtonStyle::Filled)
             .key_binding(KeyBinding::for_action(&ToggleModelSelector, cx))
@@ -12292,7 +12292,7 @@ impl ThreadView {
 
     fn render_prompt_too_large_error(&self, cx: &mut Context<Self>) -> Callout {
         const MESSAGE: &str = "This conversation is too long for the model's context window. \
-            Start a new thread or remove some attached files to continue.";
+            Start a new chat or remove some attached files to go on.";
 
         Callout::new()
             .severity(Severity::Error)
@@ -12318,7 +12318,7 @@ impl ThreadView {
     }
 
     fn new_thread_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Button::new("new_thread", "New Thread")
+        Button::new("new_thread", "New chat")
             .label_size(LabelSize::Small)
             .style(ButtonStyle::Filled)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -12451,7 +12451,7 @@ impl ThreadView {
                         this.child(
                             IconButton::new("retry", IconName::RotateCw)
                                 .icon_size(IconSize::Small)
-                                .tooltip(Tooltip::text("Retry Generation"))
+                                .tooltip(Tooltip::text("Try again"))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.retry_generation(cx);
                                 })),
@@ -12914,7 +12914,7 @@ impl ThreadView {
                 .description(description)
                 .actions_slot(
                     h_flex().gap_0p5().child(
-                        Button::new("start-new-thread", "Start New Thread")
+                        Button::new("start-new-thread", "Start a new chat")
                             .label_size(LabelSize::Small)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let session_id = this.thread.read(cx).session_id().clone();

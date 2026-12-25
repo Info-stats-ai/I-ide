@@ -298,7 +298,7 @@ impl WelcomePage {
                     )
                     .child(
                         div().flex_1().child(
-                            call_to_action("welcome-join-session", "Join with a link", tab_index + 2, palette.page, palette.text, palette.line, palette.accent)
+                            call_to_action("welcome-join-session", "Join a session", tab_index + 2, palette.page, palette.text, palette.line, palette.accent)
                                 .on_click(move |_, window, cx| {
                                     join_focus.dispatch_action(&zed_actions::i_mode::JoinSession, window, cx);
                                 }),
