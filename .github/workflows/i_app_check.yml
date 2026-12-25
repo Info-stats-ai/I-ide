@@ -71,7 +71,7 @@ jobs:
           # Only when the package didn't bring it (builds from before 24 December 2026).
           if [ -n "$MISSING" ]; then sudo apt-get install -y -qq libxkbcommon-x11-0; fi
       - name: Open I and use it
-        run: OUT="$PWD/app-check" ./script/app-check-linux
+        run: OUT="$PWD/app-check" I_PACKAGE=/tmp/site/download/linux ./script/app-check-linux
       - name: Keep the pictures and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -111,7 +111,7 @@ jobs:
           if (-not (Test-Path "$env:LOCALAPPDATA\Programs\I\I.exe")) { throw "I.exe wasn't installed" }
       - name: Open I and use it
         shell: powershell
-        run: ./script/app-check-windows.ps1 -Out "$PWD\app-check"
+        run: ./script/app-check-windows.ps1 -Out "$PWD\app-check" -Package "$PWD\site\download\windows"
       - name: Keep the pictures and logs
         if: always()
         uses: actions/upload-artifact@v4

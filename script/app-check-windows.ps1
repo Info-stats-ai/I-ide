@@ -6,7 +6,9 @@
 # Used by the "I app check" workflow. Runs in Windows PowerShell 5.1.
 param(
   [string]$App = "$env:LOCALAPPDATA\Programs\I\I.exe",
-  [string]$Out = "$PWD\app-check"
+  [string]$Out = "$PWD\app-check",
+  # The setup file I was installed from: with it, the check also sees I update itself.
+  [string]$Package = ""
 )
 $ErrorActionPreference = "Continue"
 Add-Type -AssemblyName System.Windows.Forms
@@ -157,7 +159,57 @@ if (Start-I "project" @($project, "$project\notes.md")) {
 }
 Stop-I
 
-# 3. What the app wrote down.
+# 3. It updates itself. A stand-in for i-ide.dev says a newer I exists and
+# hands out this same setup: I must ask, fetch it, run it over itself while it
+# is running, keep running, and start again afterwards from the new program.
+if ($Package -and (Test-Path $Package)) {
+  $port = 47911
+  $folder = Split-Path $App
+  $stub = Start-Process python -ArgumentList "`"$PSScriptRoot\update-stub.py`"", "`"$Package`"", "$port" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$Out\update-stub.log" -RedirectStandardError "$Out\update-stub-errors.log"
+  Start-Sleep 2
+  New-Item -ItemType Directory -Force "$work\update-data\config" | Out-Null
+  Set-Content -Path "$work\update-data\config\settings.json" -Value '{ "collab_mode": "single", "session": { "trust_all_worktrees": true } }'
+  $before = (Get-Item $App).LastWriteTimeUtc
+  $env:I_IDE_API_URL = "http://127.0.0.1:$port/api"
+  if (Start-I "update" @($project)) {
+    $log = "$work\update-data\logs\i-ide.log"
+    for ($wait = 0; $wait -lt 150; $wait++) {
+      if ((Test-Path $log) -and (Select-String -Path $log -Pattern "Auto Update: installed by" -Quiet)) { break }
+      Start-Sleep 2
+    }
+    $asked = Get-Content "$Out\update-stub.log" -ErrorAction SilentlyContinue
+    if ($asked -match "/api/releases/stable/latest/asset") { Pass "I asks whether a newer version exists" } else { Fail "I never asked for a newer version" }
+    if ($asked -match "^/package") { Pass "I fetches the newer version by itself" } else { Fail "I didn't fetch the newer version" }
+    if ((Test-Path $log) -and (Select-String -Path $log -Pattern "Auto Update: installed by" -Quiet)) {
+      Pass "the update is installed while I runs"
+    } else {
+      $said = if (Test-Path $log) { (Select-String -Path $log -Pattern "auto.update" | Select-Object -Last 2 | ForEach-Object { $_.Line }) -join " " } else { "no log" }
+      Fail "the update wasn't installed: $($said.Substring(0, [Math]::Min(220, $said.Length)))"
+    }
+    $aside = @(Get-ChildItem $folder -Filter "*.old" -ErrorAction SilentlyContinue)
+    if ($aside.Count -gt 0 -and (Test-Path $App)) { Pass "the running program stepped aside and the new one is in its place" } else { Fail "the program wasn't replaced (stepped aside: $($aside.Count))" }
+    if (Running) { Pass "I keeps running through its own update" } else { Fail "I closed while it updated" }
+    Stop-I
+    $env:I_IDE_API_URL = "http://127.0.0.1:9/api"
+    if (Start-I "updated" @($project)) {
+      Pass "I starts again after the update"
+      Start-Sleep 8
+      $left = @(Get-ChildItem $folder -Filter "*.old" -ErrorAction SilentlyContinue)
+      if ($left.Count -eq 0) { Pass "what the old program left behind is cleared away" } else { Say "- note: $($left.Count) old file(s) are still beside the program" }
+    } else {
+      Fail "I didn't start after the update"
+    }
+  } else {
+    Fail "I didn't open for the update check"
+  }
+  Stop-I
+  $env:I_IDE_API_URL = "http://127.0.0.1:9/api"
+  Stop-Process -Id $stub.Id -Force -ErrorAction SilentlyContinue
+} else {
+  Say "- note: no setup file was given, so updating itself wasn't checked"
+}
+
+# 4. What the app wrote down.
 Get-ChildItem $work -Directory -Filter "*-data" | ForEach-Object {
   if (Test-Path "$($_.FullName)\logs") { Copy-Item "$($_.FullName)\logs" "$Out\$($_.Name)-logs" -Recurse -Force }
 }

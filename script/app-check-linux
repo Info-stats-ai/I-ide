@@ -149,7 +149,47 @@ else
 fi
 stop
 
-# 3. What the app wrote down.
+# 3. It updates itself. A stand-in for i-ide.dev says a newer I exists and
+# hands out this same package: I must ask, fetch it, put it in place with the
+# package's own installer, keep running, and start again afterwards.
+package="${I_PACKAGE:-}"
+if [ -n "$package" ] && [ -f "$package" ]; then
+  port=47911
+  python3 "$(dirname "$0")/update-stub.py" "$package" "$port" >"$out/update-stub.log" 2>&1 &
+  stub=$!
+  installed="$(readlink -f "$app")"
+  before=$(stat -c %i "$installed")
+  mkdir -p "$work/update-data/config"
+  printf '{ "collab_mode": "single", "session": { "trust_all_worktrees": true } }\n' >"$work/update-data/config/settings.json"
+  if I_IDE_API_URL="http://127.0.0.1:$port/api" start update "$project"; then
+    log="$work/update-data/logs/i-ide.log"
+    for _ in $(seq 1 120); do
+      grep -q "Auto Update: installed by" "$log" 2>/dev/null && break
+      sleep 2
+    done
+    if grep -q "/api/releases/stable/latest/asset" "$out/update-stub.log"; then pass "I asks whether a newer version exists"; else fail "I never asked for a newer version"; fi
+    if grep -q "^/package" "$out/update-stub.log"; then pass "I fetches the newer version by itself"; else fail "I didn't fetch the newer version"; fi
+    if grep -q "Auto Update: installed by" "$log" 2>/dev/null; then
+      pass "the update is installed while I runs"
+    else
+      fail "the update wasn't installed: $(grep -i "auto.update" "$log" 2>/dev/null | tail -2 | cut -c1-220 | tr '\n' ' ')"
+    fi
+    after=$(stat -c %i "$(readlink -f "$app")" 2>/dev/null || echo "$before")
+    if [ "$after" != "$before" ]; then pass "the program on disk is the new one"; else fail "the program on disk wasn't replaced"; fi
+    if kill -0 "$pid" 2>/dev/null; then pass "I keeps running through its own update"; else fail "I closed while it updated"; fi
+    stop
+    id=""
+    if I_IDE_API_URL=http://127.0.0.1:9/api start updated "$project"; then pass "I starts again after the update"; else fail "I didn't start after the update"; fi
+  else
+    fail "I didn't open for the update check"
+  fi
+  stop
+  kill "$stub" 2>/dev/null
+else
+  say "- note: no package was given, so updating itself wasn't checked"
+fi
+
+# 4. What the app wrote down.
 for data in "$work"/*-data; do
   [ -d "$data/logs" ] && cp -r "$data/logs" "$out/$(basename "$data")-logs"
 done
