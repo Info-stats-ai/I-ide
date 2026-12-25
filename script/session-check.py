@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -378,6 +379,68 @@ def speed(first, second):
     )
 
 
+def freed_before_the_code(first, second, turns=10):
+    """One AI finishes a function and the other asks for it at once.
+
+    The danger: the function is freed a moment before the new code reaches
+    the teammate, and an AI let in during that moment changes the old code
+    without knowing the work is already done. Counts how often the second AI
+    is let in before its copy holds the first one's change.
+    """
+    text = first.read("cart.py")
+    if "# step 0" not in text:
+        text = text.replace("def total(prices", "# step 0\ndef total(prices", 1)
+        first.ai_changes("cart.py", text, ["total"])
+        if reaches(first, second, "cart.py", text) is None:
+            fail("the two copies of cart.py didn't come together before the check of freeing a function")
+            return
+    early, gaps, never = 0, [], 0
+    for turn in range(turns):
+        sender, asker = (first, second) if turn % 2 == 0 else (second, first)
+        before = sender.read("cart.py")
+        after = before.replace(f"# step {turn}", f"# step {turn + 1}", 1)
+        granted, _ = sender.tool("start_change", {"path": "cart.py", "functions": ["total"]})
+        with open(sender.path("cart.py"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(after)
+        seen = {}
+
+        def ask():
+            # Asks again and again, as an AI told "not yet" does, until it is let in.
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                _, refused = asker.tool("start_change", {"path": "cart.py", "functions": ["total"]})
+                if not refused:
+                    seen["let_in"] = time.time()
+                    seen["had_the_code"] = asker.read("cart.py") == after
+                    return
+                time.sleep(0.005)
+
+        asking = threading.Thread(target=ask)
+        asking.start()
+        time.sleep(0.05)
+        sender.sent_at = time.time()
+        sender.tool("finish_change", {"paths": ["cart.py"]})
+        asking.join()
+        arrived = reaches(sender, asker, "cart.py", after, within=15)
+        if "let_in" not in seen or arrived is None:
+            never += 1
+        elif not seen["had_the_code"]:
+            early += 1
+            gaps.append(sender.sent_at + arrived - seen["let_in"])
+        # The asker gives the function back only once it has the new code, so
+        # this check never sends old code over the new itself.
+        asker.tool("finish_change", {"paths": ["cart.py"]})
+        time.sleep(0.5)
+    if never:
+        fail(f"freeing a function: {never} of {turns} times the second AI was never let in, or the code never arrived")
+    check(
+        early == 0,
+        f"a freed function always comes with its new code: {turns} of {turns} times the second AI had the change before it was let in",
+        f"{early} of {turns} times the second AI was let into a function before the new code had reached it"
+        + (f" (the code came {min(gaps) * 1000:.0f} to {max(gaps) * 1000:.0f} ms later)" if gaps else ""),
+    )
+
+
 def session(lead, others, name):
     made = call("POST", "/sessions", lead.token, {"name": name, "goal": "Check it together", "has_leader": False})
     identifier, invite = made.get("session", {}).get("id"), made.get("invite_token")
@@ -461,6 +524,9 @@ def small_project_round():
     after, refused = bob.tool("start_change", {"path": "cart.py", "functions": ["total"]})
     check(not refused and "alice" not in after.lower(), "once Alice's AI is done, Bob's AI gets total()", f"total() stayed taken after Alice's AI was done: \"{after[:140]}\"")
     bob.tool("finish_change", {"paths": ["cart.py"]})
+
+    # One AI finishes and the other asks at once.
+    freed_before_the_code(alice, bob)
 
     # 3. A change that breaks a teammate's call.
     broken = alice.read("cart.py").replace("def total(prices):", "def total(prices, tax):")
